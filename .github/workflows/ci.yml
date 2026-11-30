@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check shell hook syntax & whitespace
+        run: |
+          sh -n .githooks/pre-commit .githooks/commit-msg
+          empty_tree=$(git hash-object -t tree /dev/null)
+          git diff-tree --check "$empty_tree" HEAD
+
+      - name: Check tracked paths for forbidden temporary or runtime files
+        run: |
+          bad=""
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            f_lower=$(printf "%s" "$f" | tr '[:upper:]' '[:lower:]')
+            case "$f_lower" in
+              *.tmp|*.temp|*.bak|*.orig|*.rej|*.db|*.db-wal|*.db-shm|*.sqlite|*.sqlite3|*.pid|*.sock|*.log|*.key|*.pem|*.crt|*.url|*.secret|*.secret.*|*.local|*.local.*|.env|.env.*|*/.env|*/.env.*|tmp/*|*/tmp/*|temp/*|*/temp/*|scratch/*|*/scratch/*|subscriptions/*|*/subscriptions/*|subscription*.yaml|subscription*.yml|*/subscription*.yaml|*/subscription*.yml)
+                case "$f_lower" in
+                  .env.example|*/.env.example) ;;
+                  *) bad="${bad}  - ${f}\n" ;;
+                esac
+                ;;
+            esac
+          done <<EOF
+          $(git ls-files)
+          EOF
+          if [ -n "$bad" ]; then
+            echo "Forbidden temporary, runtime, or sensitive file(s) tracked in Git:" >&2
+            printf "%b" "$bad" >&2
+            exit 1
+          fi
+
+      - name: Verify Markdown links & heading anchors
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          repo = pathlib.Path(".").resolve()
+          docs = sorted([p for p in repo.rglob("*.md") if ".git" not in p.parts])
+
+          def gh_slug(heading):
+              s = heading.strip().lower()
+              s = re.sub(r"[^\w\s-]", "", s, flags=re.UNICODE)
+              return re.sub(r" ", "-", s)
+
+          anchors = {
+              p.resolve(): {
+                  gh_slug(h)
+                  for h in re.findall(r"^#{1,6}\s+(.+)$", p.read_text(encoding="utf-8"), flags=re.M)
+              }
+              for p in docs
+          }
+
+          errors = []
+          for p in docs:
+              text = p.read_text(encoding="utf-8")
+              for m in re.findall(r'\]\(([^)]+)\)|href="([^"]+)"|src="([^"]+)"', text):
+                  target = next(x for x in m if x)
+                  if target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  path_part, _, frag = target.partition("#")
+                  dest = (p.parent / path_part).resolve() if path_part else p.resolve()
+                  if not dest.exists():
+                      errors.append(f"{p.relative_to(repo)}: missing target {target!r}")
+                  elif frag and dest in anchors and frag not in anchors[dest]:
+                      errors.append(f"{p.relative_to(repo)}: missing anchor #{frag!r} in {dest.name}")
+
+          if errors:
+              for e in errors:
+                  print("ERROR:", e, file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified {len(docs)} Markdown files.")
+          PY
+
+      - name: Scan tracked files for accidental secrets or proxy credentials
+        run: |
+          secret_pattern='BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY|oapi\.dingtalk\.com/robot/send\?access_token=[A-Za-z0-9]{16,}|SEC[a-f0-9]{32,}|open\.(feishu|larksuite)\.cn/open-apis/bot/v2/hook/[A-Za-z0-9-]{16,}|hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+|Subscription-Userinfo:[[:space:]]*upload=[0-9]+|(vmess|vless|trojan|ss|ssr|hysteria2|tuic)://[A-Za-z0-9_=-]{12,}|(http|https|socks5|socks5h)://[^[:space:]:/@<>]+:[^[:space:]@<>]{6,}@'
+          if git grep -En "$secret_pattern" -- . ':!.githooks/*' ':!.github/workflows/*' ':!CONTRIBUTING*.md' ':!SECURITY.md'; then
+            echo "Potential secret or proxy credential found in tracked files!" >&2
+            exit 1
+          fi
+
+      - name: Set up Go
+        if: hashFiles('go.mod') != ''
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Go fmt, vet & test
+        if: hashFiles('go.mod') != ''
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
