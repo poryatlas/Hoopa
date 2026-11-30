@@ -1,0 +1,108 @@
+#!/bin/sh
+# Hoopa pre-commit guardrail hook.
+# Enable locally with: git config core.hooksPath .githooks
+
+set -eu
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
+
+# 1. Block accidental direct commits to main/master unless explicitly overridden.
+if [ "$branch" = "main" ] || [ "$branch" = "master" ]; then
+  if [ "${HOOPA_ALLOW_MAIN:-0}" != "1" ]; then
+    echo "pre-commit: direct commits to '$branch' are blocked." >&2
+    echo "  Create a branch (e.g. git checkout -b feat/your-topic) and open a PR instead." >&2
+    echo "  For an intentional maintainer bootstrap commit, run: HOOPA_ALLOW_MAIN=1 git commit ..." >&2
+    exit 1
+  fi
+fi
+
+# 2. Validate author and committer identity (and optional local email allowlist).
+allowed_email_pattern=$(git config --get hoopa.allowedEmailPattern 2>/dev/null || true)
+
+check_ident() {
+  role="$1"
+  ident_var="$2"
+  ident=$(git var "$ident_var" 2>/dev/null || true)
+  if [ -z "$ident" ]; then
+    echo "pre-commit: $role identity is not configured. Set git user.name and user.email." >&2
+    exit 1
+  fi
+
+  name=$(printf "%s" "$ident" | sed -n 's/ <[^>]*>.*$//p')
+  email=$(printf "%s" "$ident" | sed -n 's/^.*<\([^>]*\)>.*$/\1/p')
+
+  if [ -z "$name" ] || printf "%s\n" "$name" | grep -Eiq '^(root|unknown|your name|user)$'; then
+    echo "pre-commit: invalid $role name '$name'. Set a real handle with: git config user.name <name>" >&2
+    exit 1
+  fi
+
+  if [ -z "$email" ] || ! printf "%s\n" "$email" | grep -Eq '^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$'; then
+    echo "pre-commit: invalid $role email '$email'. Set a valid email with: git config user.email <email>" >&2
+    exit 1
+  fi
+
+  if printf "%s\n" "$email" | grep -Eiq '(^root@|@localhost$|\.localhost$|\.localdomain$|\.local$|@example\.(com|org|net)$)'; then
+    echo "pre-commit: refusing placeholder or host-local $role email '$email'." >&2
+    echo "  Recommended: use your GitHub noreply email (<id>+<user>@users.noreply.github.com)." >&2
+    exit 1
+  fi
+
+  if [ -n "$allowed_email_pattern" ]; then
+    if ! printf "%s\n" "$email" | grep -Eiq "$allowed_email_pattern"; then
+      echo "pre-commit: $role email '$email' does not match local hoopa.allowedEmailPattern ('$allowed_email_pattern')." >&2
+      echo "  Fix your repo/includeIf email (e.g. git config user.email <id>+<user>@users.noreply.github.com)." >&2
+      exit 1
+    fi
+  fi
+}
+
+check_ident "author" "GIT_AUTHOR_IDENT"
+check_ident "committer" "GIT_COMMITTER_IDENT"
+
+# 3. Check staged whitespace issues and merge conflict markers.
+if ! git diff --cached --check >/dev/null; then
+  echo "pre-commit: whitespace errors or conflict markers detected in staged changes:" >&2
+  git diff --cached --check >&2
+  exit 1
+fi
+
+# 4. Block staged temporary files, databases, subscriptions, and private key files.
+blocked_files=""
+staged_files=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -n "$staged_files" ]; then
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    f_lower=$(printf "%s" "$f" | tr '[:upper:]' '[:lower:]')
+    case "$f_lower" in
+      *.tmp|*.temp|*.bak|*.orig|*.rej|*.db|*.db-wal|*.db-shm|*.sqlite|*.sqlite3|*.pid|*.sock|*.log|*.key|*.pem|*.crt|*.url|*.secret|*.secret.*|*.local|*.local.*|.env|.env.*|*/.env|*/.env.*|tmp/*|*/tmp/*|temp/*|*/temp/*|scratch/*|*/scratch/*|subscriptions/*|*/subscriptions/*|subscription*.yaml|subscription*.yml|*/subscription*.yaml|*/subscription*.yml)
+        case "$f_lower" in
+          .env.example|*/.env.example) ;;
+          *) blocked_files="${blocked_files}  - ${f}\n" ;;
+        esac
+        ;;
+    esac
+  done <<EOF
+$staged_files
+EOF
+fi
+
+if [ -n "$blocked_files" ]; then
+  echo "pre-commit: refusing to commit temporary, runtime, or sensitive file(s):" >&2
+  printf "%b" "$blocked_files" >&2
+  echo "  Unstage them with: git reset HEAD <file>" >&2
+  exit 1
+fi
+
+# 5. Stream added lines (preserving '++' content lines) to catch leaked keys, webhooks, subscriptions, or proxy URIs.
+secret_pattern='BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY|oapi\.dingtalk\.com/robot/send\?access_token=[A-Za-z0-9]{16,}|SEC[a-f0-9]{32,}|open\.(feishu|larksuite)\.cn/open-apis/bot/v2/hook/[A-Za-z0-9-]{16,}|hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+|Subscription-Userinfo:[[:space:]]*upload=[0-9]+|(vmess|vless|trojan|ss|ssr|hysteria2|tuic)://[A-Za-z0-9_=-]{12,}|(http|https|socks5|socks5h)://[^[:space:]:/@<>]+:[^[:space:]@<>]{6,}@'
+
+if git diff --cached -U0 --diff-filter=ACMR -- . ':!.githooks/*' ':!.github/workflows/*' ':!CONTRIBUTING*.md' ':!SECURITY.md' \
+  | grep '^+' \
+  | grep -Ev '^\+\+\+ ' \
+  | grep -Eq "$secret_pattern"; then
+  echo "pre-commit: potential secret, private key, webhook token, proxy credential, or subscription header detected in staged diff." >&2
+  echo "  Please remove or sanitize sensitive values before committing." >&2
+  exit 1
+fi
+
+exit 0

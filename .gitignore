@@ -1,0 +1,65 @@
+# Temporary & scratch artifacts (never commit exploration scripts or local dumps)
+tmp/
+temp/
+scratch/
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.local
+*.local.*
+
+# Secrets, subscriptions & private proxy configs
+.env
+.env.*
+!.env.example
+*.secret
+*.secret.*
+*.key
+*.pem
+*.crt
+*.url
+subscriptions/
+subscription*.yaml
+subscription*.yml
+hoopa.local.*
+config.local.*
+mihomo.local.*
+
+# Runtime state, databases & logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.pid
+*.sock
+*.log
+
+# Build & test outputs (Go and general)
+/hoopa
+/hoopa.exe
+bin/
+dist/
+build/
+coverage.out
+coverage.html
+*.test
+*.prof
+
+# Python / Node temporary caches (if local helper tools are run nearby)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
