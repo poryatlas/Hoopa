@@ -1,0 +1,475 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/route"
+	"github.com/poryatlas/hoopa/internal/store"
+	"golang.org/x/sys/unix"
+)
+
+type Options struct {
+	Listen               string
+	PeerVerify           core.PeerVerifyFunc
+	ValidateExec         core.ValidateExecFunc
+	SettlementTimeout    time.Duration
+	DelayRequestDeadline time.Duration
+	ConnWrapHook         func(net.Conn) net.Conn
+
+	afterWAL        func(context.Context)
+	beforeApplyLock func(context.Context)
+	beforeLaunch    func(context.Context)
+	stateIO         func(name string, op stateFileOperation, perform func() error) error
+	getSelector     func(context.Context, *core.Client, string) (core.Group, error)
+	putSelector     func(context.Context, *core.Client, string, string) (core.MutationResult, error)
+	reload          func(context.Context, *core.Client, []byte) (core.MutationResult, error)
+	signalCore      func(int, unix.Signal) error
+	waitLogDrain    func(context.Context, *store.Root) (bool, error)
+	beforeProbeWait func()
+}
+
+type Server struct {
+	paths      store.Paths
+	opts       Options
+	daemonLock *store.DaemonLock
+	state      *store.Root
+	discovery  store.DaemonDiscovery
+	shutdown   shutdownCoord
+
+	// Lock order: daemon flock, runtimeMu, config flock, probeBudgetMu.
+	runtimeMu           sync.Mutex
+	current             store.RuntimeState
+	coreBinary          string
+	pendingStateDirSync bool
+	unconfirmedW1TxID   string
+	txDispatches        map[string]dispatchCounts
+
+	coreMutationEpoch     atomic.Uint64
+	selectionEpoch        atomic.Uint64
+	unreconciledCoreDrift atomic.Bool
+	// Read-only route views sample this without taking runtimeMu.
+	w2DirSyncPendingTxID   atomic.Pointer[string]
+	receiptSyncPendingTxID atomic.Pointer[string]
+
+	probeRPCContext     context.Context
+	probeBudgetMu       sync.Mutex
+	probeBudgetCond     *sync.Cond
+	budgetEpoch         uint64
+	budgetGen           uint64
+	budgetSnapshotID    string
+	budgetDirty         bool
+	budgetDirtySeq      uint64
+	budgetSealed        bool
+	budgetRoutes        map[string]store.ActiveRouteState
+	currentBudgetCoreID route.CoreIdentity
+	probeWindow         *probeWindow
+	delaySampleSeq      uint64
+	lastDelays          map[string]delaySample
+}
+
+type shutdownCoord struct {
+	mu                  sync.Mutex
+	draining            bool
+	mutatingWG          sync.WaitGroup
+	delayRequests       int
+	preflightCtx        context.Context
+	preflightCancel     context.CancelFunc
+	streamCtx           context.Context
+	streamCancel        context.CancelFunc
+	probeDispatchCtx    context.Context
+	probeDispatchCancel context.CancelFunc
+	requested           chan struct{}
+}
+
+func (c *shutdownCoord) admitMutation() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.draining {
+		return false
+	}
+	c.mutatingWG.Add(1)
+	return true
+}
+
+func (c *shutdownCoord) drain() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.draining {
+		c.draining = true
+		c.preflightCancel()
+		c.streamCancel()
+		c.probeDispatchCancel()
+		close(c.requested)
+	}
+}
+
+func (c *shutdownCoord) preflight(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.preflightCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func daemonStopping() *store.ErrorInfo {
+	return store.ControlError("daemon_stopping", "The daemon is stopping", nil)
+}
+
+// Run takes ownership of the state directory until shutdown completes.
+// Managed children are detached and remain active after normal shutdown.
+func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
+	if opts.Listen != "" {
+		if _, err := store.ParseLoopbackAddrPort(opts.Listen); err != nil {
+			return err
+		}
+	}
+	if opts.SettlementTimeout <= 0 || opts.SettlementTimeout > 60*time.Second {
+		opts.SettlementTimeout = 60 * time.Second
+	}
+	lock, err := paths.LockDaemon()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	s := &Server{paths: paths, opts: opts, daemonLock: lock, state: lock.Root()}
+	s.probeBudgetCond = sync.NewCond(&s.probeBudgetMu)
+	s.shutdown.requested = make(chan struct{})
+	s.shutdown.preflightCtx, s.shutdown.preflightCancel = context.WithCancel(context.Background())
+	defer s.shutdown.preflightCancel()
+	s.shutdown.streamCtx, s.shutdown.streamCancel = context.WithCancel(context.Background())
+	defer s.shutdown.streamCancel()
+	s.shutdown.probeDispatchCtx, s.shutdown.probeDispatchCancel = context.WithCancel(context.Background())
+	defer s.shutdown.probeDispatchCancel()
+	probeRPCContext, stopProbeRPCs := context.WithCancel(context.Background())
+	s.probeRPCContext = probeRPCContext
+	defer stopProbeRPCs()
+
+	listen, err := s.startup(ctx)
+	if err != nil {
+		return err
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", listen)
+	if err != nil {
+		return fmt.Errorf("bind daemon: %w", err)
+	}
+	defer listener.Close()
+	runtime, err := paths.OpenRuntime(true)
+	if err != nil {
+		return err
+	}
+	defer runtime.Close()
+	s.discovery, err = makeDiscovery(paths, listen)
+	if err != nil {
+		return err
+	}
+	if err := runtime.WriteJSONAtomic(store.DaemonDiscoveryFile, s.discovery); err != nil {
+		return errors.Join(err, s.removeDiscovery(runtime))
+	}
+	defer func() { err = errors.Join(err, s.removeDiscovery(runtime)) }()
+
+	httpServer := &http.Server{
+		Handler:           s.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+	served := make(chan error, 1)
+	go func() { served <- httpServer.Serve(listener) }()
+	select {
+	case <-s.shutdown.requested:
+	case <-ctx.Done():
+	case serveErr := <-served:
+		if !errors.Is(serveErr, http.ErrServerClosed) {
+			err = serveErr
+		}
+	}
+	s.shutdown.drain()
+	deadline, cancel := context.WithTimeout(context.Background(), s.opts.SettlementTimeout+5*time.Second)
+	shutdownErr := httpServer.Shutdown(deadline)
+	cancel()
+	if shutdownErr != nil {
+		_ = httpServer.Close()
+	}
+	s.shutdown.mutatingWG.Wait()
+	return errors.Join(err, shutdownErr, s.sealProbeBudget())
+}
+
+func makeDiscovery(paths store.Paths, listen string) (store.DaemonDiscovery, error) {
+	bootID, err := platform.BootID()
+	if err != nil {
+		return store.DaemonDiscovery{}, err
+	}
+	pid := os.Getpid()
+	start, err := platform.ProcessStarttime(pid)
+	if err != nil {
+		return store.DaemonDiscovery{}, err
+	}
+	dev, ino, err := platform.ProcessExeIdentity(pid)
+	if err != nil {
+		return store.DaemonDiscovery{}, err
+	}
+	token, err := store.NewCoreSecret()
+	if err != nil {
+		return store.DaemonDiscovery{}, err
+	}
+	return store.DaemonDiscovery{
+		SchemaVersion: store.SchemaVersion, APIVersion: "v1", StateDir: paths.StateDir, ConfigDir: paths.ConfigDir,
+		BootID: bootID, UID: os.Geteuid(), PID: pid, Starttime: start, ExeDev: dev, ExeIno: ino,
+		Listen: listen, Token: token, StartedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (s *Server) removeDiscovery(runtime *store.Root) error {
+	disk, err := store.ReadDaemonDiscovery(runtime)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if disk.PID != s.discovery.PID || disk.Starttime != s.discovery.Starttime || disk.Token != s.discovery.Token {
+		return nil
+	}
+	return runtime.RemoveFile(store.DaemonDiscoveryFile)
+}
+
+func (s *Server) handler() http.Handler {
+	api := http.NewServeMux()
+	api.HandleFunc("GET /v1/status", s.handleStatus)
+	api.HandleFunc("POST /v1/daemon/stop", s.handleStopDaemon)
+	api.HandleFunc("POST /v1/apply", s.handleApply)
+	api.HandleFunc("GET /v1/apply/last", s.handleApplyLast)
+	api.HandleFunc("POST /v1/rollback", s.handleRollback)
+	api.HandleFunc("GET /v1/routes", s.handleRoutes)
+	api.HandleFunc("GET /v1/groups", s.handleGroups)
+	api.HandleFunc("GET /v1/groups/{route}/nodes", s.handleNodes)
+	api.HandleFunc("PUT /v1/groups/{route}/select", s.handleSelect)
+	api.HandleFunc("POST /v1/groups/{route}/delay", s.handleDelay)
+	api.HandleFunc("GET /v1/connections", s.handleConnections)
+	api.HandleFunc("DELETE /v1/connections/{id}", s.handleCloseConnection)
+	api.HandleFunc("DELETE /v1/connections", s.handleCloseConnections)
+	api.HandleFunc("GET /v1/core/status", s.handleCoreStatus)
+	api.HandleFunc("POST /v1/core/start", s.handleCoreStart)
+	api.HandleFunc("POST /v1/core/stop", s.handleCoreStop)
+	api.HandleFunc("POST /v1/core/restart", s.handleCoreRestart)
+	api.HandleFunc("GET /v1/core/logs", s.handleCoreLogs)
+	protected := s.authorize(api)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/") {
+			protected.ServeHTTP(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	})
+}
+
+func (s *Server) handleStopDaemon(w http.ResponseWriter, r *http.Request) {
+	if err := readRequest(r, &struct{}{}); err != nil {
+		writeError(w, err)
+		return
+	}
+	s.shutdown.drain()
+	writeSuccess(w, map[string]any{
+		"stopping": true, "core_preserved": true, "pid": s.discovery.PID, "starttime": s.discovery.Starttime,
+	})
+}
+
+func (s *Server) mutation(w http.ResponseWriter, r *http.Request, op func(context.Context) (any, error)) {
+	s.mutationResponse(r.Context(), op).write(w)
+}
+
+func (s *Server) mutationResponse(ctx context.Context, op func(context.Context) (any, error)) jsonResponse {
+	return s.runtimeResponse(ctx, func(ctx context.Context) (any, error) {
+		if err := s.reconcileOrBlockPendingTx(ctx, false); err != nil {
+			return nil, err
+		}
+		return op(ctx)
+	}, nil)
+}
+
+func (s *Server) runtimeResponse(ctx context.Context, op func(context.Context) (any, error), duringDrain func() (any, error)) jsonResponse {
+	admitted := s.shutdown.admitMutation()
+	if admitted {
+		defer s.shutdown.mutatingWG.Done()
+	} else if duringDrain == nil {
+		return prepareResponse(nil, daemonStopping())
+	}
+	// Shutdown cancels preflight waits. WAL settlement uses settlement(),
+	// which keeps its own deadline after the request has been canceled.
+	ctx, cancel := s.shutdown.preflight(ctx)
+	defer cancel()
+	s.runtimeMu.Lock()
+	defer s.runtimeMu.Unlock()
+	if !admitted || s.shutdown.preflightCtx.Err() != nil {
+		if duringDrain != nil {
+			return prepareResponse(duringDrain())
+		}
+		return prepareResponse(nil, daemonStopping())
+	}
+	if err := ctx.Err(); err != nil {
+		return prepareResponse(nil, err)
+	}
+	return prepareResponse(op(ctx))
+}
+
+func (s *Server) settlement(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), s.opts.SettlementTimeout)
+}
+
+func readRequest(r *http.Request, target any) error {
+	invalid := func() error {
+		return store.ControlError("invalid_request", "Expected one JSON object of at most 1 MiB with supported fields", nil)
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return invalid()
+	}
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 || body[0] != '{' {
+		return invalid()
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(target); err != nil {
+		return invalid()
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return invalid()
+	}
+	fields := json.NewDecoder(bytes.NewReader(body))
+	_, _ = fields.Token() // The first token was validated above.
+	seen := make(map[string]bool)
+	for fields.More() {
+		key, err := fields.Token()
+		if err != nil {
+			return invalid()
+		}
+		name := key.(string)
+		if name != strings.ToLower(name) || seen[name] || fields.Decode(&extra) != nil || bytes.Equal(extra, []byte("null")) {
+			return invalid()
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
+type response struct {
+	SchemaVersion string           `json:"schema_version"`
+	OK            bool             `json:"ok"`
+	Data          any              `json:"data,omitempty"`
+	Error         *store.ErrorInfo `json:"error,omitempty"`
+}
+
+func writeSuccess(w http.ResponseWriter, data any) {
+	prepareResponse(data, nil).write(w)
+}
+
+func writeError(w http.ResponseWriter, err error) {
+	prepareResponse(nil, err).write(w)
+}
+
+func controlError(err error) *store.ErrorInfo {
+	var info *store.ErrorInfo
+	switch {
+	case errors.As(err, &info):
+		return info
+	case errors.Is(err, store.ErrValidation):
+		return store.ControlError("validation_failed", err.Error(), nil)
+	case errors.Is(err, context.Canceled):
+		return store.ControlError("request_canceled", "Request canceled", nil)
+	case errors.Is(err, context.DeadlineExceeded):
+		return store.ControlError("request_timeout", "Request deadline expired", nil)
+	default:
+		return store.ControlError("internal_error", err.Error(), nil)
+	}
+}
+
+type jsonResponse struct {
+	status int
+	body   []byte
+}
+
+func prepareResponse(data any, err error) jsonResponse {
+	status := http.StatusOK
+	result := response{SchemaVersion: store.SchemaVersion, OK: true, Data: data}
+	if err != nil {
+		result = response{SchemaVersion: store.SchemaVersion, Error: controlError(err)}
+		status, _ = store.ControlErrorStatus(result.Error.Code)
+	}
+	var body bytes.Buffer
+	encoder := json.NewEncoder(&body)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(result); err != nil {
+		status = http.StatusInternalServerError
+		body.Reset()
+		_ = encoder.Encode(response{SchemaVersion: store.SchemaVersion,
+			Error: store.ControlError("internal_error", "Could not encode the response", nil)})
+	}
+	return jsonResponse{status: status, body: body.Bytes()}
+}
+
+func (r jsonResponse) write(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Second))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(r.status)
+	_, _ = w.Write(r.body)
+}
+
+func (s *Server) advanceEpoch() {
+	s.probeBudgetMu.Lock()
+	defer s.probeBudgetMu.Unlock()
+	s.budgetEpoch = s.coreMutationEpoch.Add(1)
+	s.probeBudgetCond.Broadcast()
+}
+
+func (s *Server) markDrift() {
+	s.probeBudgetMu.Lock()
+	defer s.probeBudgetMu.Unlock()
+	s.unreconciledCoreDrift.Store(true)
+	if !s.budgetDirty {
+		s.budgetDirtySeq++
+	}
+	s.budgetDirty = true
+	s.probeBudgetCond.Broadcast()
+}
+
+func (s *Server) publishMemory(state store.RuntimeState) {
+	s.current = state
+	s.probeBudgetMu.Lock()
+	defer s.probeBudgetMu.Unlock()
+	s.budgetGen = state.Generation
+	if s.budgetSnapshotID != state.ActiveSnapshotID {
+		s.lastDelays = nil
+	}
+	s.budgetSnapshotID = state.ActiveSnapshotID
+	s.budgetRoutes = maps.Clone(state.Routes)
+	s.budgetDirty = false
+	s.unreconciledCoreDrift.Store(false)
+	s.probeBudgetCond.Broadcast()
+}
+
+func removeFile(root *store.Root, name string) error {
+	err := root.RemoveFile(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
