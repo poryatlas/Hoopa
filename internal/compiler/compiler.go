@@ -1,0 +1,682 @@
+package compiler
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/policy"
+	"github.com/poryatlas/hoopa/internal/route"
+	"github.com/poryatlas/hoopa/internal/store"
+	"github.com/poryatlas/hoopa/internal/sub"
+	"go.yaml.in/yaml/v3"
+)
+
+const (
+	DryRunSecret    = "hoopa-dryrun-ephemeral-secret"
+	maxRenderedYAML = 32 << 20
+)
+
+type Options struct {
+	DaemonListen string
+	PriorRoutes  map[string]store.ActiveRouteState
+	Secret       string
+}
+
+type Candidate struct {
+	store.SnapshotBundle
+	Config              store.Config
+	DesiredInputsSHA256 string
+}
+
+func invalidf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", store.ErrValidation, fmt.Sprintf(format, args...))
+}
+
+// Compile reads one desired-state view under the caller's config lock. It
+// composes and checks the complete bundle in memory, without mutating state.
+func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate, error) {
+	if opts.Secret == "" {
+		return Candidate{}, invalidf("compilation requires a controller secret")
+	}
+	configRoot := lock.Root()
+	cfg, configBytes, err := lock.LoadConfigBytes(opts.DaemonListen)
+	if err != nil {
+		return Candidate{}, err
+	}
+	controller, _ := store.ParseLoopbackAddrPort(cfg.Core.ControllerListen)
+	cfg.Core.ControllerListen = controller.String()
+	routes, err := route.LoadRoutes(lock)
+	if err != nil {
+		return Candidate{}, err
+	}
+	subscriptions, err := loadSubscriptions(configRoot, cache, routes.Routes)
+	if err != nil {
+		return Candidate{}, err
+	}
+	declared := make(map[string]struct{}, len(subscriptions))
+	for name := range subscriptions {
+		declared[name] = struct{}{}
+	}
+	if err := route.ValidateRoutes(routes.Routes, cfg, opts.DaemonListen, declared); err != nil {
+		return Candidate{}, err
+	}
+	if err := validatePortHandoffs(routes.Routes, opts.PriorRoutes); err != nil {
+		return Candidate{}, err
+	}
+	routing, err := policy.LoadRoutingPolicy(configRoot)
+	if err != nil {
+		return Candidate{}, err
+	}
+	gfwlist, err := policy.LoadGFWList(cache, routing.GFWList.Enabled)
+	if err != nil {
+		return Candidate{}, err
+	}
+	override, err := policy.LoadOverride(configRoot)
+	if err != nil {
+		return Candidate{}, err
+	}
+
+	manifest := store.RuntimeSnapshot{
+		SchemaVersion: store.SchemaVersion, CompilerVersion: store.CompilerVersionV1,
+		ControllerListen: cfg.Core.ControllerListen, SubscriptionDigests: make(map[string]string),
+		GeoDataDigests: make(map[string]string), Routes: []store.SnapshotRoute{},
+	}
+	proxies := []*yaml.Node{}
+	for _, name := range slices.Sorted(maps.Keys(subscriptions)) {
+		source := subscriptions[name]
+		if source.SHA256 != "" {
+			manifest.SubscriptionDigests[name] = source.SHA256
+		}
+		for _, node := range source.Nodes {
+			proxies = append(proxies, node.Config)
+		}
+	}
+
+	slices.SortFunc(routes.Routes, func(a, b route.Route) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	var compiled topology
+	compiled.Rules = []string{"MATCH,DIRECT"}
+	compiled.Listeners = []listener{}
+	compiled.Groups = []selector{}
+	var subrules []yamlField
+	for _, r := range routes.Routes {
+		if r.Type == route.External {
+			continue
+		}
+		candidates, err := filterCandidates(r, subscriptions)
+		if err != nil {
+			return Candidate{}, err
+		}
+		empty := len(candidates) == 0
+		if empty && r.EffectiveEmptyPolicy() == "block" {
+			return Candidate{}, invalidf("route %q has no eligible proxy candidates", r.Name)
+		}
+		host := r.EffectiveListenHost(cfg)
+		sr := store.SnapshotRoute{
+			Name: r.Name, Type: string(r.Type), ListenHost: host, ListenPort: r.ListenPort,
+			ProxyURL:  route.ListenProxyURL(host, r.ListenPort),
+			NoProxy:   route.MergeNoProxy(cfg.Env.DefaultNoProxy, r.NoProxy),
+			GroupName: "hoopa-route::" + r.Name, ListenerName: "hoopa-in::" + r.Name,
+			EmptyPolicy: r.EffectiveEmptyPolicy(), EmptyRejected: empty, Candidates: candidates,
+		}
+		target := sr.GroupName
+		if empty {
+			target = "REJECT"
+		} else {
+			compiled.Groups = append(compiled.Groups, selector{Name: target, Type: "select", Proxies: candidates})
+		}
+		inbound := listener{Name: sr.ListenerName, Type: "mixed", Listen: host, Port: r.ListenPort, UDP: false}
+		if r.Type == route.Pinned {
+			inbound.Proxy = target
+		} else {
+			sr.SubruleName = "hoopa-subrule::" + r.Name
+			inbound.Rule = sr.SubruleName
+			subrules = append(subrules, yamlField{sr.SubruleName, splitRules(routing, gfwlist, target)})
+		}
+		compiled.Listeners = append(compiled.Listeners, inbound)
+		manifest.Routes = append(manifest.Routes, sr)
+	}
+	config, err := renderConfig(cfg, opts.Secret, override, proxies, compiled, subrules)
+	if err != nil {
+		return Candidate{}, err
+	}
+	parsed, err := checkTopology(config, manifest.Routes)
+	if err != nil {
+		return Candidate{}, err
+	}
+	needs := scanGeoData(parsed)
+	geodata, err := needs.load(cache, cfg.Core.GeoDataDir)
+	if err != nil {
+		return Candidate{}, err
+	}
+	for name, data := range geodata {
+		manifest.GeoDataDigests[name] = store.SHA256Hex(data)
+	}
+	if err := manifest.SetDigests(store.SHA256Hex(config)); err != nil {
+		return Candidate{}, err
+	}
+	inputDigest, err := desiredInputsDigest(lock, configBytes, cache, subscriptions, routing.GFWList.Enabled, manifest)
+	if err != nil {
+		return Candidate{}, err
+	}
+	return Candidate{
+		SnapshotBundle: store.SnapshotBundle{Manifest: manifest, YAML: config, GeoData: geodata},
+		Config:         cfg, DesiredInputsSHA256: inputDigest,
+	}, nil
+}
+
+func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *store.Root, subscriptions map[string]sub.Subscription, gfwEnabled bool, manifest store.RuntimeSnapshot) (string, error) {
+	routeBytes, err := lock.ReadRoutes()
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	inputs := map[string]string{"routes": store.SHA256Hex(routeBytes), "snapshot": manifest.SnapshotID}
+	if configBytes != nil {
+		inputs["config/"+store.ConfigFile] = store.SHA256Hex(configBytes)
+	}
+	record := func(root *store.Root, role, name string) error {
+		data, err := root.ReadFile(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		inputs[role+"/"+name] = store.SHA256Hex(data)
+		return nil
+	}
+	for _, name := range []string{"routing.yaml", "override.yaml"} {
+		if err := record(lock.Root(), "config", name); err != nil {
+			return "", err
+		}
+	}
+	for name := range subscriptions {
+		if err := record(lock.Root(), "config", "subscriptions/"+name+".yaml"); err != nil {
+			return "", err
+		}
+		if err := record(cache, "cache", "subscriptions/"+name+".meta.json"); err != nil {
+			return "", err
+		}
+	}
+	if gfwEnabled {
+		if err := record(cache, "cache", "gfwlist/meta.json"); err != nil {
+			return "", err
+		}
+	}
+	data, err := store.CanonicalJSON(inputs)
+	if err != nil {
+		return "", err
+	}
+	return store.SHA256Hex(data), nil
+}
+
+func loadSubscriptions(config, cache *store.Root, routes []route.Route) (map[string]sub.Subscription, error) {
+	all := make(map[string]sub.Subscription)
+	for _, r := range routes {
+		if err := r.Validate(); err != nil {
+			return nil, err
+		}
+		for _, name := range r.Subscriptions {
+			if _, loaded := all[name]; loaded {
+				continue
+			}
+			if _, err := sub.LoadSource(config, name); err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return nil, invalidf("route %q references undeclared subscription %q", r.Name, name)
+				}
+				return nil, err
+			}
+			cached, err := sub.LoadCached(cache, name)
+			if err != nil {
+				return nil, err
+			}
+			all[name] = cached
+		}
+	}
+	return all, nil
+}
+
+func validatePortHandoffs(routes []route.Route, prior map[string]store.ActiveRouteState) error {
+	priorPorts := make(map[uint16]string, len(prior))
+	for name, active := range prior {
+		priorPorts[active.ListenPort] = name
+	}
+	for _, r := range routes {
+		if active, exists := prior[r.Name]; exists && active.Type != string(r.Type) {
+			return invalidf("route %q must be released before changing its published type", r.Name)
+		}
+		if owner, occupied := priorPorts[r.ListenPort]; occupied && owner != r.Name && r.Type != route.External {
+			return invalidf("route %q cannot take published port %d until route %q releases it", r.Name, r.ListenPort, owner)
+		}
+	}
+	return nil
+}
+
+func filterCandidates(r route.Route, all map[string]sub.Subscription) ([]string, error) {
+	nodes := make(map[string]sub.Node)
+	ordered := []string{}
+	for _, name := range r.Subscriptions {
+		for _, node := range all[name].Nodes {
+			if _, seen := nodes[node.Name]; !seen {
+				ordered = append(ordered, node.Name)
+				nodes[node.Name] = node
+			}
+		}
+	}
+	if len(r.Filter.Nodes) > 0 {
+		ordered = r.Filter.Nodes
+	}
+	include := compileRegexps(r.Filter.Include)
+	exclude := compileRegexps(r.Filter.Exclude)
+	candidates := []string{}
+	eligible := make(map[string]sub.Node)
+	for _, name := range ordered {
+		if node, exists := nodes[name]; exists && (len(include) == 0 || matchesOne(include, name)) && !matchesOne(exclude, name) {
+			if _, seen := eligible[name]; !seen {
+				eligible[name] = node
+				candidates = append(candidates, name)
+			}
+		}
+	}
+	if err := checkDialerClosure(r.Name, candidates, eligible); err != nil {
+		return nil, err
+	}
+	return candidates, nil
+}
+
+func compileRegexps(patterns []string) []*regexp.Regexp {
+	expressions := make([]*regexp.Regexp, len(patterns))
+	for i, pattern := range patterns {
+		expressions[i] = regexp.MustCompile(pattern) // validated by Route.Validate
+	}
+	return expressions
+}
+
+func matchesOne(patterns []*regexp.Regexp, name string) bool {
+	for _, pattern := range patterns {
+		if pattern.MatchString(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkDialerClosure(routeName string, candidates []string, eligible map[string]sub.Node) error {
+	// For each unvisited root, the only outgoing edge is its dialer. A node
+	// marked visiting during this walk is part of a cycle.
+	const (
+		visiting = 1
+		verified = 2
+	)
+	status := make(map[string]int, len(candidates))
+	for _, name := range candidates {
+		var path []string
+		for at := name; at != "" && status[at] != verified; {
+			node, exists := eligible[at]
+			if !exists {
+				return invalidf("route %q has a dialer-proxy dependency excluded from its candidates", routeName)
+			}
+			if status[at] == visiting {
+				return invalidf("route %q has a dialer-proxy cycle", routeName)
+			}
+			status[at] = visiting
+			path = append(path, at)
+			at = node.DialerProxy
+		}
+		for _, at := range path {
+			status[at] = verified
+		}
+	}
+	return nil
+}
+
+func splitRules(p policy.RoutingPolicy, domains []string, target string) []string {
+	rules := make([]string, 0, len(p.Whitelist)+len(p.Blacklist)+len(domains)+1)
+	for _, entry := range p.Whitelist {
+		rules = append(rules, entry.MihomoRule("DIRECT"))
+	}
+	for _, entry := range p.Blacklist {
+		rules = append(rules, entry.MihomoRule(target))
+	}
+	for _, domain := range domains {
+		rules = append(rules, policy.Rule{Type: "domain_suffix", Value: domain}.MihomoRule(target))
+	}
+	seen := make(map[string]struct{}, len(rules))
+	unique := rules[:0]
+	for _, entry := range rules {
+		if _, exists := seen[entry]; !exists {
+			unique = append(unique, entry)
+			seen[entry] = struct{}{}
+		}
+	}
+	return append(unique, "MATCH,DIRECT")
+}
+
+type yamlField struct {
+	key   string
+	value any
+}
+
+func yamlMapping(fields []yamlField) (*yaml.Node, error) {
+	mapping := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	for _, field := range fields {
+		key := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: field.key}
+		value, err := yamlValueNode(field.key, field.value)
+		if err != nil {
+			return nil, err
+		}
+		mapping.Content = append(mapping.Content, key, value)
+	}
+	return mapping, nil
+}
+
+func yamlValueNode(fieldKey string, raw any) (*yaml.Node, error) {
+	switch typed := raw.(type) {
+	case *yaml.Node:
+		return typed, nil
+	case []*yaml.Node:
+		return &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: typed}, nil
+	case []string:
+		return yamlStringSeq(typed), nil
+	case []selector:
+		items := make([]*yaml.Node, 0, len(typed))
+		for _, group := range typed {
+			items = append(items, &yaml.Node{
+				Kind: yaml.MappingNode, Tag: "!!map",
+				Content: []*yaml.Node{
+					yamlStr("name"), yamlStr(group.Name),
+					yamlStr("type"), yamlStr(group.Type),
+					yamlStr("proxies"), yamlStringSeq(group.Proxies),
+				},
+			})
+		}
+		return &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: items}, nil
+	case []listener:
+		items := make([]*yaml.Node, 0, len(typed))
+		for _, l := range typed {
+			content := []*yaml.Node{
+				yamlStr("name"), yamlStr(l.Name),
+				yamlStr("type"), yamlStr(l.Type),
+				yamlStr("listen"), yamlStr(l.Listen),
+				yamlStr("port"), {Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.FormatUint(uint64(l.Port), 10)},
+				yamlStr("udp"), {Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(l.UDP)},
+			}
+			if l.Proxy != "" {
+				content = append(content, yamlStr("proxy"), yamlStr(l.Proxy))
+			}
+			if l.Rule != "" {
+				content = append(content, yamlStr("rule"), yamlStr(l.Rule))
+			}
+			items = append(items, &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: content})
+		}
+		return &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: items}, nil
+	default:
+		var value yaml.Node
+		if err := value.Encode(raw); err != nil {
+			return nil, fmt.Errorf("encode Mihomo field %s", fieldKey)
+		}
+		return &value, nil
+	}
+}
+
+func yamlStr(value string) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value}
+}
+
+func yamlStringSeq(values []string) *yaml.Node {
+	items := make([]*yaml.Node, len(values))
+	for i, value := range values {
+		items[i] = yamlStr(value)
+	}
+	return &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: items}
+}
+
+func renderConfig(cfg store.Config, secret string, override policy.Override, proxies []*yaml.Node, topo topology, subrules []yamlField) ([]byte, error) {
+	logLevel := cfg.Core.LogLevel
+	if value, ok := override["log-level"]; ok {
+		logLevel = value.(string)
+	}
+	fields := []yamlField{
+		{"mixed-port", 0},
+		{"allow-lan", false},
+		{"mode", "rule"},
+		{"log-level", logLevel},
+		{"external-controller", cfg.Core.ControllerListen},
+		{"secret", secret},
+		{"profile", map[string]bool{"store-selected": false, "store-fake-ip": false}},
+	}
+	for _, key := range slices.Sorted(maps.Keys(override)) {
+		if key != "log-level" {
+			fields = append(fields, yamlField{key, override[key]})
+		}
+	}
+	subruleMapping, err := yamlMapping(subrules)
+	if err != nil {
+		return nil, err
+	}
+	fields = append(fields,
+		yamlField{"proxies", proxies},
+		yamlField{"proxy-groups", topo.Groups},
+		yamlField{"sub-rules", subruleMapping},
+		yamlField{"listeners", topo.Listeners},
+		yamlField{"rules", &yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle, Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: topo.Rules[0]},
+		}}},
+	)
+	mapping, err := yamlMapping(fields)
+	if err != nil {
+		return nil, err
+	}
+	var out renderedYAML
+	encoder := yaml.NewEncoder(&out)
+	err = encoder.Encode(mapping)
+	if err == nil {
+		err = encoder.Close()
+	}
+	if err != nil {
+		if out.limitErr != nil {
+			return nil, out.limitErr
+		}
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+type renderedYAML struct {
+	bytes.Buffer
+	limitErr error
+}
+
+func (out *renderedYAML) Write(data []byte) (int, error) {
+	if len(data) > maxRenderedYAML-out.Len() {
+		out.limitErr = invalidf("rendered Mihomo YAML exceeds %d bytes", maxRenderedYAML)
+		return 0, out.limitErr
+	}
+	return out.Buffer.Write(data)
+}
+
+type listener struct {
+	Name   string `yaml:"name"`
+	Type   string `yaml:"type"`
+	Listen string `yaml:"listen"`
+	Port   uint16 `yaml:"port"`
+	UDP    bool   `yaml:"udp"`
+	Proxy  string `yaml:"proxy,omitempty"`
+	Rule   string `yaml:"rule,omitempty"`
+}
+
+type selector struct {
+	Name    string   `yaml:"name"`
+	Type    string   `yaml:"type"`
+	Proxies []string `yaml:"proxies"`
+}
+
+type topology struct {
+	Proxies []struct {
+		Name string `yaml:"name"`
+	} `yaml:"proxies"`
+	Groups    []selector          `yaml:"proxy-groups"`
+	SubRules  map[string][]string `yaml:"sub-rules"`
+	Listeners []listener          `yaml:"listeners"`
+	Rules     []string            `yaml:"rules"`
+}
+
+// ValidateTopology checks semantic references that Mihomo -t can silently
+// accept. Use it before validating any derived or retained bundle.
+func ValidateTopology(config []byte, routes []store.SnapshotRoute) error {
+	_, err := checkTopology(config, routes)
+	return err
+}
+
+func checkTopology(config []byte, routes []store.SnapshotRoute) (topology, error) {
+	var t topology
+	doc, err := store.ParseYAML(config)
+	if err != nil {
+		return t, err
+	}
+	if doc.Content[0].Kind != yaml.MappingNode || doc.Decode(&t) != nil {
+		return t, invalidf("invalid compiled Mihomo topology")
+	}
+	if !slices.Equal(t.Rules, []string{"MATCH,DIRECT"}) {
+		return t, invalidf("compiled Mihomo topology requires MATCH,DIRECT global rules")
+	}
+	if len(t.Listeners) != len(routes) {
+		return t, invalidf("compiled listener count does not match managed routes")
+	}
+	proxies := make(map[string]struct{}, len(t.Proxies))
+	for _, p := range t.Proxies {
+		if _, exists := proxies[p.Name]; exists || p.Name == "" {
+			return t, invalidf("compiled topology has a missing or duplicate proxy name")
+		}
+		proxies[p.Name] = struct{}{}
+	}
+	groups := make(map[string]selector, len(t.Groups))
+	for _, group := range t.Groups {
+		if _, exists := groups[group.Name]; exists {
+			return t, invalidf("compiled topology has a duplicate selector")
+		}
+		groups[group.Name] = group
+	}
+	listeners := make(map[string]listener, len(t.Listeners))
+	for _, l := range t.Listeners {
+		if _, exists := listeners[l.Name]; exists {
+			return t, invalidf("compiled topology has a duplicate listener")
+		}
+		listeners[l.Name] = l
+	}
+
+	ruleRouteCount := 0
+	for _, r := range routes {
+		groupName := "hoopa-route::" + r.Name
+		listenerName := "hoopa-in::" + r.Name
+		l, found := listeners[listenerName]
+		if !found || r.ListenerName != listenerName || r.GroupName != groupName ||
+			l.Type != "mixed" || l.UDP || l.Listen != r.ListenHost || l.Port != r.ListenPort {
+			return t, invalidf("invalid compiled listener for route %q", r.Name)
+		}
+		delete(listeners, listenerName)
+		group, exists := groups[groupName]
+		target := groupName
+		if r.EmptyRejected {
+			if exists || r.EmptyPolicy != "reject" || len(r.Candidates) != 0 {
+				return t, invalidf("invalid empty-rejected selector for route %q", r.Name)
+			}
+			target = "REJECT"
+		} else {
+			if !exists || group.Type != "select" || len(group.Proxies) == 0 || !slices.Equal(group.Proxies, r.Candidates) {
+				return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
+			}
+			for _, name := range group.Proxies {
+				if _, ok := proxies[name]; !ok {
+					return t, invalidf("compiled selector for route %q has a missing proxy", r.Name)
+				}
+			}
+			delete(groups, groupName)
+		}
+		switch route.Type(r.Type) {
+		case route.Pinned:
+			if l.Proxy != target || l.Rule != "" || r.SubruleName != "" {
+				return t, invalidf("invalid pinned listener proxy target for route %q", r.Name)
+			}
+		case route.RuleRouted:
+			ruleRouteCount++
+			subruleName := "hoopa-subrule::" + r.Name
+			if l.Proxy != "" || l.Rule != subruleName || r.SubruleName != subruleName ||
+				!validSubRules(t.SubRules[subruleName], target) {
+				return t, invalidf("dangling or invalid compiled sub-rule for route %q", r.Name)
+			}
+		default:
+			return t, invalidf("compiled topology has an invalid route type")
+		}
+	}
+	if len(groups) != 0 {
+		return t, invalidf("compiled topology has an undeclared selector")
+	}
+	if len(t.SubRules) != ruleRouteCount {
+		return t, invalidf("compiled topology has an undeclared sub-rule")
+	}
+	return t, nil
+}
+
+func validSubRules(rules []string, target string) bool {
+	if len(rules) == 0 || rules[len(rules)-1] != "MATCH,DIRECT" {
+		return false
+	}
+	for _, rule := range rules[:len(rules)-1] {
+		fields := strings.Split(rule, ",")
+		var requireNoResolve bool
+		switch fields[0] {
+		case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "GEOSITE":
+		case "IP-CIDR", "IP-CIDR6", "GEOIP":
+			requireNoResolve = true
+		default:
+			return false
+		}
+		size := 3
+		if requireNoResolve {
+			size = 4
+		}
+		if len(fields) != size || fields[1] == "" || (fields[2] != "DIRECT" && fields[2] != target) ||
+			(requireNoResolve && fields[3] != "no-resolve") {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate runs the semantic and GeoData prechecks before dispatching the
+// FD-pinned binary. Both freshly compiled and verified LKG bundles use it.
+func Validate(ctx context.Context, scratch *store.Root, binFD *os.File, bundle store.SnapshotBundle, run core.ValidateExecFunc) error {
+	topo, err := checkTopology(bundle.YAML, bundle.Manifest.Routes)
+	if err != nil {
+		return err
+	}
+	if store.SHA256Hex(bundle.YAML) != bundle.Manifest.MihomoConfigSHA256 {
+		return invalidf("staged Mihomo config digest differs from the manifest")
+	}
+	needs := scanGeoData(topo)
+	if len(needs) != len(bundle.GeoData) || len(needs) != len(bundle.Manifest.GeoDataDigests) {
+		return invalidf("staged GeoData does not match the compiled rules")
+	}
+	for name, categories := range needs {
+		data, ok := bundle.GeoData[name]
+		if !ok || store.SHA256Hex(data) != bundle.Manifest.GeoDataDigests[name] {
+			return invalidf("staged %s digest differs from the manifest", name)
+		}
+		if err := core.ValidateGeoData(name, data, categories); err != nil {
+			return err
+		}
+	}
+	return core.ValidateConfigFD(ctx, scratch, binFD, bundle.YAML, bundle.GeoData, run)
+}

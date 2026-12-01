@@ -1,0 +1,274 @@
+package compiler
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"maps"
+	"reflect"
+	"slices"
+	"time"
+
+	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/route"
+	"github.com/poryatlas/hoopa/internal/store"
+	"golang.org/x/sys/unix"
+)
+
+type DryRunResult struct {
+	Action              string            `json:"action"`
+	Starts              int               `json:"starts"`
+	Reloads             int               `json:"reloads"`
+	EphemeralSecret     bool              `json:"ephemeral_secret"`
+	CandidateSnapshotID string            `json:"candidate_snapshot_id"`
+	MihomoConfigSHA256  string            `json:"mihomo_config_sha256"`
+	RuntimeInputSHA256  string            `json:"runtime_input_sha256"`
+	PlannedListeners    []plannedListener `json:"planned_listeners"`
+	RouteDiff           routeDiff         `json:"route_diff"`
+}
+
+type plannedListener struct {
+	Route    string `json:"route"`
+	Protocol string `json:"protocol"`
+	Host     string `json:"host"`
+	Port     uint16 `json:"port"`
+	ProxyURL string `json:"proxy_url"`
+}
+
+type routeDiff struct {
+	Added         []string      `json:"added"`
+	Removed       []string      `json:"removed"`
+	Changed       []routeChange `json:"changed"`
+	Unchanged     []string      `json:"unchanged"`
+	GlobalChanges []string      `json:"global_changes"`
+}
+
+type routeChange struct {
+	Name   string   `json:"name"`
+	Fields []string `json:"fields"`
+}
+
+// DryRun compiles and validates a single desired-state view. Only the
+// validation directory under paths.TmpDir is writable during this operation.
+func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run core.ValidateExecFunc) (DryRunResult, error) {
+	if err := paths.ValidateRoleDirectories(); err != nil {
+		return DryRunResult{}, err
+	}
+	lock, err := paths.LockConfigContext(ctx, false)
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	defer lock.Close()
+	state, err := openReadOnlyRole(paths.StateDir)
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	if state != nil {
+		defer state.Close()
+	}
+	current, err := store.ReadRuntimeState(state, paths.ConfigDir)
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	secret, err := store.ReadCoreSecret(state)
+	ephemeral := errors.Is(err, fs.ErrNotExist)
+	if ephemeral {
+		secret = DryRunSecret
+	} else if err != nil {
+		return DryRunResult{}, err
+	}
+	cache, err := openReadOnlyRole(paths.CacheDir)
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	if cache != nil {
+		defer cache.Close()
+	}
+	candidate, err := Compile(lock, cache, Options{DaemonListen: daemonListen, PriorRoutes: current.Routes, Secret: secret})
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	manifest := candidate.Manifest
+	live, err := liveCore(state)
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	if live != nil && manifest.ControllerListen != live.ControllerListen {
+		return DryRunResult{}, invalidf("cannot change core.controller_listen while Mihomo is running")
+	}
+	var prior store.SnapshotBundle
+	if current.ActiveSnapshotID != "" {
+		prior, err = store.ReadSnapshot(state, current.ActiveSnapshotID)
+		if err != nil {
+			return DryRunResult{}, invalidf("active snapshot is missing or corrupt")
+		}
+	}
+	diff, err := compareSnapshots(prior, candidate.SnapshotBundle)
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	scratch, err := store.OpenRoot(paths.TmpDir, true)
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	defer scratch.Close()
+	binary, identity, err := core.OpenMihomoBinary(candidate.Config.Core.Binary)
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	defer binary.Close()
+	validationBinary := binary
+	if live != nil && !ephemeral && live.LoadedGeoDataDigests != nil && maps.Equal(live.LoadedGeoDataDigests, manifest.GeoDataDigests) &&
+		(identity.Dev != live.ExeDev || identity.Ino != live.ExeIno) {
+		taint, err := route.ReadSelectorTaint(state)
+		if err != nil {
+			return DryRunResult{}, err
+		}
+		if (taint == nil || taint.CoreIdentity != live.CoreIdentity || len(taint.TaintedGroups) == 0) &&
+			confirmLiveController(ctx, live, secret) {
+			if running, err := core.OpenRunningMihomoBinary(live.ProcessIdentity); err == nil {
+				defer running.Close()
+				validationBinary = running
+			}
+		}
+	}
+	validation, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := Validate(validation, scratch, validationBinary, candidate.SnapshotBundle, run); err != nil {
+		return DryRunResult{}, err
+	}
+	listeners := make([]plannedListener, 0, len(manifest.Routes))
+	for _, r := range manifest.Routes {
+		listeners = append(listeners, plannedListener{r.Name, "tcp", r.ListenHost, r.ListenPort, r.ProxyURL})
+	}
+	return DryRunResult{
+		Action: "dry_run", EphemeralSecret: ephemeral, CandidateSnapshotID: manifest.SnapshotID,
+		MihomoConfigSHA256: manifest.MihomoConfigSHA256, RuntimeInputSHA256: manifest.RuntimeInputSHA256,
+		PlannedListeners: listeners, RouteDiff: diff,
+	}, nil
+}
+
+func confirmLiveController(ctx context.Context, live *core.CoreRuntimeState, secret string) bool {
+	client, err := live.NewClient(secret, nil)
+	if err != nil {
+		return false
+	}
+	defer client.CloseIdleConnections()
+	check, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err = client.Version(check)
+	return err == nil
+}
+
+func liveCore(state *store.Root) (*core.CoreRuntimeState, error) {
+	runtime, err := core.ReadRuntime(state)
+	if err != nil || runtime == nil {
+		return runtime, err
+	}
+	fd, err := platform.OpenVerifiedPidfd(runtime.ProcessIdentity)
+	if core.IsStaleProcess(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	unix.Close(fd)
+	return runtime, nil
+}
+
+func openReadOnlyRole(path string) (*store.Root, error) {
+	root, err := store.OpenRoot(path, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return root, err
+}
+
+type diffConfig struct {
+	LogLevel string              `yaml:"log-level"`
+	Proxies  []any               `yaml:"proxies"`
+	SubRules map[string][]string `yaml:"sub-rules"`
+	Extra    map[string]any      `yaml:",inline"`
+}
+
+func diffConfigFor(config []byte) (diffConfig, error) {
+	var out diffConfig
+	doc, err := store.ParseYAML(config)
+	if err != nil || doc.Decode(&out) != nil {
+		return out, invalidf("could not read compiled snapshot settings")
+	}
+	// Remaining top-level settings are the scalar override fields. The
+	// effective log level has its own projection even when overridden.
+	for _, key := range []string{"mixed-port", "allow-lan", "mode", "external-controller", "secret", "profile", "proxy-groups", "listeners", "rules"} {
+		delete(out.Extra, key)
+	}
+	return out, nil
+}
+
+func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) {
+	diff := routeDiff{Added: []string{}, Removed: []string{}, Changed: []routeChange{}, Unchanged: []string{}, GlobalChanges: []string{}}
+	oldRoutes := make(map[string]store.SnapshotRoute, len(prior.Manifest.Routes))
+	var oldConfig, newConfig diffConfig
+	if prior.Manifest.SnapshotID != "" {
+		var err error
+		if oldConfig, err = diffConfigFor(prior.YAML); err != nil {
+			return diff, err
+		}
+		if newConfig, err = diffConfigFor(candidate.YAML); err != nil {
+			return diff, err
+		}
+		diff.GlobalChanges = changedFields(
+			fieldChange{"controller_listen", prior.Manifest.ControllerListen != candidate.Manifest.ControllerListen},
+			fieldChange{"geodata_digests", !maps.Equal(prior.Manifest.GeoDataDigests, candidate.Manifest.GeoDataDigests)},
+			fieldChange{"log_level", oldConfig.LogLevel != newConfig.LogLevel},
+			fieldChange{"override", !maps.EqualFunc(oldConfig.Extra, newConfig.Extra, reflect.DeepEqual)},
+			fieldChange{"proxy_definitions", !slices.EqualFunc(oldConfig.Proxies, newConfig.Proxies, reflect.DeepEqual)},
+		)
+	}
+	for _, r := range prior.Manifest.Routes {
+		oldRoutes[r.Name] = r
+	}
+	for _, r := range candidate.Manifest.Routes {
+		old, exists := oldRoutes[r.Name]
+		if !exists {
+			diff.Added = append(diff.Added, r.Name)
+			continue
+		}
+		delete(oldRoutes, r.Name)
+		fields := changedFields(
+			fieldChange{"candidates", !slices.Equal(old.Candidates, r.Candidates)},
+			fieldChange{"empty_policy", old.EmptyPolicy != r.EmptyPolicy},
+			fieldChange{"empty_rejected", old.EmptyRejected != r.EmptyRejected},
+			fieldChange{"listen_host", old.ListenHost != r.ListenHost},
+			fieldChange{"listen_port", old.ListenPort != r.ListenPort},
+			fieldChange{"no_proxy", !slices.Equal(old.NoProxy, r.NoProxy)},
+			fieldChange{"policy_rules", !slices.Equal(oldConfig.SubRules[old.SubruleName], newConfig.SubRules[r.SubruleName])},
+			fieldChange{"type", old.Type != r.Type},
+		)
+		if len(fields) == 0 {
+			diff.Unchanged = append(diff.Unchanged, r.Name)
+		} else {
+			diff.Changed = append(diff.Changed, routeChange{r.Name, fields})
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(oldRoutes)) {
+		diff.Removed = append(diff.Removed, name)
+	}
+	return diff, nil
+}
+
+type fieldChange struct {
+	name    string
+	changed bool
+}
+
+func changedFields(fields ...fieldChange) []string {
+	names := []string{}
+	for _, field := range fields {
+		if field.changed {
+			names = append(names, field.name)
+		}
+	}
+	return names
+}
