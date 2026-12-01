@@ -1,0 +1,29 @@
+{
+  "body": {
+    "data": {
+      "generation": 2,
+      "groups": [
+        {
+          "all": [
+            "primary::HK-01",
+            "primary::HK-02"
+          ],
+          "desired_node": "primary::missing",
+          "effective_node": "primary::HK-01",
+          "empty_rejected": false,
+          "fallback_active": true,
+          "generation": 2,
+          "group_name": "hoopa-route::main",
+          "now": "primary::HK-01",
+          "route": "main",
+          "selection_synced": true,
+          "snapshot_id": "1111111111111111",
+          "type": "pinned"
+        }
+      ]
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

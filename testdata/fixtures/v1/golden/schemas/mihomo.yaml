@@ -1,0 +1,61 @@
+mixed-port: 0
+allow-lan: false
+mode: rule
+log-level: debug
+external-controller: 127.0.0.1:19090
+secret: hoopa-dryrun-ephemeral-secret
+profile:
+    store-fake-ip: false
+    store-selected: false
+ipv6: true
+proxies:
+    - name: primary::HK-01
+      port: 28101
+      server: 127.0.0.1
+      type: http
+    - name: primary::HK-02
+      port: 28102
+      server: 127.0.0.1
+      type: http
+    - name: primary::JP-01
+      port: 28103
+      server: 127.0.0.1
+      type: http
+proxy-groups:
+    - name: hoopa-route::ipv6
+      type: select
+      proxies:
+        - primary::HK-01
+        - primary::HK-02
+        - primary::JP-01
+    - name: hoopa-route::rules
+      type: select
+      proxies:
+        - primary::HK-01
+        - primary::HK-02
+        - primary::JP-01
+sub-rules:
+    hoopa-subrule::rules:
+        - DOMAIN,direct.example,DIRECT
+        - DOMAIN-SUFFIX,blocked.example,hoopa-route::rules
+        - MATCH,DIRECT
+listeners:
+    - name: hoopa-in::ipv6
+      type: mixed
+      listen: ::1
+      port: 10809
+      udp: false
+      proxy: hoopa-route::ipv6
+    - name: hoopa-in::rejected
+      type: mixed
+      listen: 127.0.0.1
+      port: 10810
+      udp: false
+      proxy: REJECT
+    - name: hoopa-in::rules
+      type: mixed
+      listen: 127.0.0.1
+      port: 10808
+      udp: false
+      rule: hoopa-subrule::rules
+rules: ["MATCH,DIRECT"]

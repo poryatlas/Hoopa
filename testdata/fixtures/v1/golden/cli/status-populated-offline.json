@@ -1,0 +1,51 @@
+{
+  "data": {
+    "active_snapshot_id": "616a746e1fe026c5",
+    "core": {
+      "state": "unknown"
+    },
+    "daemon": {
+      "state": "unknown"
+    },
+    "default_route": "",
+    "generation": 2,
+    "lkg_snapshot_id": "616a746e1fe026c5",
+    "recovery_required": false,
+    "routes": [],
+    "subscriptions_summary": [
+      {
+        "cache_age_seconds": 0,
+        "has_valid_cache": true,
+        "last_attempt_at": "2025-01-02T03:04:05Z",
+        "last_error": null,
+        "last_status": "ok",
+        "last_valid_at": "2025-01-02T03:04:05Z",
+        "name": "a-ok",
+        "node_count": 3
+      },
+      {
+        "cache_age_seconds": null,
+        "has_valid_cache": false,
+        "last_attempt_at": "2025-01-02T03:04:05Z",
+        "last_error": "fetch \u003credacted\u003e",
+        "last_status": "refresh_failed",
+        "last_valid_at": null,
+        "name": "b-failed",
+        "node_count": 0
+      },
+      {
+        "cache_age_seconds": null,
+        "has_valid_cache": false,
+        "last_attempt_at": null,
+        "last_error": null,
+        "last_status": "never_fetched",
+        "last_valid_at": null,
+        "name": "c-never",
+        "node_count": 0
+      }
+    ],
+    "verified_at": "2025-01-02T03:04:05Z"
+  },
+  "ok": true,
+  "schema_version": "v1"
+}

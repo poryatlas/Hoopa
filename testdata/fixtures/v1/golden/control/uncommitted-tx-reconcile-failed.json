@@ -1,0 +1,15 @@
+{
+  "body": {
+    "error": {
+      "code": "internal_error",
+      "details": {
+        "reason": "uncommitted_tx_reconcile_failed"
+      },
+      "exit_code": 1,
+      "message": "input/output error"
+    },
+    "ok": false,
+    "schema_version": "v1"
+  },
+  "status": 500
+}

@@ -1,0 +1,16 @@
+{
+  "body": {
+    "error": {
+      "code": "too_many_requests",
+      "details": {
+        "hint": "run hoopa core restart to reset probe capacity",
+        "orphaned_probe_slots": 64
+      },
+      "exit_code": 1,
+      "message": "All upstream probe slots are reserved"
+    },
+    "ok": false,
+    "schema_version": "v1"
+  },
+  "status": 429
+}

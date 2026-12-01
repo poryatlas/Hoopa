@@ -1,0 +1,20 @@
+{
+  "data": {
+    "active_snapshot_id": null,
+    "core": {
+      "state": "unknown"
+    },
+    "daemon": {
+      "state": "unknown"
+    },
+    "default_route": "",
+    "generation": 1,
+    "lkg_snapshot_id": null,
+    "recovery_required": false,
+    "routes": [],
+    "subscriptions_summary": [],
+    "verified_at": null
+  },
+  "ok": true,
+  "schema_version": "v1"
+}

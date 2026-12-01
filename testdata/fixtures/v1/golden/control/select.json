@@ -1,0 +1,17 @@
+{
+  "body": {
+    "data": {
+      "generation": 2,
+      "group_name": "hoopa-route::main",
+      "now": "primary::HK-02",
+      "previous_node": "primary::HK-01",
+      "reloads": 0,
+      "route": "main",
+      "selection_synced": true,
+      "snapshot_id": "1111111111111111"
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

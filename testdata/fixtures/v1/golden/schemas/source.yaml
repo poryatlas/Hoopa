@@ -1,0 +1,7 @@
+schema_version: v1
+name: primary
+source_type: file
+source_path: /fixture/source.yaml
+fetch:
+    mode: direct
+    route: ""

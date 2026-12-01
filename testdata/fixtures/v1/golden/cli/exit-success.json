@@ -1,0 +1,15 @@
+{
+  "data": {
+    "no_proxy": "localhost,127.0.0.1,::1",
+    "no_proxy_list": [
+      "localhost",
+      "127.0.0.1",
+      "::1"
+    ],
+    "proxy_url": "http://127.0.0.1:28080",
+    "route": "a",
+    "type": "external"
+  },
+  "ok": true,
+  "schema_version": "v1"
+}

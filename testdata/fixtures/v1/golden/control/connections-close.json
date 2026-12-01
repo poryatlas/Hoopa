@@ -1,0 +1,13 @@
+{
+  "body": {
+    "data": {
+      "failed_ids": [],
+      "matched_count": 1,
+      "remaining_matched_count": 0,
+      "requested_count": 1
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

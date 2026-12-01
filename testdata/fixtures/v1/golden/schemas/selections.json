@@ -1,0 +1,11 @@
+{
+  "routes": {
+    "main": {
+      "desired_node": "primary::missing",
+      "effective_node": "primary::HK-01",
+      "fallback_active": true,
+      "updated_at": "2025-01-02T03:04:05Z"
+    }
+  },
+  "schema_version": "v1"
+}

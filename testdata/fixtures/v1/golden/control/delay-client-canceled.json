@@ -1,0 +1,13 @@
+{
+  "body": {
+    "error": {
+      "code": "request_canceled",
+      "details": {},
+      "exit_code": 130,
+      "message": "Request canceled"
+    },
+    "ok": false,
+    "schema_version": "v1"
+  },
+  "status": 499
+}

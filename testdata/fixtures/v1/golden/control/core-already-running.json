@@ -1,0 +1,13 @@
+{
+  "body": {
+    "error": {
+      "code": "core_already_running",
+      "details": {},
+      "exit_code": 1,
+      "message": "The managed core is running and needs recovery"
+    },
+    "ok": false,
+    "schema_version": "v1"
+  },
+  "status": 409
+}

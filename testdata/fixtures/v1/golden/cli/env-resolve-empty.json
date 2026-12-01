@@ -1,0 +1,11 @@
+{
+  "data": {
+    "no_proxy": "",
+    "no_proxy_list": [],
+    "proxy_url": "http://[::1]:28081",
+    "route": "empty",
+    "type": "external"
+  },
+  "ok": true,
+  "schema_version": "v1"
+}

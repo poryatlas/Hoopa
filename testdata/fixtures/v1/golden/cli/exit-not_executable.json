@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "not_executable",
+    "details": {},
+    "exit_code": 126,
+    "message": "run \"/fixture/home/unexecutable\": permission denied"
+  },
+  "ok": false,
+  "schema_version": "v1"
+}

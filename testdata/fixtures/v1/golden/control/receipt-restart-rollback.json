@@ -1,0 +1,33 @@
+{
+  "body": {
+    "data": {
+      "has_record": true,
+      "record": {
+        "closed_listeners": [],
+        "completed_at": "2025-01-02T03:04:05Z",
+        "error": {
+          "code": "apply_rolled_back",
+          "details": {
+            "reloads": 0,
+            "starts": 2
+          },
+          "exit_code": 7,
+          "message": "Activation failed and the last known good configuration was restored"
+        },
+        "fallback_notices": [],
+        "generation": 3,
+        "operation": "core_restart",
+        "outcome": "rolled_back",
+        "previous_snapshot_id": "1111111111111111",
+        "recovered_on_startup": false,
+        "reloads": 0,
+        "snapshot_id": "1111111111111111",
+        "starts": 2,
+        "tx_id": "2222222222222222"
+      }
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

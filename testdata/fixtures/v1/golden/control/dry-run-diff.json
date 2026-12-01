@@ -1,0 +1,61 @@
+{
+  "body": {
+    "data": {
+      "action": "dry_run",
+      "candidate_snapshot_id": "1dc3c763605f4d99",
+      "ephemeral_secret": false,
+      "mihomo_config_sha256": "057c3b89e529da5a95a8df18a4a5797d04227d812fe9fec739bc2280d5be98d8",
+      "planned_listeners": [
+        {
+          "host": "127.0.0.1",
+          "port": 10812,
+          "protocol": "tcp",
+          "proxy_url": "http://127.0.0.1:10812",
+          "route": "added"
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 10808,
+          "protocol": "tcp",
+          "proxy_url": "http://127.0.0.1:10808",
+          "route": "main"
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 10810,
+          "protocol": "tcp",
+          "proxy_url": "http://127.0.0.1:10810",
+          "route": "stayed"
+        }
+      ],
+      "reloads": 0,
+      "route_diff": {
+        "added": [
+          "added"
+        ],
+        "changed": [
+          {
+            "fields": [
+              "no_proxy"
+            ],
+            "name": "main"
+          }
+        ],
+        "global_changes": [
+          "log_level"
+        ],
+        "removed": [
+          "removed"
+        ],
+        "unchanged": [
+          "stayed"
+        ]
+      },
+      "runtime_input_sha256": "0b9cb28d0511a1f24d9dcd1cb34f1b196d572f464f16b20bdce49a3a3127aa1b",
+      "starts": 0
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

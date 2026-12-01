@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "daemon_offline",
+    "details": {},
+    "exit_code": 4,
+    "message": "The Hoopa daemon is offline"
+  },
+  "ok": false,
+  "schema_version": "v1"
+}

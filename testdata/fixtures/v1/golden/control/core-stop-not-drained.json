@@ -1,0 +1,15 @@
+{
+  "body": {
+    "data": {
+      "action": "noop",
+      "closed_listeners": [],
+      "generation": 1,
+      "lkg_snapshot_id": null,
+      "log_sink_drained": false,
+      "stopped_pid": null
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

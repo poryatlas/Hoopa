@@ -1,0 +1,44 @@
+{
+  "body": {
+    "data": {
+      "action": "applied",
+      "fallback_notices": [
+        {
+          "desired_node": "primary::missing",
+          "effective_node": "primary::HK-01",
+          "reason": "desired_node_missing",
+          "route": "main"
+        }
+      ],
+      "generation": 2,
+      "previous_snapshot_id": "",
+      "reloads": 0,
+      "selection_results": [
+        {
+          "desired_node": "primary::missing",
+          "effective_node": "primary::HK-01",
+          "fallback_active": true,
+          "group_name": "hoopa-route::main",
+          "live_node": "primary::HK-01",
+          "route": "main",
+          "selection_synced": true
+        }
+      ],
+      "snapshot_id": "1111111111111111",
+      "starts": 1,
+      "verified_listeners": [
+        {
+          "host": "127.0.0.1",
+          "port": 10808,
+          "protocol": "tcp",
+          "proxy_url": "http://127.0.0.1:10808",
+          "route": "main",
+          "verified_by_pid": true
+        }
+      ]
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

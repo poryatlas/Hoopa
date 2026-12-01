@@ -1,0 +1,13 @@
+{
+  "body": {
+    "error": {
+      "code": "unauthorized",
+      "details": {},
+      "exit_code": 5,
+      "message": "A valid daemon bearer \u003credacted\u003e is required"
+    },
+    "ok": false,
+    "schema_version": "v1"
+  },
+  "status": 401
+}

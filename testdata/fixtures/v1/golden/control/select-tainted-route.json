@@ -1,0 +1,16 @@
+{
+  "body": {
+    "error": {
+      "code": "route_unavailable",
+      "details": {
+        "reason": "selector_write_unconfirmed",
+        "route": "main"
+      },
+      "exit_code": 6,
+      "message": "Route \"main\" is unavailable"
+    },
+    "ok": false,
+    "schema_version": "v1"
+  },
+  "status": 409
+}

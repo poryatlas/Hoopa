@@ -1,0 +1,13 @@
+{
+  "body": {
+    "data": {
+      "core_preserved": true,
+      "pid": 1000,
+      "starttime": 1000,
+      "stopping": true
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

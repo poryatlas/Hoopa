@@ -1,0 +1,27 @@
+{
+  "data": {
+    "active_snapshot_id": null,
+    "core": {
+      "controller_listen": null,
+      "pid": null,
+      "state": "stopped",
+      "version": null
+    },
+    "daemon": {
+      "listen": "127.0.0.1:17890",
+      "pid": 1000,
+      "runtime_dir": "/fixture/runtime",
+      "state": "running",
+      "uptime_sec": 0
+    },
+    "default_route": "",
+    "generation": 1,
+    "lkg_snapshot_id": null,
+    "recovery_required": false,
+    "routes": [],
+    "subscriptions_summary": [],
+    "verified_at": null
+  },
+  "ok": true,
+  "schema_version": "v1"
+}

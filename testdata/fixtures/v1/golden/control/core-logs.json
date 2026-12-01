@@ -1,0 +1,12 @@
+{
+  "body": {
+    "data": {
+      "lines": [
+        "fixture core ready"
+      ]
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

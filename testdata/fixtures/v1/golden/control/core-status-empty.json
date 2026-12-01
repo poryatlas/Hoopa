@@ -1,0 +1,19 @@
+{
+  "body": {
+    "data": {
+      "active_snapshot_id": null,
+      "controller_listen": null,
+      "controller_verified_by_pid": false,
+      "exe_path": null,
+      "generation": 1,
+      "listeners": [],
+      "pid": null,
+      "starttime": null,
+      "state": "stopped",
+      "version": null
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

@@ -1,0 +1,15 @@
+{
+  "body": {
+    "error": {
+      "code": "internal_error",
+      "details": {
+        "reason": "tx_cleanup_durability_unconfirmed"
+      },
+      "exit_code": 1,
+      "message": "sync of \"/fixture/home/state\" after directory entry changed: input/output error"
+    },
+    "ok": false,
+    "schema_version": "v1"
+  },
+  "status": 500
+}

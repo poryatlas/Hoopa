@@ -1,0 +1,22 @@
+schema_version: v1
+routes:
+    - name: ipv6
+      type: pinned
+      listen_host: ::1
+      listen_port: 10809
+      subscriptions:
+        - primary
+    - name: rejected
+      type: pinned
+      listen_port: 10810
+      subscriptions:
+        - primary
+      filter:
+        include:
+            - ^never$
+      empty_policy: reject
+    - name: rules
+      type: rule-routed
+      listen_port: 10808
+      subscriptions:
+        - primary

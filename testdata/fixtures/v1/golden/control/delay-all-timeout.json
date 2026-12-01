@@ -1,0 +1,29 @@
+{
+  "body": {
+    "data": {
+      "canceled": false,
+      "generation": 2,
+      "results": [
+        {
+          "delay_ms": null,
+          "error": "timeout",
+          "node": "primary::HK-01",
+          "reachable": false
+        },
+        {
+          "delay_ms": null,
+          "error": "timeout",
+          "node": "primary::HK-02",
+          "reachable": false
+        }
+      ],
+      "route": "main",
+      "snapshot_id": "1111111111111111",
+      "timeout_ms": 500,
+      "url": "http://probe.invalid/generate_204"
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

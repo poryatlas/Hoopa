@@ -1,0 +1,18 @@
+{
+  "body": {
+    "data": {
+      "action": "applied",
+      "fallback_notices": [],
+      "generation": 2,
+      "previous_snapshot_id": "",
+      "reloads": 0,
+      "selection_results": [],
+      "snapshot_id": "1111111111111111",
+      "starts": 1,
+      "verified_listeners": []
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

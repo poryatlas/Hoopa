@@ -1,0 +1,12 @@
+{
+  "error": {
+    "code": "invalid_request",
+    "details": {
+      "usage": "Usage: hoopa run \u003croute\u003e -- \u003ccommand\u003e [args...]"
+    },
+    "exit_code": 2,
+    "message": "run requires a route and a command after --"
+  },
+  "ok": false,
+  "schema_version": "v1"
+}

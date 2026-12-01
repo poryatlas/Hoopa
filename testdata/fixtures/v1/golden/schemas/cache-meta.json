@@ -1,0 +1,9 @@
+{
+  "has_valid_cache": true,
+  "last_attempt_at": "2025-01-02T03:04:05Z",
+  "last_status": "ok",
+  "last_valid_at": "2025-01-02T03:04:05Z",
+  "last_valid_sha256": "0445051d87bb4bc0bea5969e61fd1512f84b0c5509e71a80a737be0ba598f482",
+  "name": "primary",
+  "node_count": 3
+}

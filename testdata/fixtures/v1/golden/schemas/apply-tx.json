@@ -1,0 +1,38 @@
+{
+  "affected_routes": [
+    "main"
+  ],
+  "blocking_reason": "",
+  "boot_id": "00000000-0000-0000-0000-000000000001",
+  "candidate_config_path": "/fixture/home/state/snapshots/1111111111111111/mihomo.yaml",
+  "candidate_endpoints": [
+    {
+      "host": "127.0.0.1",
+      "port": 19090,
+      "protocol": "tcp",
+      "role": "controller"
+    },
+    {
+      "host": "127.0.0.1",
+      "port": 10808,
+      "protocol": "tcp",
+      "role": "route:main"
+    }
+  ],
+  "candidate_route_names": [
+    "main"
+  ],
+  "candidate_snapshot_id": "1111111111111111",
+  "exec_mode": "start",
+  "expected_exe_dev": 1000,
+  "expected_exe_ino": 1000,
+  "mihomo_home_dir": "/fixture/home/state/mihomo-home",
+  "operation": "apply",
+  "pending_last_record": null,
+  "previous_lkg_id": "",
+  "prior_core_running": false,
+  "prior_endpoints": [],
+  "started_at": "2025-01-02T03:04:05Z",
+  "state": "applying",
+  "tx_id": "2222222222222222"
+}

@@ -1,0 +1,25 @@
+schema_version: v1
+default_route: ""
+daemon:
+    listen: 127.0.0.1:17890
+core:
+    binary: mihomo
+    controller_listen: 127.0.0.1:19090
+    listener_bind: 127.0.0.1
+    log_level: warning
+    geodata_dir: ""
+    geodata_sources:
+        geoip_url: ""
+        geosite_url: ""
+        fetch:
+            mode: direct
+            route: ""
+env:
+    default_no_proxy:
+        - localhost
+        - 127.0.0.1
+        - ::1
+probe:
+    url: http://www.gstatic.com/generate_204
+    timeout_ms: 5000
+    concurrency: 8

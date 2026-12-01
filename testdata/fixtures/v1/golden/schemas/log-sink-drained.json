@@ -1,0 +1,14 @@
+{
+  "boot_id": "00000000-0000-0000-0000-000000000001",
+  "exe_dev": 1000,
+  "exe_ino": 1000,
+  "pid": 1000,
+  "redacted_snapshots": [
+    "1111111111111111"
+  ],
+  "redaction_ack": "",
+  "sink_run_id": "2222222222222222",
+  "starttime": 1000,
+  "status": "drained",
+  "uid": 1000
+}

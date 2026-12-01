@@ -1,0 +1,16 @@
+{
+  "body": {
+    "error": {
+      "code": "no_lkg_snapshot",
+      "details": {
+        "reloads": 0,
+        "starts": 0
+      },
+      "exit_code": 3,
+      "message": "No active or last known good snapshot is available"
+    },
+    "ok": false,
+    "schema_version": "v1"
+  },
+  "status": 409
+}

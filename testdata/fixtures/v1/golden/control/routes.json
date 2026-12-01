@@ -1,0 +1,35 @@
+{
+  "body": {
+    "data": {
+      "generation": 2,
+      "routes": [
+        {
+          "description": "",
+          "desired_node": "primary::missing",
+          "effective_node": "primary::HK-01",
+          "empty_policy": "block",
+          "empty_rejected": false,
+          "fallback_active": true,
+          "group_name": "hoopa-route::main",
+          "listen_host": "127.0.0.1",
+          "listen_port": 10808,
+          "live_node": "primary::HK-01",
+          "name": "main",
+          "no_proxy": [
+            "localhost",
+            "127.0.0.1",
+            "::1"
+          ],
+          "proxy_url": "http://127.0.0.1:10808",
+          "reason": "",
+          "selection_synced": true,
+          "status": "available",
+          "type": "pinned"
+        }
+      ]
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

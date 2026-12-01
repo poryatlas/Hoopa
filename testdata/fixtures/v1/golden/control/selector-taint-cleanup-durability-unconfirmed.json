@@ -1,0 +1,18 @@
+{
+  "body": {
+    "error": {
+      "code": "internal_error",
+      "details": {
+        "disk_replaced": false,
+        "durability_unconfirmed": true,
+        "reason": "selector_taint_cleanup_durability_unconfirmed",
+        "selection_synced": false
+      },
+      "exit_code": 1,
+      "message": "Could not clear selector write guard"
+    },
+    "ok": false,
+    "schema_version": "v1"
+  },
+  "status": 500
+}

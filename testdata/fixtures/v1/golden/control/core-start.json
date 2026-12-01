@@ -1,0 +1,32 @@
+{
+  "body": {
+    "data": {
+      "action": "started",
+      "core": {
+        "controller_listen": "127.0.0.1:19090",
+        "pid": 1000,
+        "starttime": 1000,
+        "state": "healthy",
+        "version": "fixture-v1"
+      },
+      "fallback_notices": [],
+      "generation": 4,
+      "reloads": 0,
+      "snapshot_id": "1111111111111111",
+      "starts": 1,
+      "verified_listeners": [
+        {
+          "host": "127.0.0.1",
+          "port": 10808,
+          "protocol": "tcp",
+          "proxy_url": "http://127.0.0.1:10808",
+          "route": "main",
+          "verified_by_pid": true
+        }
+      ]
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

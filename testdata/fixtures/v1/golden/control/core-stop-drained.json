@@ -1,0 +1,22 @@
+{
+  "body": {
+    "data": {
+      "action": "stopped",
+      "closed_listeners": [
+        {
+          "host": "127.0.0.1",
+          "port": 10808,
+          "protocol": "tcp",
+          "route": "main"
+        }
+      ],
+      "generation": 3,
+      "lkg_snapshot_id": "1111111111111111",
+      "log_sink_drained": true,
+      "stopped_pid": 1000
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

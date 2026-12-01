@@ -1,0 +1,15 @@
+{
+  "body": {
+    "error": {
+      "code": "validation_failed",
+      "details": {
+        "reason": "lkg_snapshot_corrupt"
+      },
+      "exit_code": 3,
+      "message": "The last known good snapshot could not be validated"
+    },
+    "ok": false,
+    "schema_version": "v1"
+  },
+  "status": 422
+}

@@ -1,0 +1,25 @@
+{
+  "body": {
+    "data": {
+      "has_record": true,
+      "record": {
+        "closed_listeners": [],
+        "completed_at": "2025-01-02T03:04:05Z",
+        "error": null,
+        "fallback_notices": [],
+        "generation": 4,
+        "operation": "core_start",
+        "outcome": "applied",
+        "previous_snapshot_id": "1111111111111111",
+        "recovered_on_startup": false,
+        "reloads": 1,
+        "snapshot_id": "1111111111111111",
+        "starts": 2,
+        "tx_id": "2222222222222222"
+      }
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

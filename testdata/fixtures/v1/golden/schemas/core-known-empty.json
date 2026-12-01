@@ -1,0 +1,12 @@
+{
+  "boot_id": "00000000-0000-0000-0000-000000000001",
+  "controller_listen": "127.0.0.1:19090",
+  "exe_dev": 1000,
+  "exe_ino": 1000,
+  "exe_path": "/fixture/daemon.test",
+  "loaded_geodata_digests": {},
+  "pid": 1000,
+  "started_at": "2025-01-02T03:04:05Z",
+  "starttime": 1000,
+  "uid": 1000
+}

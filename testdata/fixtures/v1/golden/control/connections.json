@@ -1,0 +1,39 @@
+{
+  "body": {
+    "data": {
+      "connections": [
+        {
+          "chains": [
+            "primary::HK-01"
+          ],
+          "destination": "one.test:443",
+          "download": 24,
+          "id": "string-port",
+          "network": "tcp",
+          "route": "main",
+          "rule": "Match",
+          "source": "127.0.0.1:41001",
+          "start": "2025-01-02T03:04:05Z",
+          "upload": 12
+        },
+        {
+          "chains": [],
+          "destination": "192.0.2.1:80",
+          "download": 4,
+          "id": "numeric-port",
+          "network": "tcp",
+          "route": "main",
+          "rule": "Match",
+          "source": "[::1]:41002",
+          "start": "2025-01-02T03:04:06Z",
+          "upload": 2
+        }
+      ],
+      "download_total": 28,
+      "upload_total": 14
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}

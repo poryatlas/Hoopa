@@ -1,0 +1,24 @@
+{
+  "active_snapshot_id": "1111111111111111",
+  "committed_tx_id": "2222222222222222",
+  "config_dir": "/fixture/home/config",
+  "core_health": "healthy",
+  "generation": 2,
+  "lkg_snapshot_id": "1111111111111111",
+  "lkg_verified_at": "2025-01-02T03:04:05Z",
+  "routes": {
+    "main": {
+      "listen_host": "127.0.0.1",
+      "listen_port": 10808,
+      "no_proxy": [
+        "localhost",
+        "127.0.0.1",
+        "::1"
+      ],
+      "proxy_url": "http://127.0.0.1:10808",
+      "status": "available",
+      "type": "pinned"
+    }
+  },
+  "verified_at": "2025-01-02T03:04:05Z"
+}

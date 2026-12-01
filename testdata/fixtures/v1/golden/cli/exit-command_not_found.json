@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "command_not_found",
+    "details": {},
+    "exit_code": 127,
+    "message": "run \"/fixture/home/missing-command\": no such file or directory"
+  },
+  "ok": false,
+  "schema_version": "v1"
+}

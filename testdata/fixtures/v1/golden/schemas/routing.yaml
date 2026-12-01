@@ -1,0 +1,14 @@
+schema_version: v1
+whitelist:
+    - type: domain
+      value: direct.example
+blacklist:
+    - type: domain_suffix
+      value: blocked.example
+gfwlist:
+    enabled: false
+    source_url: ""
+    source_file: ""
+    fetch:
+        mode: direct
+        route: ""

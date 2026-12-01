@@ -1,0 +1,15 @@
+{
+  "events": [
+    {
+      "line": "one",
+      "schema_version": "v1",
+      "type": "log"
+    },
+    {
+      "line": "two",
+      "schema_version": "v1",
+      "type": "log"
+    }
+  ],
+  "exit_code": 130
+}

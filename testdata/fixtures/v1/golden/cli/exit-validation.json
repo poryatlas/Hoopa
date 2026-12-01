@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "validation_failed",
+    "details": {},
+    "exit_code": 3,
+    "message": "validation failed: proxy_url must be http, https, socks5, or socks5h with an explicit host and port from 1 to 65535, without userinfo, path, query or fragment"
+  },
+  "ok": false,
+  "schema_version": "v1"
+}

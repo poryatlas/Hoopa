@@ -1,0 +1,85 @@
+{
+  "body": {
+    "data": {
+      "active_snapshot_id": "1111111111111111",
+      "core": {
+        "controller_listen": "127.0.0.1:19090",
+        "pid": 1000,
+        "state": "healthy",
+        "version": "fixture-v1"
+      },
+      "daemon": {
+        "listen": "127.0.0.1:17890",
+        "pid": 1000,
+        "runtime_dir": "/fixture/home/runtime",
+        "state": "running",
+        "uptime_sec": 0
+      },
+      "default_route": "",
+      "generation": 2,
+      "lkg_snapshot_id": "1111111111111111",
+      "recovery_required": false,
+      "routes": [
+        {
+          "description": "",
+          "desired_node": "primary::missing",
+          "effective_node": "primary::HK-01",
+          "empty_policy": "block",
+          "empty_rejected": false,
+          "fallback_active": true,
+          "group_name": "hoopa-route::main",
+          "listen_host": "127.0.0.1",
+          "listen_port": 10808,
+          "live_node": "primary::HK-01",
+          "name": "main",
+          "no_proxy": [
+            "localhost",
+            "127.0.0.1",
+            "::1"
+          ],
+          "proxy_url": "http://127.0.0.1:10808",
+          "reason": "",
+          "selection_synced": true,
+          "status": "available",
+          "type": "pinned"
+        }
+      ],
+      "subscriptions_summary": [
+        {
+          "cache_age_seconds": null,
+          "has_valid_cache": false,
+          "last_attempt_at": "2025-01-02T03:04:05Z",
+          "last_error": "fetch \u003credacted\u003e",
+          "last_status": "refresh_failed",
+          "last_valid_at": null,
+          "name": "failed",
+          "node_count": 0
+        },
+        {
+          "cache_age_seconds": null,
+          "has_valid_cache": false,
+          "last_attempt_at": null,
+          "last_error": null,
+          "last_status": "never_fetched",
+          "last_valid_at": null,
+          "name": "never",
+          "node_count": 0
+        },
+        {
+          "cache_age_seconds": 0,
+          "has_valid_cache": true,
+          "last_attempt_at": "2025-01-02T03:04:05Z",
+          "last_error": null,
+          "last_status": "ok",
+          "last_valid_at": "2025-01-02T03:04:05Z",
+          "name": "primary",
+          "node_count": 3
+        }
+      ],
+      "verified_at": "2025-01-02T03:04:05Z"
+    },
+    "ok": true,
+    "schema_version": "v1"
+  },
+  "status": 200
+}
