@@ -21,7 +21,7 @@
 
 ---
 
-> **Project Status**: Top-level product specification & roadmap phase. Core implementation has not started yet; this repository currently defines the product architecture, requirements, and release milestones.
+> **Project status** — The Linux `v0.1` core control plane is implemented. The single `hoopa` Go binary provides the CLI, user daemon, and authenticated loopback Control API.
 
 ## Why Hoopa?
 
@@ -33,41 +33,68 @@ Hoopa bridges that gap by combining:
 - **First-class logical routes** — unify existing external proxies (e.g., a local/domestic HTTP proxy) and multiple Mihomo subscriptions/listeners under one route table so concurrent sessions can use different exits without interfering with one another.
 - **Fail-Closed safety** — layered config compilation with pre-apply validation and runtime rollback; pinned routes fail explicitly instead of silently falling back to `DIRECT` or another region.
 - **Terminal-first ergonomics** — instant per-terminal session proxy toggling (`on` / `switch` / `off` with state restoration) and copy-ready environment snippets for shells, Node/Cursor, Pi, Docker, IDEs, and T3 Local ACP.
-- **Accurate metering, diagnostics & alerts** — persistent local byte accounting paired with remote `Subscription-Userinfo` snapshots, layered path diagnostics, cross-route model/stream diffing, and extensible notifications (Terminal, DingTalk, generic Webhooks).
 
-## Planned CLI Preview
+## Build and test on Linux
 
-> *Illustrative CLI workflow planned across `v0.1`–`v0.3`:*
+Install Go 1.24 or later. Managed routes use the official unmodified Mihomo binary.
+External routes and the offline test suite can run without Mihomo.
 
 ```sh
-# 1. Toggle or switch proxy routes in the current shell (restores prior env on off)
-hoopa env on overseas
-hoopa env switch domestic
-hoopa env off
-
-# 2. Generate copy-ready proxy settings for specific runtimes or orchestrators
-hoopa env show overseas --target cursor
-hoopa env show overseas-us --target docker
-
-# 3. Run concurrent sessions on isolated exits (Fail-Closed on pinned routes)
-hoopa run overseas-us -- cursor-agent --list-models
-
-# 4. Diagnose real exit paths, quota snapshots, and cross-route model availability
-hoopa doctor overseas-us
-hoopa diff domestic overseas --client cursor
+GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa ./cmd/hoopa
+# With official Mihomo installed at /bin/mihomo, run the full suite.
+GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race ./...
 ```
 
-## Core Capabilities
+See the [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) for all setup steps and the Tier 1 test command.
 
-| Capability Domain | What Hoopa Provides |
-| --- | --- |
-| **Layered Config & Three Route Types** | Manages multiple subscriptions alongside external proxies, preserves local whitelist/blacklist + optional GFWList across subscription refreshes, and distinguishes **external**, **rule-routed**, and **pinned (Fail-Closed)** routes. |
-| **Terminal `env` Workflow** | Per-session shell proxy toggling (`bash`, `zsh`, `fish`, `PowerShell`) that restores prior variables on `off`, plus `env show` templates for shells, Node/Cursor, Pi, Docker, IDEs, and T3 ACP. |
-| **Accurate Usage & Subscription Health** | Combines remote `Subscription-Userinfo` snapshots with persisted core byte-counter deltas to estimate remaining quota even when a subscription URL goes stale; detects link expiry, quota thresholds, and route/subscription outages with anti-false-positive verification. |
-| **Multi-Agent Integration & Diagnostics** | Unified route injection for coding agents, evidence-tiered `doctor` (ingress → client attribution → anti-leak self-check), and cross-route model catalog & minimal streaming `diff`. |
-| **Pluggable Frontends & Notifications** | CLI (`pick`, `watch`, `--json`) + authenticated local Control API at the core; **`hoopa-ring.nvim`** as the first rich Neovim control console; async deduplicated alerts to Terminal, DingTalk, and Webhooks, plus optional workstation guardrails. |
+## Implemented v0.1 CLI workflow
 
-## Architecture at a Glance
+Put `hoopa` on your PATH. For an existing HTTP proxy on port 28080, configure an external route and use it from Bash.
+
+```sh
+hoopa route add domestic --type external --url http://127.0.0.1:28080
+hoopa env resolve domestic --json
+hoopa env show domestic --target cursor
+eval "$(hoopa env init bash)"
+hoopa-env on domestic
+hoopa-env status
+hoopa-env off
+hoopa run domestic -- /bin/true
+```
+
+Use `hoopa-env switch <route>` to switch an active shell after registering another route.
+
+Register a local subscription with `hoopa sub add primary --file ./primary.yaml`,
+or use `--url-file` with a private `0600` file containing the URL. `hoopa sub update --all`
+refreshes the cache without reloading Mihomo. Remote refreshes connect directly by
+default and accept `--route <name>` to use a specific proxy route. Manage persistent
+local rules separately with commands such as
+`hoopa policy blacklist add --type domain_suffix example.org`.
+
+For a managed route, use `hoopa route add overseas-us --type pinned --port 28089 --sub primary --include US`.
+Run `hoopa apply --dry-run` to preview changes. Start `hoopa daemon run` in a separate
+terminal, then run `hoopa apply` to publish. Use `hoopa daemon status`, `hoopa status`,
+or `hoopa status --offline` to inspect state and `hoopa rollback` to restore the
+last known good snapshot. `hoopa daemon stop` stops the control daemon and leaves Mihomo running.
+
+Use `hoopa groups` to see live selections, `hoopa nodes overseas-us` to list indexed
+candidates, and `hoopa select overseas-us 2` to select the second candidate.
+`hoopa pick overseas-us --delay` checks the displayed nodes before prompting
+for a selection. Use `hoopa delay overseas-us 2` to probe one node, or press
+Ctrl-C to stop waiting and cancel queued probes. Use `hoopa conns list` to
+inspect connections and `hoopa conns close-all --route overseas-us` to close
+the connections on that route. `hoopa watch --route overseas-us --json` streams
+versioned snapshots as NDJSON.
+
+Use `hoopa core start`, `hoopa core status`, `hoopa core restart`, and
+`hoopa core stop` to manage Mihomo through the daemon. Start uses the retained
+last known good snapshot when available.
+`hoopa core logs --lines 100 --follow` streams recent and new redacted logs.
+`hoopa core geodata check` works with the daemon offline. Configure the source
+URLs in `core.geodata_sources` before running `hoopa core geodata download`
+to refresh the cache for a future apply.
+
+## v0.1 architecture
 
 ```text
   [Upstream Sources]     Multiple Mihomo Subscriptions  +  External Local Proxies
@@ -82,23 +109,15 @@ hoopa diff domestic overseas --client cursor
           │
           ▼
   [Hoopa Control Plane]  Single Go Binary: CLI · User Daemon · Local Control API
-                         SQLite Metering · Diagnostics · Event Bus & Notifications
           │
           ▼
-  [Pluggable Clients]    Shell env · Agent Adapters (Cursor / T3 / Pi / Codex)
-                         Neovim Control Plugin (hoopa-ring.nvim) · Future TUI / Web UI
+  [Clients]              Shell env · Wrapped Commands · JSON / NDJSON Consumers
 ```
 
-## Technology & Platform Strategy
-
-- **Language & Module**: **Go** (`github.com/poryatlas/hoopa`) single binary per platform (CLI + user-level daemon + local Control API, pure-Go SQLite without CGO). Official Mihomo runs and upgrades independently.
-- **Platforms**: **Linux SSH** is the first-class target. **macOS** and **Windows** share the same core route model, config compiler, CLI, metering, diagnostics, and notifications, with OS-specific process launching, file permissions/ACLs, service hooks, and process telemetry rolled out in `v1.0`.
-
-## Roadmap Summary
+## Planned releases
 
 | Release | Focus |
 | --- | --- |
-| **[v0.1](docs/ROADMAP.md#v01--core-control-plane--daily-terminal-workflow)** | Linux SSH Go control plane, official Mihomo lifecycle, multi-subscription layered compiler & rollback, three route types, CLI/API (`pick`/`watch`), and full `env` session switching & copyable snippets. |
 | **[v0.2](docs/ROADMAP.md#v02--accurate-metering-subscription-health--proactive-alerts)** | Persistent SQLite usage metering (core byte counters), remote-snapshot + local-delta quota estimation, subscription validity checks, anti-false-positive outage detection, and DingTalk/Webhook alerts. |
 | **[v0.3](docs/ROADMAP.md#v03--hoopa-ringnvim-multi-agent-integration--deep-diagnostics)** | **`hoopa-ring.nvim`** Neovim control console, Cursor CLI / T3 Local ACP / Pi / Codex integration, layered `doctor`, and cross-route model/stream `diff`. |
 | **[v1.0](docs/ROADMAP.md#v10--cross-platform-support-workstation-guardrails--smooth-migration)** | macOS & Windows support, workstation guardrails (large-download audit, scheduled hours, safe idle-agent notices/guard), and smooth import/migration from existing Mihomo setups. |

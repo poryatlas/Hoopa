@@ -52,7 +52,7 @@ jobs:
           import pathlib, re, sys
 
           repo = pathlib.Path(".").resolve()
-          docs = sorted([p for p in repo.rglob("*.md") if ".git" not in p.parts])
+          docs = sorted([p for p in repo.rglob("*.md") if ".git" not in p.parts and "vendor" not in p.parts])
 
           def gh_slug(heading):
               s = heading.strip().lower()
@@ -71,7 +71,7 @@ jobs:
           for p in docs:
               text = p.read_text(encoding="utf-8")
               for m in re.findall(r'\]\(([^)]+)\)|href="([^"]+)"|src="([^"]+)"', text):
-                  target = next(x for x in m if x)
+                  target = next(x for x in m if x).strip()
                   if target.startswith(("http://", "https://", "mailto:")):
                       continue
                   path_part, _, frag = target.partition("#")
@@ -102,9 +102,116 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Go fmt, vet & test
+      - name: Check Go formatting
+        if: hashFiles('go.mod') != ''
+        run: fmt_out=$(gofmt -l cmd internal) && test -z "$fmt_out"
+
+      - name: Go vet & build
         if: hashFiles('go.mod') != ''
         run: |
-          test -z "$(gofmt -l .)"
-          go vet ./...
-          go test -race ./...
+          GOTOOLCHAIN=local GOPROXY=off go vet -mod=vendor ./...
+          tmp_bin=$(mktemp)
+          trap 'rm -f "$tmp_bin"' EXIT
+          GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o "$tmp_bin" ./cmd/hoopa
+
+      - name: Go test
+        if: hashFiles('go.mod') != ''
+        run: |
+          json_out=$(mktemp)
+          trap 'rm -f "$json_out"' EXIT
+          tier2=0
+          if [ -x /bin/mihomo ]; then
+            tier2=1
+            /bin/mihomo -v
+            set +e
+            GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -json ./... >"$json_out"
+            rc=$?
+            set -e
+          else
+            set +e
+            GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -json ./... \
+              -run '^(TestUnitStore|TestUnitRoute|TestUS3EnvAndRun|TestUnitCompiler|TestUnitApplyDryRun|TestUnitSub|TestUnitPolicy|TestUnitOps|TestUnitControlAPISecurity$|TestUnitHomeRedirectionAndPermissions$|TestUnitGeodata|TestContractRegression|TestRunStartupLatencySC005$)' >"$json_out"
+            rc=$?
+            set -e
+          fi
+          python3 - "$json_out" "$tier2" "$rc" <<'PY'
+          import json, re, sys
+
+          path, tier2_flag, rc = sys.argv[1], sys.argv[2] == "1", int(sys.argv[3])
+          tier1_groups = [
+              ("TestUnitStore*", r"^TestUnitStore"),
+              ("TestUnitRoute*", r"^TestUnitRoute"),
+              ("TestUS3EnvAndRun*", r"^TestUS3EnvAndRun"),
+              ("TestUnitCompiler*", r"^TestUnitCompiler"),
+              ("TestUnitApplyDryRun*", r"^TestUnitApplyDryRun"),
+              ("TestUnitSub*", r"^TestUnitSub"),
+              ("TestUnitPolicy*", r"^TestUnitPolicy"),
+              ("TestUnitOps*", r"^TestUnitOps"),
+              ("TestUnitControlAPISecurity", r"^TestUnitControlAPISecurity(/|$)"),
+              ("TestUnitHomeRedirectionAndPermissions", r"^TestUnitHomeRedirectionAndPermissions(/|$)"),
+              ("TestUnitGeodata*", r"^TestUnitGeodata"),
+              ("TestContractRegression*", r"^TestContractRegression"),
+              ("TestRunStartupLatencySC005", r"^TestRunStartupLatencySC005(/|$)"),
+          ]
+          tier2_groups = [
+              ("TestMihomoCompilerValidate*", r"^TestMihomoCompilerValidate"),
+              ("TestTier2ApplyDryRunMihomo*", r"^TestTier2ApplyDryRunMihomo"),
+              ("TestUS1*", r"^TestUS1"),
+              ("TestUS2*", r"^TestUS2"),
+              ("TestUS4SubRefreshActiveStream", r"^TestUS4SubRefreshActiveStream(/|$)"),
+              ("TestUS5*", r"^TestUS5"),
+              ("TestUS6CoreLifecycleAndReAdoption", r"^TestUS6CoreLifecycleAndReAdoption(/|$)"),
+          ]
+          groups = [(label, re.compile(pat)) for label, pat in tier1_groups + (tier2_groups if tier2_flag else [])]
+          passes = {label: 0 for label, _ in groups}
+          skips = {label: 0 for label, _ in groups}
+          all_skips = []
+          failures = []
+
+          with open(path, encoding="utf-8") as fh:
+              for raw in fh:
+                  raw = raw.strip()
+                  if not raw:
+                      continue
+                  try:
+                      ev = json.loads(raw)
+                  except json.JSONDecodeError:
+                      print(raw, file=sys.stderr)
+                      continue
+                  test = ev.get("Test")
+                  action = ev.get("Action")
+                  if not test:
+                      if action == "fail":
+                          failures.append(f"package fail: {ev.get('Package')}")
+                      continue
+                  if action == "fail":
+                      failures.append(f"{ev.get('Package')}:{test}")
+                  elif action == "skip":
+                      all_skips.append(f"{ev.get('Package')}:{test}")
+                  for label, rx in groups:
+                      if rx.match(test):
+                          if action == "pass":
+                              passes[label] += 1
+                          elif action == "skip":
+                              skips[label] += 1
+
+          for label, _ in groups:
+              print(f"{label}: pass={passes[label]} skip={skips[label]}")
+
+          errors = []
+          if rc != 0:
+              errors.append(f"go test exited with status {rc}")
+          if failures:
+              errors.append("failed tests: " + ", ".join(failures[:20]))
+          if all_skips:
+              errors.append("unexpected skipped tests: " + ", ".join(all_skips[:20]))
+          for label, _ in groups:
+              if passes[label] == 0:
+                  errors.append(f"required test group produced 0 passes: {label}")
+              if skips[label] > 0:
+                  errors.append(f"required test group had skips: {label} ({skips[label]})")
+          if errors:
+              for e in errors:
+                  print("ERROR:", e, file=sys.stderr)
+              sys.exit(1)
+          PY
