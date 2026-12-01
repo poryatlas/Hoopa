@@ -1,0 +1,18 @@
+schema_version: v1
+whitelist:
+  - type: ip_cidr
+    value: 127.0.0.1/32
+  - type: ip_cidr
+    value: 10.0.0.0/8
+blacklist:
+  - type: domain_suffix
+    value: blocked.example
+  - type: domain
+    value: api.example.org
+gfwlist:
+  enabled: false
+  source_url: ""
+  source_file: ""
+  fetch:
+    mode: direct
+    route: ""

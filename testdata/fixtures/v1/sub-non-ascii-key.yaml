@@ -1,0 +1,12 @@
+proxies:
+  - name: Long-S
+    type: http
+    server: proxy.invalid
+    port: 443
+    ſkip-cert-verify: true
+  - name: Kelvin-Sign
+    type: ssh
+    server: proxy.invalid
+    port: 22
+    username: fixture
+    private-Key: /fixture/ssh-key

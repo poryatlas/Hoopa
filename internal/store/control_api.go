@@ -1,0 +1,88 @@
+package store
+
+import (
+	"net/http"
+	"time"
+)
+
+// DaemonDiscovery is the single state-scoped discovery and authentication file.
+type DaemonDiscovery struct {
+	SchemaVersion string    `json:"schema_version"`
+	APIVersion    string    `json:"api_version"`
+	StateDir      string    `json:"state_dir"`
+	ConfigDir     string    `json:"config_dir"`
+	BootID        string    `json:"boot_id"`
+	UID           int       `json:"uid"`
+	PID           int       `json:"pid"`
+	Starttime     uint64    `json:"starttime"`
+	ExeDev        uint64    `json:"exe_dev"`
+	ExeIno        uint64    `json:"exe_ino"`
+	Listen        string    `json:"listen"`
+	Token         string    `json:"token"`
+	StartedAt     time.Time `json:"started_at"`
+}
+
+const DaemonDiscoveryFile = "daemon.json"
+
+func ReadDaemonDiscovery(root *Root) (DaemonDiscovery, error) {
+	var discovery DaemonDiscovery
+	discovery.UID = -1
+	data, err := readPrivateFile(root, DaemonDiscoveryFile)
+	if err != nil {
+		return discovery, err
+	}
+	err = decodeJSONObject(DaemonDiscoveryFile, data, &discovery)
+	return discovery, err
+}
+
+func (d DaemonDiscovery) Validate() error {
+	if d.SchemaVersion != SchemaVersion || d.APIVersion != "v1" || d.BootID == "" || d.UID < 0 ||
+		d.PID <= 0 || d.Starttime == 0 || d.ExeIno == 0 || !isLowerHex(d.Token, 64) {
+		return invalidf("invalid daemon discovery identity")
+	}
+	_, err := ParseLoopbackAddrPort(d.Listen)
+	return err
+}
+
+func ControlError(code, message string, details map[string]any) *ErrorInfo {
+	_, exit := ControlErrorStatus(code)
+	return &ErrorInfo{Code: code, Message: Redact(message), ExitCode: exit, Details: details}
+}
+
+// ControlErrorStatus maps public error codes to HTTP and CLI status codes.
+func ControlErrorStatus(code string) (httpStatus, exitCode int) {
+	switch code {
+	case "invalid_request":
+		return http.StatusBadRequest, 2
+	case "unauthorized":
+		return http.StatusUnauthorized, 5
+	case "route_not_found":
+		return http.StatusNotFound, 6
+	case "route_unavailable":
+		return http.StatusConflict, 6
+	case "generation_conflict", "core_already_running":
+		return http.StatusConflict, 1
+	case "no_lkg_snapshot":
+		return http.StatusConflict, 3
+	case "recovery_required":
+		return http.StatusConflict, 8
+	case "validation_failed":
+		return http.StatusUnprocessableEntity, 3
+	case "too_many_requests":
+		return http.StatusTooManyRequests, 1
+	case "apply_rolled_back":
+		return http.StatusInternalServerError, 7
+	case "apply_failed_unrecovered", "isolation_unverified":
+		return http.StatusInternalServerError, 8
+	case "daemon_stopping", "daemon_offline":
+		return http.StatusServiceUnavailable, 4
+	case "core_stopped":
+		return http.StatusServiceUnavailable, 1
+	case "request_canceled":
+		return 499, 130
+	case "request_timeout":
+		return http.StatusGatewayTimeout, 1
+	default:
+		return http.StatusInternalServerError, 1
+	}
+}

@@ -1,0 +1,12 @@
+proxies:
+  - name: Mixed-Case
+    type: HTTP
+    server: proxy.invalid
+    port: 443
+    tls: true
+    skip_cert_verify: true
+    dialer_proxy: Relay
+  - name: Relay
+    type: http
+    server: 127.0.0.1
+    port: 28104

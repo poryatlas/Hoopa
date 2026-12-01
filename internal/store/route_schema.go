@@ -1,0 +1,23 @@
+package store
+
+type RouteType string
+
+// RouteDeclaration is the v1 YAML entry shared by route loading and recovery.
+type RouteDeclaration struct {
+	Name          string      `yaml:"name" json:"name"`
+	Type          RouteType   `yaml:"type" json:"type"`
+	Description   string      `yaml:"description,omitempty" json:"description,omitempty"`
+	ProxyURL      string      `yaml:"proxy_url,omitempty" json:"proxy_url,omitempty"`
+	ListenHost    string      `yaml:"listen_host,omitempty" json:"listen_host,omitempty"`
+	ListenPort    uint16      `yaml:"listen_port,omitempty" json:"listen_port,omitempty"`
+	Subscriptions []string    `yaml:"subscriptions,omitempty" json:"subscriptions,omitempty"`
+	Filter        RouteFilter `yaml:"filter,omitempty" json:"filter,omitzero"`
+	EmptyPolicy   string      `yaml:"empty_policy,omitempty" json:"empty_policy,omitempty"`
+	NoProxy       []string    `yaml:"no_proxy,omitempty" json:"no_proxy,omitempty"`
+}
+
+type RouteFilter struct {
+	Include []string `yaml:"include,omitempty" json:"include,omitempty"`
+	Exclude []string `yaml:"exclude,omitempty" json:"exclude,omitempty"`
+	Nodes   []string `yaml:"nodes,omitempty" json:"nodes,omitempty"`
+}

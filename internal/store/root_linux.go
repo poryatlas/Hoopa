@@ -1,0 +1,477 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+// Root is a directory capability. Relative operations stay on its pinned
+// directory tree even if a pathname outside that tree changes.
+type Root struct {
+	dir     *os.File
+	syncDir func(int) error
+}
+
+// OpenRoot opens a private Hoopa role directory without following symlinks.
+// When create is true, missing directories are created and synced.
+func OpenRoot(dir string, create bool) (*Root, error) {
+	root, err := openAbsoluteDir(dir, create)
+	if errors.Is(err, fs.ErrPermission) {
+		return nil, fmt.Errorf("%w: %w", ErrValidation, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := root.verifyDirMode(PrivateDirMode); err != nil {
+		root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
+// openAbsoluteDir also serves path selection, where the directory can be a
+// shared ancestor and need not meet Hoopa's role directory permissions.
+func openAbsoluteDir(dir string, create bool) (*Root, error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || strings.ContainsRune(dir, 0) {
+		return nil, invalidf("expected a clean absolute directory path")
+	}
+	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	base := &Root{dir: os.NewFile(uintptr(fd), "/"), syncDir: unix.Fsync}
+	if dir == "/" {
+		return base, nil
+	}
+	defer base.Close()
+	return base.openDir(strings.TrimPrefix(dir, "/"), create)
+}
+
+func (r *Root) fd() int { return int(r.dir.Fd()) }
+
+func (r *Root) Close() error { return r.dir.Close() }
+
+func (r *Root) Sync() error { return r.syncDir(r.fd()) }
+
+func (r *Root) verifyDirMode(mode fs.FileMode) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(r.fd(), &st); err != nil {
+		return pathError("stat directory", r.dir.Name(), err)
+	}
+	if st.Uid != uint32(os.Geteuid()) || st.Mode != unix.S_IFDIR|uint32(mode) {
+		return invalidf("managed directory %q must be owned by the current user with mode %04o", r.dir.Name(), mode)
+	}
+	return nil
+}
+
+func (r *Root) OpenDir(name string) (*Root, error) { return r.openDir(name, false) }
+
+func (r *Root) MkdirAll(name string) (*Root, error) { return r.openDir(name, true) }
+
+// OpenDirFD opens a private directory for passing to a helper process.
+func (r *Root) OpenDirFD(name string) (*os.File, error) {
+	dir, err := r.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := dir.verifyDirMode(PrivateDirMode); err != nil {
+		dir.Close()
+		return nil, err
+	}
+	return dir.dir, nil
+}
+
+// RootFromDirFD takes ownership of a directory descriptor inherited by a helper.
+func RootFromDirFD(dir *os.File) (*Root, error) {
+	unix.CloseOnExec(int(dir.Fd()))
+	root := &Root{dir: dir, syncDir: unix.Fsync}
+	if err := root.verifyDirMode(PrivateDirMode); err != nil {
+		root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
+func (r *Root) ReadDirNames(name string) ([]string, error) {
+	if r == nil {
+		return nil, fs.ErrNotExist
+	}
+	dir, err := r.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return dir.dir.Readdirnames(-1)
+}
+
+// CreateDir creates a private directory whose name must be unused.
+func (r *Root) CreateDir(name string) (*Root, error) {
+	parent, leaf, err := r.parentDir(name)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	if err := unix.Mkdirat(parent.fd(), leaf, uint32(PrivateDirMode)); err != nil {
+		return nil, pathError("create directory", name, err)
+	}
+	dir, err := parent.OpenDir(leaf)
+	if err == nil {
+		err = dir.SetDirMode(PrivateDirMode)
+	}
+	if err == nil {
+		err = parent.Sync()
+	}
+	if err != nil {
+		if dir != nil {
+			dir.Close()
+		}
+		if unix.Unlinkat(parent.fd(), leaf, unix.AT_REMOVEDIR) == nil {
+			_ = parent.Sync()
+		}
+		return nil, err
+	}
+	return dir, nil
+}
+
+// RemoveDir removes an empty, confined directory and syncs its parent.
+func (r *Root) RemoveDir(name string) error {
+	parent, leaf, err := r.parentDir(name)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	if err := unix.Unlinkat(parent.fd(), leaf, unix.AT_REMOVEDIR); err != nil {
+		return pathError("remove directory", name, err)
+	}
+	return parent.syncAfterChange()
+}
+
+func (r *Root) openDir(name string, create bool) (*Root, error) {
+	if err := validRelativePath(name); err != nil {
+		return nil, err
+	}
+	fd, err := openBeneath(r.fd(), name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if create && errors.Is(err, fs.ErrNotExist) {
+		fd, err = r.makeDirs(name)
+	}
+	if err != nil {
+		return nil, pathError("open directory", name, err)
+	}
+	return &Root{dir: os.NewFile(uintptr(fd), filepath.Join(r.dir.Name(), name)), syncDir: r.syncDir}, nil
+}
+
+func (r *Root) makeDirs(name string) (int, error) {
+	parent, err := unix.Openat(r.fd(), ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(name, "/") {
+		child, err := r.openOrMakeDir(parent, part)
+		unix.Close(parent)
+		if err != nil {
+			return -1, err
+		}
+		parent = child
+	}
+	return parent, nil
+}
+
+func (r *Root) openOrMakeDir(parent int, name string) (int, error) {
+	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	child, err := unix.Openat(parent, name, flags, 0)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return child, err
+	}
+	mkdirErr := unix.Mkdirat(parent, name, uint32(PrivateDirMode))
+	if mkdirErr != nil && !errors.Is(mkdirErr, fs.ErrExist) {
+		return -1, mkdirErr
+	}
+	child, err = unix.Openat(parent, name, flags, 0)
+	if err != nil {
+		return -1, err
+	}
+	if mkdirErr == nil {
+		// Some filesystems inherit setgid from the parent directory.
+		if err := unix.Fchmod(child, uint32(PrivateDirMode)); err != nil {
+			unix.Close(child)
+			return -1, err
+		}
+	}
+	// An EEXIST race can be another creator which has yet to sync the mkdir.
+	if err := r.syncDir(child); err != nil {
+		unix.Close(child)
+		return -1, err
+	}
+	if err := r.syncDir(parent); err != nil {
+		unix.Close(child)
+		return -1, err
+	}
+	return child, nil
+}
+
+func validRelativePath(name string) error {
+	if name == "." {
+		return nil
+	}
+	if name == "" || strings.ContainsRune(name, 0) {
+		return invalidf("expected a relative path inside the managed directory")
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "" || part == "." || part == ".." {
+			return invalidf("unsafe managed path %q", name)
+		}
+	}
+	return nil
+}
+
+func openBeneath(base int, name string, flags int, mode uint32) (int, error) {
+	flags |= unix.O_CLOEXEC | unix.O_NOFOLLOW
+	fd, err := unix.Openat2(base, name, &unix.OpenHow{
+		Flags:   uint64(flags),
+		Mode:    uint64(mode),
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != unix.ENOSYS && err != unix.EINVAL && err != unix.EPERM {
+		return fd, err
+	}
+	// Older kernels and some syscall filters require an O_NOFOLLOW walk.
+	parent := base
+	dir, leaf := filepath.Split(name)
+	for _, part := range strings.Split(strings.TrimSuffix(dir, "/"), "/") {
+		if part == "" {
+			continue
+		}
+		child, err := unix.Openat(parent, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if parent != base {
+			unix.Close(parent)
+		}
+		if err != nil {
+			return -1, err
+		}
+		parent = child
+	}
+	if parent != base {
+		defer unix.Close(parent)
+	}
+	return unix.Openat(parent, leaf, flags, mode)
+}
+
+func pathError(op, name string, err error) error {
+	pathErr := &fs.PathError{Op: op, Path: name, Err: err}
+	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.EXDEV) {
+		return fmt.Errorf("%w: %w", ErrValidation, pathErr)
+	}
+	return pathErr
+}
+
+// OpenFile opens a confined regular file. Mutable opens enforce private
+// permissions and defer truncation until after verifying the opened inode.
+func (r *Root) OpenFile(name string, flags int) (*os.File, error) {
+	if err := validRelativePath(name); err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, pathError("open file", name, fs.ErrNotExist)
+	}
+	const allowed = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREATE | os.O_EXCL | os.O_TRUNC | os.O_SYNC
+	if flags&^allowed != 0 {
+		return nil, invalidf("unsupported flags for a managed file")
+	}
+	mode := uint32(0)
+	if flags&os.O_CREATE != 0 {
+		mode = uint32(PrivateFileMode)
+	}
+	// NONBLOCK avoids waiting on a FIFO before Fstat can reject it.
+	fd, err := openBeneath(r.fd(), name, flags&^os.O_TRUNC|unix.O_NONBLOCK, mode)
+	if err != nil {
+		return nil, pathError("open file", name, err)
+	}
+	if err := checkOpenedFile(fd, name, flags); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(r.dir.Name(), name)), nil
+}
+
+func checkOpenedFile(fd int, name string, flags int) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return pathError("stat file", name, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return invalidf("managed file %q is not a regular file", name)
+	}
+	if flags&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
+		return nil
+	}
+	if st.Nlink != 1 {
+		return invalidf("managed file %q has multiple links", name)
+	}
+	if st.Mode&0o7777 != uint32(PrivateFileMode) {
+		if err := unix.Fchmod(fd, uint32(PrivateFileMode)); err != nil {
+			return pathError("set file permissions", name, err)
+		}
+	}
+	if flags&os.O_TRUNC != 0 {
+		if err := unix.Ftruncate(fd, 0); err != nil {
+			return pathError("truncate file", name, err)
+		}
+	}
+	return nil
+}
+
+func (r *Root) ReadFile(name string) ([]byte, error) {
+	file, err := r.OpenFile(name, os.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(file)
+}
+
+// ReadExternalFile reads a regular file from an explicitly configured
+// read-only fallback directory, without requiring private directory modes.
+func ReadExternalFile(dir, name string) ([]byte, error) {
+	absolute, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, invalidf("could not resolve the read-only fallback directory")
+	}
+	root, err := openAbsoluteDir(absolute, false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(name)
+}
+
+// SetDirMode seals a staging directory or makes it writable again for cleanup.
+func (r *Root) SetDirMode(mode fs.FileMode) error {
+	if mode != PrivateDirMode && mode != ReadOnlyDirMode {
+		return invalidf("managed directory mode must be 0700 or 0500")
+	}
+	if err := unix.Fchmod(r.fd(), uint32(mode)); err != nil {
+		return err
+	}
+	return r.Sync()
+}
+
+// OpenPinnedSubdirFD opens a sealed Mihomo home for passing via ExtraFiles.
+func (r *Root) OpenPinnedSubdirFD(name string) (*os.File, error) {
+	if filepath.Base(name) != "mihomo-home" {
+		return nil, invalidf("only mihomo-home can be opened as a pinned directory")
+	}
+	dir, err := r.OpenDir(name)
+	if errors.Is(err, fs.ErrPermission) {
+		return nil, fmt.Errorf("%w: %w", ErrValidation, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := dir.verifyMihomoHome(); err != nil {
+		dir.Close()
+		return nil, err
+	}
+	return dir.dir, nil
+}
+
+func (r *Root) verifyMihomoHome() error {
+	if err := r.verifyDirMode(ReadOnlyDirMode); err != nil {
+		return err
+	}
+	entries, err := r.dir.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	for _, name := range entries {
+		if !IsGeoDataFile(name) {
+			return invalidf("unexpected entry in pinned mihomo-home")
+		}
+		file, err := r.openPinnedFile(name, ReadOnlyFileMode)
+		if err != nil {
+			return err
+		}
+		if err := file.Close(); err != nil {
+			return err
+		}
+	}
+	_, err = r.dir.Seek(0, io.SeekStart)
+	return err
+}
+
+// ReadPinnedGeoData reads through the same home FD passed to Mihomo.
+func ReadPinnedGeoData(dirFD *os.File, name string) ([]byte, error) {
+	if !IsGeoDataFile(name) {
+		return nil, invalidf("unexpected GeoData filename")
+	}
+	dir := Root{dir: dirFD}
+	file, err := dir.openPinnedFile(name, ReadOnlyFileMode)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(file)
+}
+
+// OpenPinnedFileFD opens a staged Mihomo config for passing via ExtraFiles.
+func (r *Root) OpenPinnedFileFD(name string) (*os.File, error) {
+	if filepath.Base(name) != "mihomo.yaml" {
+		return nil, invalidf("only mihomo.yaml can be opened as a pinned file")
+	}
+	return r.openPinnedFile(name, PrivateFileMode, ReadOnlyFileMode)
+}
+
+func (r *Root) openPinnedFile(name string, modes ...fs.FileMode) (*os.File, error) {
+	file, err := r.OpenFile(name, os.O_RDONLY)
+	if errors.Is(err, fs.ErrPermission) {
+		return nil, fmt.Errorf("%w: %w", ErrValidation, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &st); err != nil {
+		file.Close()
+		return nil, pathError("stat pinned file", name, err)
+	}
+	for _, mode := range modes {
+		if st.Uid == uint32(os.Geteuid()) && st.Nlink == 1 && st.Mode == unix.S_IFREG|uint32(mode) {
+			return file, nil
+		}
+	}
+	file.Close()
+	return nil, invalidf("pinned file %q must be private, singly linked, and owned by the current user", name)
+}
+
+func (r *Root) parentDir(name string) (*Root, string, error) {
+	if err := validRelativePath(name); err != nil {
+		return nil, "", err
+	}
+	if name == "." {
+		return nil, "", invalidf("operation requires a path below the managed directory")
+	}
+	parent, err := r.OpenDir(filepath.Dir(name))
+	return parent, filepath.Base(name), err
+}
+
+func (r *Root) checkLeaf(name string, allowDir, allowMissing bool) error {
+	var st unix.Stat_t
+	err := unix.Fstatat(r.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if allowMissing && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return pathError("stat directory entry", name, err)
+	}
+	kind := st.Mode & unix.S_IFMT
+	if kind == unix.S_IFREG || (allowDir && kind == unix.S_IFDIR) {
+		return nil
+	}
+	return invalidf("unsafe managed directory entry %q", name)
+}

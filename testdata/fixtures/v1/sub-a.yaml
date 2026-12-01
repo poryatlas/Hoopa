@@ -1,0 +1,13 @@
+proxies:
+  - name: HK-01
+    type: http
+    server: 127.0.0.1
+    port: 28101
+  - name: HK-02
+    type: http
+    server: 127.0.0.1
+    port: 28102
+  - name: JP-01
+    type: http
+    server: 127.0.0.1
+    port: 28103

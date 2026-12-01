@@ -1,0 +1,189 @@
+package route
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/poryatlas/hoopa/internal/store"
+)
+
+func invalidf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", store.ErrValidation, fmt.Sprintf(format, args...))
+}
+
+func ValidateExternalURL(raw string) error {
+	if !validExternalURL(raw) {
+		return invalidf("proxy_url must be http, https, socks5, or socks5h with an explicit host and port from 1 to 65535, without userinfo, path, query or fragment")
+	}
+	return nil
+}
+
+func validExternalURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Path != "" || strings.ContainsAny(raw, "?#") {
+		return false
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return false
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil || host == "" || u.Host != net.JoinHostPort(host, port) {
+		return false
+	}
+	if strings.Contains(host, ":") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() {
+			return false
+		}
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && number != 0
+}
+
+var subscriptionName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+
+// ValidateNamespacedNode verifies that a persisted or referenced node uses the
+// canonical "<subscription>::<raw-name>" namespace format.
+func ValidateNamespacedNode(node string) error {
+	sub, raw, ok := strings.Cut(node, "::")
+	if !ok || !subscriptionName.MatchString(sub) || strings.HasPrefix(sub, "hoopa-") || strings.TrimSpace(raw) == "" {
+		return invalidf("node %q must use <subscription>::<node> namespace format", node)
+	}
+	return nil
+}
+
+func (r Route) Validate() error {
+	if err := store.ValidateRouteName(r.Name); err != nil {
+		return err
+	}
+	switch r.Type {
+	case External:
+		if r.ListenHost != "" || r.ListenPort != 0 || len(r.Subscriptions) != 0 ||
+			len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 || r.EmptyPolicy != "" {
+			return invalidf("external route %q has managed-only fields", r.Name)
+		}
+		return ValidateExternalURL(r.ProxyURL)
+	case RuleRouted, Pinned:
+		return r.validateManaged()
+	default:
+		return invalidf("route %q must be external, rule-routed, or pinned", r.Name)
+	}
+}
+
+func (r Route) validateManaged() error {
+	if r.ProxyURL != "" || r.ListenPort == 0 {
+		return invalidf("managed route %q requires a nonzero listen_port and an empty proxy_url", r.Name)
+	}
+	if r.ListenHost != "" {
+		if _, err := store.ParseLoopbackAddr(r.ListenHost); err != nil {
+			return err
+		}
+	}
+	switch r.EffectiveEmptyPolicy() {
+	case "block", "reject":
+	default:
+		return invalidf("route %q empty_policy must be block or reject", r.Name)
+	}
+	if len(r.Subscriptions) == 0 {
+		return invalidf("route %q requires at least one subscription", r.Name)
+	}
+	for _, sub := range r.Subscriptions {
+		if !subscriptionName.MatchString(sub) || strings.HasPrefix(sub, "hoopa-") {
+			return invalidf("route %q has an invalid subscription name", r.Name)
+		}
+	}
+	for _, patterns := range [][]string{r.Filter.Include, r.Filter.Exclude} {
+		for _, pattern := range patterns {
+			if _, err := regexp.Compile(pattern); err != nil {
+				return invalidf("route %q has an invalid filter regexp", r.Name)
+			}
+		}
+	}
+	for _, node := range r.Filter.Nodes {
+		sub, raw, ok := strings.Cut(node, "::")
+		if !ok || strings.TrimSpace(raw) == "" || !slices.Contains(r.Subscriptions, sub) {
+			return invalidf("route %q filter.nodes requires <subscription>::<node> in a declared route subscription", r.Name)
+		}
+	}
+	return nil
+}
+
+// ValidateRoutes validates the whole desired route set against the actual
+// subscription declarations and the effective daemon/controller listen ports.
+func ValidateRoutes(routes []Route, cfg store.Config, daemonListen string, subscriptions map[string]struct{}) error {
+	if daemonListen == "" {
+		daemonListen = cfg.Daemon.Listen
+	}
+	daemon, err := store.ParseLoopbackAddrPort(daemonListen)
+	if err != nil {
+		return err
+	}
+	controller, err := store.ParseLoopbackAddrPort(cfg.Core.ControllerListen)
+	if err != nil {
+		return err
+	}
+	if daemon.Port() == controller.Port() {
+		return invalidf("daemon and core controller share port %d", daemon.Port())
+	}
+
+	ports := map[uint16]string{daemon.Port(): "daemon", controller.Port(): "core controller"}
+	names := make(map[string]struct{}, len(routes))
+	for _, r := range routes {
+		if err := r.Validate(); err != nil {
+			return err
+		}
+		if _, exists := names[r.Name]; exists {
+			return invalidf("duplicate route name %q", r.Name)
+		}
+		names[r.Name] = struct{}{}
+		if r.Type == External {
+			continue
+		}
+		if _, err := store.ParseLoopbackAddr(r.EffectiveListenHost(cfg)); err != nil {
+			return err
+		}
+		if other, exists := ports[r.ListenPort]; exists {
+			return invalidf("route %q shares listen port %d with %q", r.Name, r.ListenPort, other)
+		}
+		ports[r.ListenPort] = r.Name
+		for _, sub := range r.Subscriptions {
+			if _, exists := subscriptions[sub]; !exists {
+				return invalidf("route %q references undeclared subscription %q", r.Name, sub)
+			}
+		}
+	}
+	return nil
+}
+
+// CheckNameReservation runs while the caller holds LOCK_EX. The WAL must be
+// read before state.json so publication cannot move a reservation unseen
+// from the WAL into state.json between the reads. isNew reports whether the
+// name is absent from the current desired route list.
+func CheckNameReservation(lock *store.ConfigLock, candidate Route, isNew bool, txs InFlightTxReader, state RuntimeStateReader) error {
+	if !lock.Exclusive() {
+		return invalidf("route name reservation check requires an exclusive config lock")
+	}
+	tx, err := txs.ReadInFlightTx()
+	if err != nil {
+		return err
+	}
+	if tx != nil && (isNew || candidate.Type == External) && slices.Contains(tx.CandidateRouteNames, candidate.Name) {
+		return invalidf("route name %q is reserved by an in-flight managed route", candidate.Name)
+	}
+	published, err := state.ReadRuntimeState()
+	if err != nil {
+		return err
+	}
+	if active, ok := published.Routes[candidate.Name]; ok && (isNew || Type(active.Type) != candidate.Type) {
+		return invalidf("route name %q is reserved by a published %s route", candidate.Name, active.Type)
+	}
+	return nil
+}

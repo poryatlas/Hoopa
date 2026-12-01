@@ -1,0 +1,24 @@
+schema_version: v1
+routes:
+  - name: domestic
+    type: external
+    description: Local domestic proxy
+    proxy_url: http://127.0.0.1:10802
+    no_proxy: [.internal.example]
+  - name: overseas
+    type: rule-routed
+    listen_port: 10808
+    subscriptions: [sub-a]
+    filter:
+      exclude: ["(?i)expired|traffic"]
+    empty_policy: block
+  - name: overseas-us
+    type: pinned
+    listen_host: "::1"
+    listen_port: 10809
+    subscriptions: [sub-a, sub-b]
+    filter:
+      nodes: [sub-b::US-01, sub-b::US-02]
+      include: ["^sub-b::US-"]
+      exclude: ["(?i)slow"]
+    empty_policy: block

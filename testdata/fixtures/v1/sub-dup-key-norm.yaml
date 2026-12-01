@@ -1,0 +1,7 @@
+proxies:
+  - name: Duplicate-Key
+    type: http
+    server: proxy.invalid
+    port: 443
+    skip-cert-verify: false
+    skip_cert_verify: true

@@ -1,0 +1,15 @@
+proxies:
+  - name: SSH-File
+    type: ssh
+    server: proxy.invalid
+    port: 22
+    username: fixture
+    private_key: /fixture/ssh-key
+  - name: ECH-File
+    type: http
+    server: proxy.invalid
+    port: 443
+    tls: true
+    ech_opts:
+      enable: true
+      config_path: /fixture/ech-config

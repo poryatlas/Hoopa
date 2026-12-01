@@ -1,0 +1,11 @@
+[AutoProxy 0.2.9]
+! Positive domain forms and skipped exceptions
+# Local fixture only
+blocked.example
+.Blocked.Example.
+||sub.example.org/path
+|https://prefix.example.org/resource
+@@||allowed.blocked.example
+/ignored[.]example/
+*.unsupported.example
+192.0.2.1

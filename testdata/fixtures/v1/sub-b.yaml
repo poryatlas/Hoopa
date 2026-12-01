@@ -1,0 +1,13 @@
+proxies:
+  - name: HK-01
+    type: http
+    server: 127.0.0.1
+    port: 28201
+  - name: US-01
+    type: http
+    server: 127.0.0.1
+    port: 28202
+  - name: US-02
+    type: http
+    server: 127.0.0.1
+    port: 28203
