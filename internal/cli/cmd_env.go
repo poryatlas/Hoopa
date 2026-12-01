@@ -1,0 +1,213 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/poryatlas/hoopa/internal/envfmt"
+	"github.com/poryatlas/hoopa/internal/route"
+	"github.com/poryatlas/hoopa/internal/store"
+)
+
+const (
+	envUsage        = "hoopa env <init|resolve|show|on|switch|off|status> [args...]"
+	envInitUsage    = "hoopa env init <bash|zsh|fish|pwsh>"
+	envResolveUsage = "hoopa env resolve [route]"
+	envShowUsage    = "hoopa env show <route> --target <target> [--docker-host <host>]"
+)
+
+func (a App) envCommand(inv Invocation, args []string) error {
+	if len(args) == 0 {
+		return commandUsage("an env operation is required", envUsage)
+	}
+	switch args[0] {
+	case "init":
+		if len(args) != 2 {
+			return commandUsage("a shell is required", envInitUsage)
+		}
+		pinned, err := pinnedInvocation(inv.Paths)
+		if err != nil {
+			return err
+		}
+		script, ok := envfmt.Init(args[1], pinned)
+		if !ok {
+			return commandUsage("unsupported shell", envInitUsage)
+		}
+		return writeEnvText(inv, "script", script)
+	case "on", "switch", "off", "status":
+		pinned, err := pinnedInvocation(inv.Paths)
+		if err != nil {
+			return err
+		}
+		var setup []string
+		for _, shell := range []string{"bash", "zsh", "fish", "pwsh"} {
+			setup = append(setup, shell+": "+envfmt.SetupCommand(shell, pinned))
+		}
+		return &store.ErrorInfo{
+			Code: "invalid_request", ExitCode: ExitUsage, Message: "Load the shell integration before running hoopa env " + args[0],
+			Details: map[string]any{"usage": strings.Join(setup, "\n")},
+		}
+	case "resolve":
+		if len(args) > 2 || (len(args) == 2 && strings.HasPrefix(args[1], "-")) {
+			return commandUsage("env resolve accepts at most one route", envResolveUsage)
+		}
+		var name *string
+		if len(args) == 2 {
+			name = &args[1]
+		}
+		resolved, err := a.resolveRoute(inv.Paths, name, true)
+		if err != nil {
+			return err
+		}
+		if inv.JSON {
+			// The shell wire format carries the exact validated proxy settings.
+			return writeJSON(inv.Stdout, envelope{SchemaVersion: store.SchemaVersion, OK: true, Data: resolved})
+		}
+		_, err = fmt.Fprintln(inv.Stdout, resolved.ProxyURL)
+		return err
+	case "show":
+		return a.envShow(inv, args[1:])
+	default:
+		return commandUsage("unknown env operation", envUsage)
+	}
+}
+
+func (a App) envShow(inv Invocation, args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return commandUsage("a route is required", envShowUsage)
+	}
+	flags := commandFlags("env show")
+	target := flags.String("target", "", "snippet target")
+	var host *string
+	flags.Func("docker-host", "container-reachable proxy host", func(value string) error {
+		host = &value
+		return nil
+	})
+	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+		return commandUsage("invalid env show flags or arguments", envShowUsage)
+	}
+	if !envfmt.ValidTarget(*target) {
+		return commandUsage("--target must be bash, zsh, fish, pwsh, cursor, pi, docker, dotenv, or t3-acp", envShowUsage)
+	}
+	if host != nil && *target != "docker" {
+		return commandUsage("--docker-host requires --target docker", envShowUsage)
+	}
+
+	resolved, err := a.resolveRoute(inv.Paths, &args[0], true)
+	if err != nil {
+		return err
+	}
+	var pinned envfmt.Invocation
+	if *target == "t3-acp" {
+		pinned, err = pinnedInvocation(inv.Paths)
+		if err != nil {
+			return err
+		}
+	}
+	snippet, err := envfmt.Show(*target, resolved, host, pinned)
+	if err != nil {
+		return err
+	}
+	return writeEnvText(inv, "snippet", snippet)
+}
+
+func pinnedInvocation(paths store.Paths) (envfmt.Invocation, error) {
+	binary, err := os.Executable()
+	if err != nil {
+		return envfmt.Invocation{}, err
+	}
+	binary, err = filepath.Abs(binary)
+	if err != nil {
+		return envfmt.Invocation{}, err
+	}
+	return envfmt.Invocation{Executable: binary, Home: paths.Root}, nil
+}
+
+func writeEnvText(inv Invocation, key, text string) error {
+	if inv.JSON {
+		return writeJSON(inv.Stdout, envelope{
+			SchemaVersion: store.SchemaVersion, OK: true, Data: map[string]string{key: text},
+		})
+	}
+	_, err := io.WriteString(inv.Stdout, text)
+	return err
+}
+
+// Until the Linux core verifier is wired in, published managed listeners
+// cannot pass local liveness checks. External routes need no such check.
+type unverifiedCore struct{}
+
+func (unverifiedCore) OwnsListener(string, uint16) (bool, error) {
+	return false, errors.New("managed core liveness is unavailable")
+}
+
+func (a App) resolveRoute(paths store.Paths, requested *string, listAvailable bool) (route.ResolvedRoute, error) {
+	lock, cfg, file, err := loadRouteView(paths, false)
+	if err != nil {
+		return route.ResolvedRoute{}, err
+	}
+	defer lock.Close()
+	disk, err := openDiskRuntime(paths)
+	if err != nil {
+		return route.ResolvedRoute{}, err
+	}
+	if disk.State != nil {
+		defer disk.State.Close()
+	}
+	core := a.LocalCoreLiveness
+	if core == nil && a.OpenCoreLiveness != nil {
+		core = a.OpenCoreLiveness(disk.State)
+	}
+	if core == nil {
+		core = unverifiedCore{}
+	}
+	resolver := route.Resolver{
+		State: disk, Tx: disk, Core: core,
+		Taint: route.DiskTaintReader{State: disk.State, Alive: a.TaintAlive},
+	}
+	name := cfg.DefaultRoute
+	if requested != nil {
+		name = *requested
+	}
+	var resolved route.ResolvedRoute
+	switch index := routeIndex(file.Routes, name); {
+	case requested == nil && name == "":
+		err = &store.ErrorInfo{
+			Code: "default_route_unset", Message: "No default route is configured", ExitCode: ExitRouteUnavailable,
+			Details: map[string]any{},
+		}
+	case index < 0:
+		err = &route.UnavailableError{Route: name, Code: "route_not_found"}
+	default:
+		resolved, err = resolver.Resolve(file.Routes[index], cfg)
+		if err == nil && strings.ContainsRune(resolved.NoProxy, 0) {
+			return route.ResolvedRoute{}, fmt.Errorf("%w: no_proxy cannot contain a NUL byte", store.ErrValidation)
+		}
+	}
+	if err != nil && listAvailable && ExitCode(err) == ExitRouteUnavailable {
+		info := describeError(err)
+		available := make([]string, 0)
+		for _, declared := range file.Routes {
+			if declared.Name == name {
+				continue
+			}
+			if value, err := resolver.Resolve(declared, cfg); err == nil && !strings.ContainsRune(value.NoProxy, 0) {
+				available = append(available, value.Route)
+			}
+		}
+		sort.Strings(available)
+		info.Details["available_routes"] = available
+		message := strings.Join(available, ", ")
+		if message == "" {
+			message = "(none)"
+		}
+		info.Message += ". Available routes: " + message
+		err = &info
+	}
+	return resolved, err
+}

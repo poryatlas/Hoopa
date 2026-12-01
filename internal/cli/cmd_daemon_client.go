@@ -1,0 +1,154 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/poryatlas/hoopa/internal/daemon"
+	"github.com/poryatlas/hoopa/internal/platform"
+	"golang.org/x/sys/unix"
+)
+
+func (a App) daemonCommand(inv Invocation, args []string) error {
+	if len(args) > 0 && args[0] == "run" {
+		return daemonRun(inv, args[1:])
+	}
+	if len(args) != 1 || (args[0] != "status" && args[0] != "stop") {
+		return commandUsage("Expected daemon run, status or stop", daemonUsage)
+	}
+	client, err := a.openControlClient(inv.Paths)
+	if err != nil {
+		return err
+	}
+	if args[0] == "status" {
+		return a.onlineStatus(inv, client, true)
+	}
+
+	pidfd, err := platform.OpenVerifiedPidfd(client.identity)
+	if err != nil {
+		return daemonOffline()
+	}
+	defer unix.Close(pidfd)
+	ctx, cancel := commandContext(75 * time.Second)
+	defer cancel()
+	data, err := client.call(ctx, http.MethodPost, "/v1/daemon/stop", struct{}{})
+	if err != nil {
+		return err
+	}
+	wait := a.WaitProcessExit
+	if wait == nil {
+		wait = platform.PollPidfd
+	}
+	if err := wait(ctx, pidfd); err != nil {
+		return fmt.Errorf("wait for daemon exit: %w", err)
+	}
+	return printControlResult(inv, data, "Daemon stopped")
+}
+
+const statusUsage = "hoopa status [--offline]"
+
+func (a App) statusCommand(inv Invocation, args []string) error {
+	flags := commandFlags("status")
+	offline := flags.Bool("offline", false, "read disk status")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		return commandUsage("Invalid status arguments", statusUsage)
+	}
+	if *offline {
+		data, err := daemon.ReadOfflineStatus(inv.Paths)
+		if err != nil {
+			return err
+		}
+		if inv.JSON {
+			return WriteSuccess(inv.Stdout, data)
+		}
+		raw, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		return printStatus(inv, raw, false)
+	}
+	client, err := a.openControlClient(inv.Paths)
+	if err != nil {
+		return err
+	}
+	return a.onlineStatus(inv, client, false)
+}
+
+func (a App) onlineStatus(inv Invocation, client *controlClient, daemonOnly bool) error {
+	ctx, cancel := commandContext(15 * time.Second)
+	defer cancel()
+	data, err := client.call(ctx, http.MethodGet, "/v1/status", nil)
+	if err != nil {
+		return err
+	}
+	return printStatus(inv, data, daemonOnly)
+}
+
+func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) error {
+	if inv.JSON {
+		return WriteSuccess(inv.Stdout, data)
+	}
+	var summary struct {
+		Daemon struct {
+			State      string `json:"state"`
+			PID        int    `json:"pid"`
+			Listen     string `json:"listen"`
+			RuntimeDir string `json:"runtime_dir"`
+		} `json:"daemon"`
+		Core struct {
+			State string `json:"state"`
+		} `json:"core"`
+		Generation       uint64 `json:"generation"`
+		ActiveSnapshotID string `json:"active_snapshot_id"`
+		Routes           []struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		} `json:"routes"`
+		Subscriptions []struct {
+			Name          string `json:"name"`
+			LastStatus    string `json:"last_status"`
+			NodeCount     int    `json:"node_count"`
+			HasValidCache bool   `json:"has_valid_cache"`
+		} `json:"subscriptions_summary"`
+	}
+	if err := json.Unmarshal(data, &summary); err != nil {
+		return err
+	}
+	var out strings.Builder
+	if summary.Daemon.State == "running" {
+		fmt.Fprintf(&out, "Daemon running (PID %d, %s)\n", summary.Daemon.PID, summary.Daemon.Listen)
+	} else {
+		fmt.Fprintf(&out, "Daemon %s\n", summary.Daemon.State)
+	}
+	if daemonOnly {
+		fmt.Fprintf(&out, "Runtime directory %s\n", summary.Daemon.RuntimeDir)
+	} else {
+		if summary.ActiveSnapshotID == "" {
+			summary.ActiveSnapshotID = "none"
+		}
+		fmt.Fprintf(&out, "Core %s\nGeneration %d\nActive snapshot %s\n",
+			summary.Core.State, summary.Generation, summary.ActiveSnapshotID)
+		counts := make(map[string]int)
+		for _, r := range summary.Routes {
+			counts[r.Status]++
+		}
+		fmt.Fprintf(&out, "Routes %d (%d available, %d unavailable, %d unpublished)\n",
+			len(summary.Routes), counts["available"], counts["unavailable"], counts["unpublished"])
+		for _, r := range summary.Routes {
+			fmt.Fprintf(&out, "  %s (%s)\n", r.Name, r.Status)
+		}
+		fmt.Fprintf(&out, "Subscriptions %d\n", len(summary.Subscriptions))
+		for _, sub := range summary.Subscriptions {
+			cache := "no valid cache"
+			if sub.HasValidCache {
+				cache = fmt.Sprintf("%d cached nodes", sub.NodeCount)
+			}
+			fmt.Fprintf(&out, "  %s (%s, %s)\n", sub.Name, sub.LastStatus, cache)
+		}
+	}
+	_, err := fmt.Fprint(inv.Stdout, out.String())
+	return err
+}

@@ -1,0 +1,35 @@
+package cli
+
+import (
+	"context"
+	"flag"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/poryatlas/hoopa/internal/daemon"
+	"github.com/poryatlas/hoopa/internal/store"
+)
+
+const (
+	daemonUsage    = "hoopa daemon <run|status|stop>"
+	daemonRunUsage = "hoopa daemon run [--listen <addr>]"
+)
+
+func daemonRun(inv Invocation, args []string) error {
+	flags := commandFlags("daemon run")
+	listen := flags.String("listen", "", "loopback listen address")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		return commandUsage("Invalid daemon run arguments", daemonRunUsage)
+	}
+	provided := false
+	flags.Visit(func(f *flag.Flag) { provided = provided || f.Name == "listen" })
+	if provided {
+		if _, err := store.ParseLoopbackAddrPort(*listen); err != nil {
+			return err
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return daemon.Run(ctx, inv.Paths, daemon.Options{Listen: *listen})
+}

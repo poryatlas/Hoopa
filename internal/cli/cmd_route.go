@@ -1,0 +1,554 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/poryatlas/hoopa/internal/route"
+	"github.com/poryatlas/hoopa/internal/store"
+	"go.yaml.in/yaml/v3"
+)
+
+const (
+	routeUsage        = "hoopa route <add|update|remove|list|show|default> [args...]"
+	routeAddUsage     = "hoopa route add <name> --type <external|rule-routed|pinned> [flags]"
+	routeDefaultUsage = "hoopa route default [set <name> | clear | show]"
+)
+
+func commandUsage(message, synopsis string) *store.ErrorInfo {
+	return &store.ErrorInfo{
+		Code: "invalid_request", Message: message, ExitCode: ExitUsage,
+		Details: map[string]any{"usage": "Usage: " + synopsis},
+	}
+}
+
+func commandFlags(name string) *flag.FlagSet {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	return flags
+}
+
+func routeCommand(inv Invocation, args []string) error {
+	if len(args) == 0 {
+		return commandUsage("a route operation is required", routeUsage)
+	}
+	op, args := args[0], args[1:]
+	switch op {
+	case "default":
+		return routeDefault(inv, args)
+	case "list":
+		if len(args) != 0 {
+			return commandUsage("route list takes no arguments", "hoopa route list")
+		}
+	case "show", "remove":
+		if len(args) != 1 || args[0] == "" || strings.HasPrefix(args[0], "-") {
+			return commandUsage("a single route name is required", "hoopa route "+op+" <name>")
+		}
+	case "add", "update":
+		if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
+			return commandUsage("a route name is required", "hoopa route "+op+" <name> [flags]")
+		}
+	default:
+		return commandUsage("unknown route operation", routeUsage)
+	}
+
+	lock, cfg, file, err := loadRouteView(inv.Paths, op != "list" && op != "show")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if op == "list" {
+		return listRoutes(inv, lock, file.Routes)
+	}
+
+	name := args[0]
+	index := routeIndex(file.Routes, name)
+	if op != "add" && index < 0 {
+		return &route.UnavailableError{Route: name, Code: "route_not_found"}
+	}
+
+	switch op {
+	case "show":
+		return showRoute(inv, lock, file.Routes[index])
+	case "remove":
+		clearedDefault := cfg.DefaultRoute == name
+		if clearedDefault {
+			err = lock.RemoveRouteClearDefault(name)
+		} else {
+			file.Routes = slices.Delete(file.Routes, index, index+1)
+			err = saveRoutes(lock.Root(), file)
+		}
+		if err != nil {
+			return err
+		}
+		if err := lock.Close(); err != nil {
+			return err
+		}
+		if inv.JSON {
+			return WriteSuccess(inv.Stdout, map[string]any{"route": name, "cleared_default": clearedDefault})
+		}
+		message := fmt.Sprintf("Removed route %q", name)
+		if clearedDefault {
+			message += fmt.Sprintf(" and cleared default route %q", name)
+		}
+		_, err = fmt.Fprintln(inv.Stdout, message)
+		return err
+	default:
+		return editRoute(inv, lock, cfg, file, index, op, name, args[1:])
+	}
+}
+
+func loadRouteView(paths store.Paths, exclusive bool) (*store.ConfigLock, store.Config, route.File, error) {
+	lock, err := paths.LockConfig(exclusive)
+	if err != nil {
+		return nil, store.Config{}, route.File{}, err
+	}
+	cfg, err := lock.LoadConfig()
+	if err != nil {
+		lock.Close()
+		return nil, store.Config{}, route.File{}, err
+	}
+	file, err := route.LoadRoutes(lock)
+	if err != nil {
+		lock.Close()
+		return nil, store.Config{}, route.File{}, err
+	}
+	return lock, cfg, file, nil
+}
+
+func routeIndex(routes []route.Route, name string) int {
+	return slices.IndexFunc(routes, func(declared route.Route) bool { return declared.Name == name })
+}
+
+func openDiskRuntime(paths store.Paths) (route.DiskRuntime, error) {
+	root, err := store.OpenRoot(paths.StateDir, false)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return route.DiskRuntime{}, err
+	}
+	return route.DiskRuntime{State: root, ConfigDir: paths.ConfigDir}, nil
+}
+
+func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file route.File, index int, op, name string, args []string) error {
+	add := op == "add"
+	candidate := route.Route{Name: name}
+	if add {
+		if index >= 0 {
+			return fmt.Errorf("%w: duplicate route name %q", store.ErrValidation, name)
+		}
+	} else {
+		candidate = file.Routes[index]
+	}
+	if err := parseRouteEdit(&candidate, op, args); err != nil {
+		return err
+	}
+	if add {
+		file.Routes = append(file.Routes, candidate)
+	} else {
+		file.Routes[index] = candidate
+	}
+
+	subscriptions, err := declaredSubscriptions(lock.Root(), file.Routes)
+	if err != nil {
+		return err
+	}
+	listen, err := EffectiveDaemonListen(inv.Paths)
+	if err != nil {
+		return err
+	}
+	if err := route.ValidateRoutes(file.Routes, cfg, listen, subscriptions); err != nil {
+		return err
+	}
+	disk, err := openDiskRuntime(inv.Paths)
+	if err != nil {
+		return err
+	}
+	if disk.State != nil {
+		defer disk.State.Close()
+	}
+	if err := route.CheckNameReservation(lock, candidate, add, disk, disk); err != nil {
+		return err
+	}
+	if add {
+		if err := materializeConfig(lock.Root(), cfg); err != nil {
+			return err
+		}
+	}
+	if err := saveRoutes(lock.Root(), file); err != nil {
+		return err
+	}
+	if err := lock.Close(); err != nil {
+		return err
+	}
+	if inv.JSON {
+		return WriteSuccess(inv.Stdout, map[string]any{"route": candidate})
+	}
+	verb := "Updated"
+	if add {
+		verb = "Added"
+	}
+	_, err = fmt.Fprintf(inv.Stdout, "%s route %q\n", verb, name)
+	return err
+}
+
+func parseRouteEdit(candidate *route.Route, op string, args []string) error {
+	flags := commandFlags("route " + op)
+	typ := flags.String("type", string(candidate.Type), "route type")
+	port := flags.String("port", strconv.Itoa(int(candidate.ListenPort)), "managed listen port")
+	flags.StringVar(&candidate.ProxyURL, "url", candidate.ProxyURL, "external proxy URL")
+	flags.StringVar(&candidate.ListenHost, "bind", candidate.ListenHost, "managed listen address")
+	flags.StringVar(&candidate.Description, "desc", candidate.Description, "description")
+	flags.StringVar(&candidate.EmptyPolicy, "empty-policy", candidate.EmptyPolicy, "block or reject")
+
+	lists := []struct {
+		flag  string
+		clear string
+		dest  *[]string
+		items []string
+		wipe  bool
+	}{
+		{flag: "sub", dest: &candidate.Subscriptions},
+		{flag: "include", clear: "clear-include", dest: &candidate.Filter.Include},
+		{flag: "exclude", clear: "clear-exclude", dest: &candidate.Filter.Exclude},
+		{flag: "node", clear: "clear-nodes", dest: &candidate.Filter.Nodes},
+		{flag: "no-proxy", clear: "clear-no-proxy", dest: &candidate.NoProxy},
+	}
+	for i := range lists {
+		list := &lists[i]
+		flags.Func(list.flag, "replace list (repeatable)", func(item string) error {
+			list.items = append(list.items, item)
+			return nil
+		})
+		if op == "update" && list.clear != "" {
+			flags.BoolVar(&list.wipe, list.clear, false, "clear list")
+		}
+	}
+
+	synopsis := "hoopa route " + op + " <name> [flags]"
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		return commandUsage("invalid route flags or arguments", synopsis)
+	}
+	if op == "add" && *typ == "" {
+		return commandUsage("--type is required", routeAddUsage)
+	}
+	if op == "update" && route.Type(*typ) != candidate.Type {
+		return commandUsage("route type is immutable", synopsis)
+	}
+	candidate.Type = route.Type(*typ)
+	n, err := strconv.ParseUint(*port, 10, 16)
+	if err != nil {
+		return fmt.Errorf("%w: --port must be a valid listen port", store.ErrValidation)
+	}
+	candidate.ListenPort = uint16(n)
+
+	for _, list := range lists {
+		if list.wipe && list.items != nil {
+			return commandUsage("cannot combine --"+list.flag+" with --"+list.clear, synopsis)
+		}
+		if list.wipe || list.items != nil {
+			*list.dest = list.items
+		}
+	}
+	return nil
+}
+
+func declaredSubscriptions(config *store.Root, routes []route.Route) (map[string]struct{}, error) {
+	found := make(map[string]struct{})
+	for _, declared := range routes {
+		// Validate subscription names before using them as path components.
+		if err := declared.Validate(); err != nil {
+			return nil, err
+		}
+		for _, name := range declared.Subscriptions {
+			if _, exists := found[name]; exists {
+				continue
+			}
+			data, err := config.ReadFile("subscriptions/" + name + ".yaml")
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if err := validateSubscriptionDeclaration(name, data); err != nil {
+				return nil, err
+			}
+			found[name] = struct{}{}
+		}
+	}
+	return found, nil
+}
+
+func validateSubscriptionDeclaration(name string, data []byte) error {
+	var source struct {
+		SchemaVersion string            `yaml:"schema_version"`
+		Name          string            `yaml:"name"`
+		SourceType    string            `yaml:"source_type"`
+		SourcePath    string            `yaml:"source_path"`
+		Fetch         store.FetchConfig `yaml:"fetch"`
+	}
+	source.Fetch.Mode = "direct"
+	if err := store.DecodeYAML(data, &source); err != nil {
+		return fmt.Errorf("subscription %q: %w", name, err)
+	}
+	if source.SchemaVersion != store.SchemaVersion || source.Name != name ||
+		(source.SourceType != "file" && source.SourceType != "url_file") ||
+		strings.TrimSpace(source.SourcePath) == "" || strings.ContainsRune(source.SourcePath, 0) ||
+		!filepath.IsAbs(source.SourcePath) {
+		return fmt.Errorf("%w: subscription %q requires its name, schema_version v1, a file or url_file source_type, and an absolute source_path", store.ErrValidation, name)
+	}
+	if err := source.Fetch.Validate(); err != nil {
+		return fmt.Errorf("subscription %q: %w", name, err)
+	}
+	if source.Fetch.Mode == "direct" && source.Fetch.Route != "" {
+		if err := store.ValidateRouteName(source.Fetch.Route); err != nil {
+			return fmt.Errorf("subscription %q fetch.route: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func materializeConfig(root *store.Root, cfg store.Config) error {
+	file, err := root.OpenFile(store.ConfigFile, os.O_RDONLY)
+	if errors.Is(err, fs.ErrNotExist) {
+		return store.WriteConfig(root, cfg)
+	}
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+func saveRoutes(config *store.Root, file route.File) error {
+	data, err := yaml.Marshal(file)
+	if err != nil {
+		return err
+	}
+	return config.WriteFileAtomic(store.RoutesFile, data, store.PrivateFileMode)
+}
+
+type routeListing struct {
+	Name        string     `json:"name"`
+	Type        route.Type `json:"type"`
+	Description string     `json:"description,omitempty"`
+	Status      string     `json:"status"`
+	ProxyURL    string     `json:"proxy_url,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
+}
+
+func describeRoute(declared route.Route, state store.RuntimeState, tx *store.ApplyTransaction, txErr error) routeListing {
+	entry := routeListing{
+		Name: declared.Name, Type: declared.Type, Description: declared.Description, Status: "unpublished",
+	}
+	active, published := state.Routes[declared.Name]
+	if declared.Type == route.External {
+		switch {
+		case txErr != nil || (tx != nil && slices.Contains(tx.CandidateRouteNames, declared.Name)):
+			entry.Status, entry.Reason = "unavailable", "apply_in_progress"
+		case published && route.Type(active.Type) != declared.Type:
+			entry.Status, entry.Reason = "unavailable", "route_type_conflict"
+		default:
+			entry.Status, entry.ProxyURL = "available", declared.ProxyURL
+		}
+	} else if published && route.Type(active.Type) == declared.Type {
+		entry.Status, entry.ProxyURL, entry.Reason = active.Status, active.ProxyURL, active.Reason
+	}
+	return entry
+}
+
+func listRoutes(inv Invocation, lock *store.ConfigLock, declared []route.Route) error {
+	disk, err := openDiskRuntime(inv.Paths)
+	if err != nil {
+		return err
+	}
+	if disk.State != nil {
+		defer disk.State.Close()
+	}
+	// Read the WAL first so a reservation remains visible during publication.
+	tx, txErr := disk.ReadInFlightTx()
+	state, err := disk.ReadRuntimeState()
+	if err != nil {
+		return err
+	}
+	if err := lock.Close(); err != nil {
+		return err
+	}
+	entries := make([]routeListing, 0, len(declared))
+	for _, item := range declared {
+		if err := item.Validate(); err != nil {
+			return err
+		}
+		entries = append(entries, describeRoute(item, state, tx, txErr))
+	}
+	if inv.JSON {
+		return WriteSuccess(inv.Stdout, map[string]any{"routes": entries})
+	}
+	if len(entries) == 0 {
+		_, err := fmt.Fprintln(inv.Stdout, "No routes declared")
+		return err
+	}
+	for _, entry := range entries {
+		if _, err := fmt.Fprintf(inv.Stdout, "%s\t%s\t%s\t%s\t%s\n",
+			entry.Name, entry.Type, entry.Status, entry.ProxyURL, store.Redact(entry.Description)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type persistedSelection struct {
+	DesiredNode    string `json:"desired_node" yaml:"desired_node"`
+	EffectiveNode  string `json:"effective_node" yaml:"effective_node"`
+	FallbackActive bool   `json:"fallback_active" yaml:"fallback_active"`
+	UpdatedAt      string `json:"updated_at" yaml:"updated_at"`
+}
+
+func (s *persistedSelection) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		DesiredNode    *string `json:"desired_node"`
+		EffectiveNode  *string `json:"effective_node"`
+		FallbackActive *bool   `json:"fallback_active"`
+		UpdatedAt      *string `json:"updated_at"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.DesiredNode == nil || wire.EffectiveNode == nil || wire.FallbackActive == nil || wire.UpdatedAt == nil {
+		return errors.New("incomplete route selection")
+	}
+	if *wire.DesiredNode != "" {
+		if err := route.ValidateNamespacedNode(*wire.DesiredNode); err != nil {
+			return err
+		}
+	}
+	if *wire.EffectiveNode != "" {
+		if err := route.ValidateNamespacedNode(*wire.EffectiveNode); err != nil {
+			return err
+		}
+	}
+	if _, err := time.Parse(time.RFC3339, *wire.UpdatedAt); err != nil {
+		return err
+	}
+	*s = persistedSelection{*wire.DesiredNode, *wire.EffectiveNode, *wire.FallbackActive, *wire.UpdatedAt}
+	return nil
+}
+
+func showRoute(inv Invocation, lock *store.ConfigLock, declared route.Route) error {
+	if err := declared.Validate(); err != nil {
+		return err
+	}
+	disk, err := openDiskRuntime(inv.Paths)
+	if err != nil {
+		return err
+	}
+	if disk.State != nil {
+		defer disk.State.Close()
+	}
+	tx, txErr := disk.ReadInFlightTx()
+	state, err := disk.ReadRuntimeState()
+	if err != nil {
+		return err
+	}
+	var selections struct {
+		SchemaVersion string                        `json:"schema_version"`
+		Routes        map[string]persistedSelection `json:"routes"`
+	}
+	err = disk.State.ReadJSON("selections.json", &selections)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err == nil && (selections.SchemaVersion != store.SchemaVersion || selections.Routes == nil) {
+		return fmt.Errorf("%w: selections.json must contain a v1 route selection map", store.ErrValidation)
+	}
+	if err := lock.Close(); err != nil {
+		return err
+	}
+	var selection *persistedSelection
+	if stored, ok := selections.Routes[declared.Name]; ok {
+		selection = &stored
+	}
+
+	entry := describeRoute(declared, state, tx, txErr)
+	data := struct {
+		Route     route.Route         `json:"route" yaml:"route"`
+		Status    string              `json:"status" yaml:"status"`
+		ProxyURL  string              `json:"proxy_url,omitempty" yaml:"proxy_url,omitempty"`
+		Reason    string              `json:"reason,omitempty" yaml:"reason,omitempty"`
+		Selection *persistedSelection `json:"selection,omitempty" yaml:"selection,omitempty"`
+	}{declared, entry.Status, entry.ProxyURL, entry.Reason, selection}
+	if inv.JSON {
+		return WriteSuccess(inv.Stdout, data)
+	}
+	rendered, err := yaml.Marshal(data)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(inv.Stdout, store.Redact(string(rendered)))
+	return err
+}
+
+func routeDefault(inv Invocation, args []string) error {
+	op := "show"
+	if len(args) != 0 {
+		op, args = args[0], args[1:]
+	}
+	valid := false
+	switch op {
+	case "set":
+		valid = len(args) == 1 && args[0] != "" && !strings.HasPrefix(args[0], "-")
+	case "show", "clear":
+		valid = len(args) == 0
+	}
+	if !valid {
+		return commandUsage("invalid route default arguments", routeDefaultUsage)
+	}
+
+	lock, err := inv.Paths.LockConfig(op != "show")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	cfg, err := lock.LoadConfig()
+	if err != nil {
+		return err
+	}
+	switch op {
+	case "set":
+		file, err := route.LoadRoutes(lock)
+		if err != nil {
+			return err
+		}
+		if routeIndex(file.Routes, args[0]) < 0 {
+			return &route.UnavailableError{Route: args[0], Code: "route_not_found"}
+		}
+		cfg.DefaultRoute = args[0]
+	case "clear":
+		cfg.DefaultRoute = ""
+	}
+	if op != "show" {
+		if err := store.WriteConfig(lock.Root(), cfg); err != nil {
+			return err
+		}
+	}
+	if err := lock.Close(); err != nil {
+		return err
+	}
+	if inv.JSON {
+		return WriteSuccess(inv.Stdout, map[string]string{"default_route": cfg.DefaultRoute})
+	}
+	if cfg.DefaultRoute == "" {
+		_, err = fmt.Fprintln(inv.Stdout, "No default route set")
+	} else {
+		_, err = fmt.Fprintln(inv.Stdout, cfg.DefaultRoute)
+	}
+	return err
+}
