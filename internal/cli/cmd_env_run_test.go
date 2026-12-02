@@ -555,6 +555,53 @@ func TestUS3RouteReleasesConfigLockBeforeOutput(t *testing.T) {
 	}
 }
 
+func TestUS3EnvAndRunRouteRemoveWaitsForSharedSubRetireLock(t *testing.T) {
+	for _, scenario := range []string{"non_default", "default"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := us3NewCLI(t, filepath.Join(t.TempDir(), "home"))
+			f.call(ExitOK, "route", "add", "edge", "--type", "external", "--url", "http://proxy.invalid:80")
+			if scenario == "default" {
+				f.call(ExitOK, "route", "default", "set", "edge")
+			}
+			routes := filepath.Join(f.paths.ConfigDir, store.RoutesFile)
+			before := us3Read(t, routes)
+			retireLock, err := f.paths.LockSubRetireContext(t.Context(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer retireLock.Close()
+
+			started := make(chan struct{})
+			done := make(chan int, 1)
+			go func() {
+				close(started)
+				done <- f.app.Run([]string{"--home", f.home, "route", "remove", "edge"})
+			}()
+			<-started
+			select {
+			case code := <-done:
+				t.Fatalf("route remove exited %d while the shared retirement lock was held", code)
+			case <-time.After(100 * time.Millisecond):
+			}
+			if us3Read(t, routes) != before {
+				t.Error("route remove changed routes.yaml while the shared retirement lock was held")
+			}
+			if err := retireLock.Close(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case code := <-done:
+				if code != ExitOK {
+					t.Fatalf("route remove exited %d after lock release: %s", code, &f.stderr)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("route remove did not finish after the shared retirement lock was released")
+			}
+			f.call(ExitRouteUnavailable, "route", "show", "edge")
+		})
+	}
+}
+
 type us3Liveness func(string, uint16) (bool, error)
 
 func (f us3Liveness) OwnsListener(host string, port uint16) (bool, error) { return f(host, port) }

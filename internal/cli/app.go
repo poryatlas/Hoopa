@@ -1,16 +1,23 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 )
@@ -23,6 +30,8 @@ type Invocation struct {
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+
+	signalContext context.Context
 }
 
 // Command receives the remaining arguments, including any literal -- boundary.
@@ -37,6 +46,7 @@ type App struct {
 	LocalCoreLiveness route.LocalCoreLiveness
 	TaintAlive        func(route.CoreIdentity) (bool, error)
 	PeerVerify        PeerVerifyFunc
+	OpenDaemonPidfd   func(platform.ProcessIdentity) (int, error)
 	WaitProcessExit   WaitProcessExitFunc
 	OpenCoreLiveness  func(*store.Root) route.LocalCoreLiveness
 	Exec              func(argv, env []string) error
@@ -82,9 +92,54 @@ func (a App) Run(args []string) int {
 	if err != nil {
 		return a.report(globals.json, err)
 	}
-	return a.report(globals.json, command(Invocation{
+	inv := Invocation{
 		Paths: paths, JSON: globals.json, Stdin: a.Stdin, Stdout: a.Stdout, Stderr: a.Stderr,
-	}, rest[1:]))
+	}
+	switch rest[0] {
+	case "usage", "quota", "health", "events", "notify":
+		ctx, stop := WithSignalContext(context.Background())
+		defer stop()
+		inv.signalContext = ctx
+		err := command(inv, rest[1:])
+		// Some commands return ctx.Err() from their own request context.
+		// Finish processing any delivered signal before reporting that error.
+		stop()
+		var interrupted *SignalError
+		if errors.Is(err, context.Canceled) && errors.As(context.Cause(ctx), &interrupted) {
+			err = interrupted
+		}
+		return a.report(globals.json, err)
+	default:
+		return a.report(globals.json, command(inv, rest[1:]))
+	}
+}
+
+// WithSignalContext cancels with the first SIGINT or SIGTERM received. Stop
+// unregisters the signal handler and preserves a signal already delivered.
+func WithSignalContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(parent)
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if sig, ok := <-signals; ok {
+			cancel(&SignalError{Signal: sig})
+		}
+	}()
+	return ctx, sync.OnceFunc(func() {
+		signal.Stop(signals)
+		close(signals)
+		<-done
+		cancel(nil)
+	})
+}
+
+func (inv Invocation) v2CommandContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	if inv.signalContext == nil {
+		return commandContext(timeout)
+	}
+	return context.WithTimeout(inv.signalContext, timeout)
 }
 
 func (a App) command(name string) Command {
@@ -106,6 +161,16 @@ func (a App) command(name string) Command {
 		return a.daemonCommand
 	case "status":
 		return a.statusCommand
+	case "usage":
+		return a.usageCommand
+	case "quota":
+		return a.quotaCommand
+	case "health":
+		return a.healthCommand
+	case "events":
+		return a.eventsCommand
+	case "notify":
+		return a.notifyCommand
 	case "apply":
 		return a.applyCommand
 	case "rollback":
@@ -267,6 +332,34 @@ func helpSynopsis(command []string) string {
 		return daemonUsage
 	case "status":
 		return statusUsage
+	case "usage":
+		return usageSynopsis
+	case "quota":
+		return quotaSynopsis
+	case "health":
+		if op == "check" {
+			return healthCheckSynopsis
+		}
+		if op == "status" {
+			return healthStatusSynopsis
+		}
+		return healthStatusSynopsis + "\n       " + healthCheckSynopsis
+	case "events":
+		switch op {
+		case "show":
+			return eventsShowSynopsis
+		case "list":
+			return eventsListSynopsis
+		}
+		return eventsListSynopsis + "\n       " + eventsShowSynopsis
+	case "notify":
+		switch op {
+		case "test":
+			return notifyTestSynopsis
+		case "channels":
+			return notifyChannelsSynopsis
+		}
+		return notifyChannelsSynopsis + "\n       " + notifyTestSynopsis
 	case "apply":
 		return applyUsage
 	case "rollback":
@@ -297,7 +390,7 @@ func helpSynopsis(command []string) string {
 
 func (a App) usage() string {
 	commands := []string{"help", "version", "route", "sub", "policy", "env", "run", "daemon", "status", "apply", "rollback", "select",
-		"groups", "nodes", "delay", "conns", "pick", "watch", "core"}
+		"groups", "nodes", "delay", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify"}
 	for name := range a.Commands {
 		if !slices.Contains(commands, name) {
 			commands = append(commands, name)
@@ -321,6 +414,10 @@ func (a App) report(asJSON bool, err error) int {
 	}
 	if errors.Is(err, errStreamInterrupted) {
 		return ExitInterrupted
+	}
+	var checkExit healthCheckExit
+	if errors.As(err, &checkExit) {
+		return int(checkExit)
 	}
 	info := describeError(err)
 	if asJSON {

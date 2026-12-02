@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
+	"github.com/poryatlas/hoopa/internal/sub"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -82,13 +84,17 @@ func routeCommand(inv Invocation, args []string) error {
 		return showRoute(inv, lock, file.Routes[index])
 	case "remove":
 		clearedDefault := cfg.DefaultRoute == name
+		retireLock, err := inv.Paths.LockSubRetireContext(context.Background(), true)
+		if err != nil {
+			return err
+		}
 		if clearedDefault {
 			err = lock.RemoveRouteClearDefault(name)
 		} else {
 			file.Routes = slices.Delete(file.Routes, index, index+1)
 			err = saveRoutes(lock.Root(), file)
 		}
-		if err != nil {
+		if err := errors.Join(err, retireLock.Close()); err != nil {
 			return err
 		}
 		if err := lock.Close(); err != nil {
@@ -290,11 +296,13 @@ func declaredSubscriptions(config *store.Root, routes []route.Route) (map[string
 
 func validateSubscriptionDeclaration(name string, data []byte) error {
 	var source struct {
-		SchemaVersion string            `yaml:"schema_version"`
-		Name          string            `yaml:"name"`
-		SourceType    string            `yaml:"source_type"`
-		SourcePath    string            `yaml:"source_path"`
-		Fetch         store.FetchConfig `yaml:"fetch"`
+		SchemaVersion     string            `yaml:"schema_version"`
+		Name              string            `yaml:"name"`
+		SourceType        string            `yaml:"source_type"`
+		SourcePath        string            `yaml:"source_path"`
+		Fetch             store.FetchConfig `yaml:"fetch"`
+		RegistrationID    string            `yaml:"registration_id,omitempty"`
+		SharedMultiDevice *bool             `yaml:"shared_multi_device,omitempty"`
 	}
 	source.Fetch.Mode = "direct"
 	if err := store.DecodeYAML(data, &source); err != nil {
@@ -305,6 +313,11 @@ func validateSubscriptionDeclaration(name string, data []byte) error {
 		strings.TrimSpace(source.SourcePath) == "" || strings.ContainsRune(source.SourcePath, 0) ||
 		!filepath.IsAbs(source.SourcePath) {
 		return fmt.Errorf("%w: subscription %q requires its name, schema_version v1, a file or url_file source_type, and an absolute source_path", store.ErrValidation, name)
+	}
+	if source.RegistrationID != "" {
+		if err := sub.ValidateRegistrationID(source.RegistrationID); err != nil {
+			return fmt.Errorf("subscription %q: %w", name, err)
+		}
 	}
 	if err := source.Fetch.Validate(); err != nil {
 		return fmt.Errorf("subscription %q: %w", name, err)

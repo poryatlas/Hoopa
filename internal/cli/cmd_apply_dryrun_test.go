@@ -326,6 +326,8 @@ func TestTier2ApplyDryRunMihomoColdGeoData(t *testing.T) {
 	if _, err := os.Stat(f.paths.StateDir); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("cold CLI dry-run created state: %v", err)
 	}
+	// Cold CLI dry-run must never mutate cache/ (including legacy v0.1 files).
+	dryRunUnchanged(t, f.paths.CacheDir, cacheBefore)
 	disk := f.startDaemon(func(ctx context.Context, dir, cfg, mihomo *os.File) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, hoopa, "_core-launch", "--validate")
 		cmd.Env = core.BuildMihomoChildEnv("/proc/self/fd/3")
@@ -333,6 +335,7 @@ func TestTier2ApplyDryRunMihomoColdGeoData(t *testing.T) {
 		return cmd.CombinedOutput()
 	})
 	before := dryRunTree(t, f.paths.StateDir)
+	cacheAfterDaemon := dryRunTree(t, f.paths.CacheDir)
 	got := dryRunHTTP(t, disk, http.MethodPost, "/v1/apply", `{"dry_run":true}`, http.StatusOK)
 	var httpData compiler.DryRunResult
 	dryRunMust(t, json.Unmarshal(got, &httpData))
@@ -343,7 +346,7 @@ func TestTier2ApplyDryRunMihomoColdGeoData(t *testing.T) {
 		t.Fatalf("online CLI dry-run differs: %s vs %s", got, cold)
 	}
 	dryRunUnchanged(t, f.paths.StateDir, before)
-	dryRunUnchanged(t, f.paths.CacheDir, cacheBefore)
+	dryRunUnchanged(t, f.paths.CacheDir, cacheAfterDaemon)
 }
 
 func TestTier2ApplyDryRunMihomoWarm(t *testing.T) {
@@ -551,9 +554,14 @@ type dryRunEntry struct {
 func dryRunTree(t *testing.T, root string) map[string]dryRunEntry {
 	t.Helper()
 	entries := make(map[string]dryRunEntry)
+	isStateDir := filepath.Base(root) == "state"
 	dryRunMust(t, filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		// The running daemon can update or recreate its SQLite sidecars.
+		if isStateDir && (path == filepath.Join(root, "telemetry.db-wal") || path == filepath.Join(root, "telemetry.db-shm")) {
+			return nil
 		}
 		info, err := entry.Info()
 		if err != nil {
@@ -570,6 +578,12 @@ func dryRunTree(t *testing.T, root string) map[string]dryRunEntry {
 		entries[path] = item
 		return nil
 	}))
+	if isStateDir && entries[filepath.Join(root, "telemetry.db")].Mode.IsRegular() {
+		// Sidecar creation or removal can also touch the parent directory.
+		item := entries[root]
+		item.Time = time.Time{}
+		entries[root] = item
+	}
 	return entries
 }
 

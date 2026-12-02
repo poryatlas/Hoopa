@@ -322,8 +322,27 @@ func TestContractRegressionConfigSchemas(t *testing.T) {
 		contractGoldenBytes(t, "schemas/"+name, []byte(us3Read(t, filepath.Join(f.paths.ConfigDir, name))))
 	}
 	source := us3Read(t, filepath.Join(f.paths.ConfigDir, "subscriptions", "primary.yaml"))
-	contractGoldenBytes(t, "schemas/source.yaml", []byte(strings.ReplaceAll(source, fixtureSource, "/fixture/source.yaml")))
+	parsedSource, err := sub.ParseSource([]byte(source))
+	opsMust(t, err)
+	if err := sub.ValidateRegistrationID(parsedSource.RegistrationID); err != nil {
+		t.Fatalf("primary.yaml missing valid v0.2 registration_id: %v", err)
+	}
+	legacySource := strings.ReplaceAll(source, "registration_id: "+parsedSource.RegistrationID+"\n", "")
+	contractGoldenBytes(t, "schemas/source.yaml", []byte(strings.ReplaceAll(legacySource, fixtureSource, "/fixture/source.yaml")))
 	cache := contractJSON(t, []byte(us3Read(t, filepath.Join(f.paths.CacheDir, "subscriptions", "primary.meta.json"))))
+	regID, ok := cache["registration_id"].(string)
+	if !ok || sub.ValidateRegistrationID(regID) != nil || regID != parsedSource.RegistrationID {
+		t.Fatalf("primary.meta.json registration_id does not match primary.yaml: %v", cache["registration_id"])
+	}
+	headSeq, ok := cache["head_seq"].(json.Number)
+	if !ok {
+		t.Fatalf("primary.meta.json missing numeric head_seq: %v", cache["head_seq"])
+	}
+	if seq, err := strconv.ParseUint(headSeq.String(), 10, 64); err != nil || seq < 1 {
+		t.Fatalf("primary.meta.json invalid head_seq: %v", headSeq)
+	}
+	delete(cache, "registration_id")
+	delete(cache, "head_seq")
 	for _, key := range []string{"last_valid_at", "last_attempt_at"} {
 		_, err := time.Parse(time.RFC3339Nano, cache[key].(string))
 		opsMust(t, err)

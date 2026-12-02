@@ -15,7 +15,7 @@ import (
 
 const (
 	subUsage       = "hoopa sub <add|list|show|update|validate|remove> [args...]"
-	subAddUsage    = "hoopa sub add <name> (--file <path> | --url-file <path>) [--direct | --route <name>]"
+	subAddUsage    = "hoopa sub add <name> (--file <path> | --url-file <path>) [--direct | --route <name>] [--shared true|false|unknown]"
 	subUpdateUsage = "hoopa sub update (<name> | --all) [--direct | --route <name>]"
 )
 
@@ -132,6 +132,7 @@ func subAdd(inv Invocation, mgr sub.Manager, args []string) error {
 	flags := commandFlags("sub add")
 	file := flags.String("file", "", "local subscription file")
 	urlFile := flags.String("url-file", "", "private file containing a subscription URL")
+	shared := flags.String("shared", "unknown", "whether the subscription is shared across devices")
 	fetch := addFetchFlags(flags)
 	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
 		return commandUsage("invalid sub add flags or arguments", subAddUsage)
@@ -143,12 +144,21 @@ func subAdd(inv Invocation, mgr sub.Manager, args []string) error {
 	if err != nil {
 		return err
 	}
+	var opts sub.AddOptions
+	switch *shared {
+	case "true", "false":
+		value := *shared == "true"
+		opts.SharedMultiDevice = &value
+	case "unknown":
+	default:
+		return commandUsage("--shared must be true, false, or unknown", subAddUsage)
+	}
 	path, sourceType := *file, "file"
 	if *urlFile != "" {
 		path, sourceType = *urlFile, "url_file"
 	}
-	result, err := mgr.Add(context.Background(), args[0], sourceType, path, mode)
-	return writeSubResult(inv, result, err)
+	result, err := mgr.AddWithOptions(context.Background(), args[0], sourceType, path, mode, opts)
+	return writeSubResult(inv, result, err, true)
 }
 
 func subUpdate(inv Invocation, mgr sub.Manager, args []string) error {
@@ -184,7 +194,7 @@ func subUpdate(inv Invocation, mgr sub.Manager, args []string) error {
 		return writeSubUpdates(inv, results)
 	}
 	result, err := mgr.Update(ctx, name, mode)
-	return writeSubResult(inv, result, err)
+	return writeSubResult(inv, result, err, true)
 }
 
 func subNamed(inv Invocation, mgr sub.Manager, op, name string) error {
@@ -213,7 +223,7 @@ func subNamed(inv Invocation, mgr sub.Manager, op, name string) error {
 		return nil
 	case "validate":
 		result, err := mgr.Validate(name)
-		return writeSubResult(inv, result, err)
+		return writeSubResult(inv, result, err, false)
 	default:
 		if err := mgr.Remove(name); err != nil {
 			return opsError(inv, subResultError(sub.Summary{}, err))
@@ -260,14 +270,29 @@ func subResultError(result sub.Summary, err error) *store.ErrorInfo {
 	return &info
 }
 
-func writeSubResult(inv Invocation, result sub.Summary, err error) error {
+func subRefreshText(result sub.Summary) string {
+	text := subSummaryText(result)
+	if result.UserinfoError != "" {
+		text += "\nQuota metadata warning: " + opsCell(store.RedactPrivateURLs(result.UserinfoError))
+		if result.Userinfo == nil {
+			text += " (prior valid baseline preserved if present)"
+		}
+	}
+	return text
+}
+
+func writeSubResult(inv Invocation, result sub.Summary, err error, refresh bool) error {
 	if err != nil {
 		return opsError(inv, subResultError(result, err))
 	}
 	if inv.JSON {
 		return WriteSuccess(inv.Stdout, map[string]any{"subscription": result})
 	}
-	_, err = fmt.Fprintln(inv.Stdout, subSummaryText(result))
+	printText := subSummaryText
+	if refresh {
+		printText = subRefreshText
+	}
+	_, err = fmt.Fprintln(inv.Stdout, printText(result))
 	return err
 }
 
@@ -293,7 +318,7 @@ func writeSubUpdates(inv Invocation, results []sub.RefreshResult) error {
 				if err != nil {
 					return err
 				}
-			} else if _, err := fmt.Fprintln(inv.Stdout, subSummaryText(result.Summary)); err != nil {
+			} else if _, err := fmt.Fprintln(inv.Stdout, subRefreshText(result.Summary)); err != nil {
 				return err
 			}
 		}

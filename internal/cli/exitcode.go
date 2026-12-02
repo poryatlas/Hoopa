@@ -3,7 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
+	"os"
+	"syscall"
 
+	"github.com/poryatlas/hoopa/internal/meter"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 )
@@ -22,6 +25,13 @@ const (
 	ExitNotFound         = 127
 	ExitInterrupted      = 130
 )
+
+// SignalError records the OS signal that interrupted a command.
+type SignalError struct {
+	Signal os.Signal
+}
+
+func (e *SignalError) Error() string { return "command interrupted" }
 
 func ExitCode(err error) int {
 	if err == nil {
@@ -42,8 +52,30 @@ func describeError(err error) store.ErrorInfo {
 			Details: map[string]any{"route": unavailable.Route, "reason": unavailable.Reason},
 		}
 	}
-	info := store.ErrorInfo{Message: err.Error(), Details: map[string]any{}}
+	info := store.ErrorInfo{Message: store.Redact(err.Error()), Details: map[string]any{}}
+	var interrupted *SignalError
 	switch {
+	case errors.As(err, &interrupted):
+		info.Code, info.ExitCode = "interrupted", ExitInterrupted
+		reason := "SIGINT"
+		if interrupted.Signal == syscall.SIGTERM {
+			reason = "SIGTERM"
+		}
+		info.Details["reason"] = reason
+	case errors.Is(err, ErrPeerIdentityMismatch):
+		info.Code, info.ExitCode = "peer_identity_mismatch", ExitUnauthorized
+	case errors.Is(err, ErrUnauthorized):
+		info.Code, info.ExitCode = "unauthorized", ExitUnauthorized
+	case errors.Is(err, ErrDaemonLiveRefused):
+		info.Code, info.ExitCode = "daemon_live_refused", ExitRuntime
+	case errors.Is(err, ErrCorruptDiscovery):
+		info.Code, info.ExitCode = "corrupt_discovery", ExitRuntime
+	case errors.Is(err, ErrDaemonAbsentOrDead):
+		info.Code, info.ExitCode = "daemon_offline", ExitDaemonOffline
+	case errors.Is(err, meter.ErrTelemetrySnapshotUnavailable):
+		info.Code, info.ExitCode = "telemetry_snapshot_unavailable", ExitRuntime
+	case errors.Is(err, meter.ErrTelemetrySnapshotCorrupt):
+		info.Code, info.ExitCode = "telemetry_snapshot_corrupt", ExitRuntime
 	case errors.Is(err, store.ErrValidation):
 		info.Code, info.ExitCode = "validation_failed", ExitValidation
 	case errors.Is(err, context.Canceled):
