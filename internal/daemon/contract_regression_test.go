@@ -42,14 +42,15 @@ const (
 )
 
 type contractAPI struct {
-	t        *testing.T
-	paths    store.Paths
-	config   *store.Root
-	cfg      store.Config
-	server   *Server
-	ports    map[uint16]uint16
-	snapshot string
-	main     route.Route
+	t          *testing.T
+	paths      store.Paths
+	config     *store.Root
+	cfg        store.Config
+	server     *Server
+	ports      map[uint16]uint16
+	snapshot   string
+	provenance string
+	main       route.Route
 }
 
 func newContractAPI(t *testing.T) *contractAPI {
@@ -136,8 +137,12 @@ func (f *contractAPI) seedSecret() string {
 func (f *contractAPI) stageCurrent(secret string) {
 	f.t.Helper()
 	candidate := f.compile(secret)
+	if candidate.ProvenanceID != "" {
+		_, err := store.StageProvenance(f.server.state, candidate.Provenance)
+		us1Must(f.t, err)
+	}
 	us1Must(f.t, store.StageSnapshot(f.server.state, "1111111111111111", candidate.Manifest, candidate.YAML))
-	us1Must(f.t, f.server.passiveUpdate(healthyState(f.server.current, candidate.Manifest)))
+	us1Must(f.t, f.server.passiveUpdate(healthyState(f.server.current, candidate.Manifest, candidate.ProvenanceID)))
 }
 
 func (f *contractAPI) request(ctx context.Context, method, path, body string, auth bool) *httptest.ResponseRecorder {
@@ -170,7 +175,30 @@ func (f *contractAPI) checkDisk(name string, root *store.Root, file string) {
 	f.t.Helper()
 	raw, err := root.ReadFile(file)
 	us1Must(f.t, err)
-	checkAPIGolden(f.t, "schemas/"+name, f.normalize("", readContractJSON(f.t, raw)))
+	obj := readContractJSON(f.t, raw)
+	// Validate additive v0.2 internal provenance fields on apply-tx.json and
+	// state.json before comparing all legacy fields against unchanged v0.1 goldens.
+	switch name {
+	case "apply-tx":
+		if got, _ := obj["candidate_provenance_id"].(string); !store.IsSHA256(got) || (f.provenance != "" && got != f.provenance) {
+			f.t.Fatalf("apply-tx.json candidate_provenance_id = %q, want valid SHA-256 %q", got, f.provenance)
+		}
+		if prev, ok := obj["previous_lkg_provenance_id"]; ok {
+			if s, _ := prev.(string); s != "" && !store.IsSHA256(s) {
+				f.t.Fatalf("apply-tx.json previous_lkg_provenance_id = %q, want SHA-256", s)
+			}
+		}
+		delete(obj, "candidate_provenance_id")
+		delete(obj, "previous_lkg_provenance_id")
+	case "runtime-state":
+		for _, field := range []string{"active_provenance_id", "lkg_provenance_id"} {
+			if got, _ := obj[field].(string); !store.IsSHA256(got) || (f.provenance != "" && got != f.provenance) {
+				f.t.Fatalf("state.json %s = %q, want valid SHA-256 %q", field, got, f.provenance)
+			}
+			delete(obj, field)
+		}
+	}
+	checkAPIGolden(f.t, "schemas/"+name, f.normalize("", obj))
 }
 
 func readContractJSON(t *testing.T, raw []byte) map[string]any {
@@ -323,7 +351,9 @@ func (f *contractAPI) terminateMock(ctx context.Context, state *store.Root) {
 func (f *contractAPI) prepareLive(routes ...route.Route) {
 	f.t.Helper()
 	f.writeRoutes(routes...)
-	f.snapshot = f.compile(f.seedSecret()).Manifest.SnapshotID
+	cand := f.compile(f.seedSecret())
+	f.snapshot = cand.Manifest.SnapshotID
+	f.provenance = cand.ProvenanceID
 }
 
 func (f *contractAPI) applyInitial() {

@@ -13,7 +13,29 @@ import (
 )
 
 func (s *Server) handleApplyLast(w http.ResponseWriter, r *http.Request) {
-	s.runtimeResponse(r.Context(), func(ctx context.Context) (any, error) {
+	ctx := r.Context()
+	s.runtimeMu.Lock()
+	if !s.applyLastSyncPending() {
+		tx, err := store.ReadApplyTransaction(s.state)
+		if err != nil || tx == nil {
+			var data any
+			switch {
+			case err != nil:
+				err = txDiskError(err, "tx_finalization_failed")
+			case ctx.Err() != nil && s.shutdown.preflightCtx.Err() == nil:
+				err = ctx.Err()
+			default:
+				data, err = s.readApplyLast(false)
+			}
+			s.runtimeMu.Unlock()
+			prepareResponse(data, err).write(w)
+			return
+		}
+	}
+	s.runtimeMu.Unlock()
+
+	// Recovery rechecks the WAL after opening an epoch change and reacquiring runtimeMu.
+	s.runtimeResponse(ctx, func(ctx context.Context) (any, error) {
 		if err := s.reconcileOrBlockPendingTx(ctx, false); err != nil {
 			var info *store.ErrorInfo
 			if !errors.As(err, &info) || info.Code != "recovery_required" {
@@ -28,11 +50,15 @@ func (s *Server) handleApplyLast(w http.ResponseWriter, r *http.Request) {
 	}).write(w)
 }
 
+func (s *Server) applyLastSyncPending() bool {
+	return s.pendingStateDirSync || s.w2DirSyncPendingTxID.Load() != nil ||
+		s.receiptSyncPendingTxID.Load() != nil || s.unconfirmedW1TxID != ""
+}
+
 func (s *Server) readApplyLast(draining bool) (any, error) {
 	var tx *store.ApplyTransaction
 	if draining {
-		if s.pendingStateDirSync || s.w2DirSyncPendingTxID.Load() != nil ||
-			s.receiptSyncPendingTxID.Load() != nil || s.unconfirmedW1TxID != "" {
+		if s.applyLastSyncPending() {
 			return nil, daemonStopping()
 		}
 		var err error
@@ -90,10 +116,11 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 // rollbackTarget records explicit rollback preflight. A corrupt target keeps
 // any verified manifest for reservations when rollback must isolate the core.
 type rollbackTarget struct {
-	bundle   store.SnapshotBundle
-	binary   *os.File
-	identity platform.FileIdentity
-	mode     string
+	bundle       store.SnapshotBundle
+	provenanceID string
+	binary       *os.File
+	identity     platform.FileIdentity
+	mode         string
 }
 
 func (s *Server) checkRollbackTarget(ctx context.Context, work *activation) (rollbackTarget, error) {
@@ -248,7 +275,7 @@ func (s *Server) beginRollback(ctx context.Context, work *activation, lkgID stri
 		}
 		mode = "start"
 	}
-	tx, err := s.newApplyTx(manifest, mode, work, target.identity)
+	tx, err := s.newApplyTx(manifest, s.current.LKGProvenanceID, mode, work, target.identity)
 	if err != nil {
 		return zero, err
 	}

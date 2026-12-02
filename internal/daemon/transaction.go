@@ -115,7 +115,7 @@ func (s *Server) globalRoutes(tx store.ApplyTransaction) []string {
 	return sortedUnion(tx.AffectedRoutes, tx.CandidateRouteNames, slices.Sorted(maps.Keys(s.current.Routes)))
 }
 
-func (s *Server) newApplyTx(manifest store.RuntimeSnapshot, mode string, work *activation, binary platform.FileIdentity) (store.ApplyTransaction, error) {
+func (s *Server) newApplyTx(manifest store.RuntimeSnapshot, candidateProvenanceID, mode string, work *activation, binary platform.FileIdentity) (store.ApplyTransaction, error) {
 	id, err := transactionID()
 	if err != nil {
 		return store.ApplyTransaction{}, err
@@ -125,10 +125,14 @@ func (s *Server) newApplyTx(manifest store.RuntimeSnapshot, mode string, work *a
 		return store.ApplyTransaction{}, err
 	}
 	tx := store.ApplyTransaction{
-		TxID: id, Operation: "apply", ExecMode: mode, PreviousLKGID: s.current.LKGSnapshotID,
-		PriorCoreRunning: work.runtime != nil, CandidateSnapshotID: manifest.SnapshotID,
-		CandidateConfigPath: filepath.Join(s.paths.StateDir, "snapshots", manifest.SnapshotID, "mihomo.yaml"),
-		MihomoHomeDir:       filepath.Join(s.paths.StateDir, core.HomeDir), BootID: bootID,
+		TxID: id, Operation: "apply", ExecMode: mode,
+		PreviousLKGID:           s.current.LKGSnapshotID,
+		PreviousLKGProvenanceID: s.current.LKGProvenanceID,
+		PriorCoreRunning:        work.runtime != nil,
+		CandidateSnapshotID:     manifest.SnapshotID,
+		CandidateProvenanceID:   candidateProvenanceID,
+		CandidateConfigPath:     filepath.Join(s.paths.StateDir, "snapshots", manifest.SnapshotID, "mihomo.yaml"),
+		MihomoHomeDir:           filepath.Join(s.paths.StateDir, core.HomeDir), BootID: bootID,
 		CandidateRouteNames: routeNames(manifest.Routes), CandidateEndpoints: manifestEndpoints(manifest),
 		PriorEndpoints: s.priorEndpoints(work.runtime),
 		State:          "applying", StartedAt: time.Now().UTC(),
@@ -197,6 +201,18 @@ func (s *Server) writeReceipt(receipt store.ApplyLastRecord) error {
 	return s.stateFileIO(store.ApplyLastFile, stateWrite, func() error { return store.WriteApplyLastRecord(s.state, receipt) })
 }
 
+func (s *Server) writePendingPub(ev store.PendingPubEvent) error {
+	return s.stateFileIO(store.PendingEventsDir+"/pub-"+ev.TxID+".json", stateWrite, func() error {
+		return store.WritePendingPubEvent(s.state, ev)
+	})
+}
+
+func (s *Server) writePendingRollback(ev store.PendingRollbackEvent) error {
+	return s.stateFileIO(store.PendingEventsDir+"/rollback-"+ev.TxID+".json", stateWrite, func() error {
+		return store.WritePendingRollbackEvent(s.state, ev)
+	})
+}
+
 // beginTransaction is called under LOCK_EX with an idle core epoch. If a
 // new WAL's rename was visible but its dir sync failed, it cannot authorize
 // side effects. Compensate under the same lock.
@@ -212,6 +228,18 @@ func (s *Server) beginTransaction(tx *store.ApplyTransaction) error {
 		tx.CandidateRouteNames = sortedUnion(tx.CandidateRouteNames, prior.CandidateRouteNames)
 		tx.AffectedRoutes = sortedUnion(tx.AffectedRoutes, prior.AffectedRoutes, prior.CandidateRouteNames)
 		tx.PriorEndpoints = unionEndpoints(tx.PriorEndpoints, prior.PriorEndpoints, prior.CandidateEndpoints)
+		if tx.Operation == "core_stop" && prior.Operation == "core_stop" {
+			tx.PriorCoreRunning = tx.PriorCoreRunning || prior.PriorCoreRunning
+			if !tx.PriorCoreRunning {
+				// An earlier retry may have lost the running flag. The retained
+				// runtime record still carries the identity for clearStoppedCore.
+				record, err := core.ReadRuntime(s.state)
+				if err != nil {
+					return txWriteError(err)
+				}
+				tx.PriorCoreRunning = record != nil && record.BootID == tx.BootID
+			}
+		}
 	}
 	if err := s.writeTx(*tx); err != nil {
 		if dirSyncUnconfirmed(err) {
@@ -293,6 +321,11 @@ func (s *Server) recordFor(tx store.ApplyTransaction, next store.RuntimeState, w
 func (s *Server) finishTransaction(tx store.ApplyTransaction, next store.RuntimeState, work *activation, outcome string, recovered bool, info *store.ErrorInfo) (applyResult, error) {
 	next.Generation = s.current.Generation + 1
 	record := s.recordFor(tx, next, work, outcome, recovered, info)
+	if tx.Operation == "core_stop" && outcome == "applied" && tx.State == "committing" &&
+		tx.PendingLastRecord != nil && !tx.PendingLastRecord.CompletedAt.IsZero() {
+		// Recovery keeps the confirmed timestamp already recorded in the WAL.
+		record.CompletedAt = tx.PendingLastRecord.CompletedAt
+	}
 	tx.PendingLastRecord = &record
 	if outcome != "isolation_unverified" {
 		tx.State, tx.BlockingReason = "committing", ""
@@ -333,7 +366,7 @@ func (s *Server) finalizeCommittedTx(tx store.ApplyTransaction) error {
 		s.w2DirSyncPendingTxID.Store(nil)
 	}
 	if s.current.CoreHealth == "stopped" && tx.State != "isolation_unverified" {
-		if err := s.clearStoppedCore(); err != nil {
+		if err := s.clearStoppedCore(&tx); err != nil {
 			s.noteUnsynced(err)
 			return txDiskError(err, "tx_finalization_failed")
 		}
@@ -362,6 +395,42 @@ func (s *Server) finalizeCommittedTx(tx store.ApplyTransaction) error {
 	if tx.State == "isolation_unverified" {
 		return nil
 	}
+	// Durably write v0.2 publication provenance & automatic rollback handoffs
+	// BEFORE (W3) unlinking apply-tx.json so a crash or I/O error here preserves
+	// apply-tx.json for deterministic retry even when apply-last.json already exists.
+	if s.current.CoreHealth == "healthy" && s.current.ActiveSnapshotID != "" &&
+		tx.PendingLastRecord.Outcome != "noop" && tx.Operation != "core_stop" {
+		pubEv := store.PendingPubEvent{
+			TxID:            tx.TxID,
+			Operation:       tx.Operation,
+			Generation:      tx.PendingLastRecord.Generation,
+			SnapshotID:      s.current.ActiveSnapshotID,
+			ProvenanceID:    s.current.ActiveProvenanceID,
+			ProvenanceKnown: s.current.ActiveProvenanceID != "",
+			PublishedAt:     tx.PendingLastRecord.CompletedAt,
+		}
+		if err := s.writePendingPub(pubEv); err != nil {
+			s.noteUnsynced(err)
+			return txDiskError(err, "tx_finalization_failed")
+		}
+	}
+	if (tx.Operation == "apply" || tx.Operation == "core_restart") && tx.PendingLastRecord.Outcome == "rolled_back" {
+		rbEv := store.PendingRollbackEvent{
+			TxID:               tx.TxID,
+			Operation:          tx.Operation,
+			Outcome:            tx.PendingLastRecord.Outcome,
+			RecoveredOnStartup: tx.PendingLastRecord.RecoveredOnStartup,
+			Generation:         tx.PendingLastRecord.Generation,
+			SnapshotID:         tx.PendingLastRecord.SnapshotID,
+			PreviousSnapshotID: tx.PendingLastRecord.PreviousSnapshotID,
+			CompletedAt:        tx.PendingLastRecord.CompletedAt,
+			Error:              tx.PendingLastRecord.Error,
+		}
+		if err := s.writePendingRollback(rbEv); err != nil {
+			s.noteUnsynced(err)
+			return txDiskError(err, "tx_finalization_failed")
+		}
+	}
 	if err := s.removeTx(); err != nil {
 		s.noteUnsynced(err)
 		if dirSyncUnconfirmed(err) {
@@ -372,7 +441,7 @@ func (s *Server) finalizeCommittedTx(tx store.ApplyTransaction) error {
 	return nil
 }
 
-func (s *Server) clearStoppedCore() error {
+func (s *Server) clearStoppedCore(tx *store.ApplyTransaction) error {
 	record, err := core.ReadRuntime(s.state)
 	if err != nil {
 		return err
@@ -386,6 +455,21 @@ func (s *Server) clearStoppedCore() error {
 		if !core.IsStaleProcess(err) {
 			return err
 		}
+		if tx != nil && tx.Operation == "core_stop" && tx.PendingLastRecord.Outcome == "applied" {
+			// A legacy retry WAL can have PriorCoreRunning=false even though the
+			// runtime record still identifies the core whose stop was confirmed.
+			// Hand off the stop before removing the runtime record or the WAL.
+			ev := store.PendingStopEvent{
+				TxID: tx.TxID, BootID: record.BootID, PID: record.PID, Starttime: record.Starttime,
+				StoppedAt: tx.PendingLastRecord.CompletedAt.UTC().Format(time.RFC3339Nano),
+			}
+			err := s.stateFileIO(store.PendingEventsDir+"/stop-"+tx.TxID+".json", stateWrite, func() error {
+				return store.WritePendingStopEvent(s.state, ev)
+			})
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if err := s.clearPIDGuards(); err != nil {
 		return err
@@ -396,10 +480,7 @@ func (s *Server) clearStoppedCore() error {
 func (s *Server) clearPIDGuards() error {
 	s.probeBudgetMu.Lock()
 	defer s.probeBudgetMu.Unlock()
-	guardedCore := s.currentBudgetCoreID
-	if s.probeWindow != nil {
-		guardedCore = s.probeWindow.CoreIdentity
-	}
+	guardedCore := s.guardedProbeCoreLocked()
 	if guardedCore.PID != 0 {
 		alive, err := platform.TaintAlive(guardedCore)
 		if err != nil {
@@ -519,9 +600,10 @@ func routesFromManifest(manifest store.RuntimeSnapshot) map[string]store.ActiveR
 	return routes
 }
 
-func healthyState(current store.RuntimeState, manifest store.RuntimeSnapshot) store.RuntimeState {
+func healthyState(current store.RuntimeState, manifest store.RuntimeSnapshot, provenanceID string) store.RuntimeState {
 	now := time.Now().UTC()
 	current.ActiveSnapshotID, current.LKGSnapshotID = manifest.SnapshotID, manifest.SnapshotID
+	current.ActiveProvenanceID, current.LKGProvenanceID = provenanceID, provenanceID
 	current.VerifiedAt, current.LKGVerifiedAt = &now, &now
 	current.CoreHealth, current.Routes = "healthy", routesFromManifest(manifest)
 	return current

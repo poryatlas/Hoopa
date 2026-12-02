@@ -325,17 +325,9 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 			Type: types[candidate], Selected: group.Now != nil && *group.Now == candidate,
 		})
 	}
-	s.probeBudgetMu.Lock()
-	if view.runtime != nil && view.runtime.CoreIdentity == s.currentBudgetCoreID &&
-		group.SnapshotID == s.budgetSnapshotID && group.Generation == s.budgetGen && !s.budgetDirty && s.budgetEpoch%2 == 0 {
-		for i := range nodes {
-			if sample, measured := s.lastDelays[nodes[i].Name]; measured && sample.delayMS != nil {
-				delay := *sample.delayMS
-				nodes[i].LastDelayMS = &delay
-			}
-		}
+	if view.runtime != nil {
+		s.fillNodeDelays(view.runtime.CoreIdentity, group.SnapshotID, group.Generation, nodes)
 	}
-	s.probeBudgetMu.Unlock()
 	writeSuccess(w, map[string]any{
 		"route": name, "group_name": group.GroupName, "generation": group.Generation, "snapshot_id": group.SnapshotID,
 		"now": group.Now, "desired_node": group.DesiredNode, "effective_node": group.EffectiveNode,

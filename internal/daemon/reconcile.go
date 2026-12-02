@@ -16,20 +16,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const (
-	probeWindowFile        = "probe-window.json"
-	logSinkStateReadFailed = "log_sink_state_read_failed"
-)
-
-type probeWindow struct {
-	route.CoreIdentity
-	InFlightSlots int `json:"in_flight_slots"`
-	OrphanedSlots int `json:"orphaned_slots"`
-}
+const logSinkStateReadFailed = "log_sink_state_read_failed"
 
 func (s *Server) startup(ctx context.Context) (string, error) {
+	s.BeginEpochChange()
 	s.runtimeMu.Lock()
-	defer s.runtimeMu.Unlock()
+	defer func() {
+		seq, key := s.nextEpochSeq(), s.outageCoreComponent()
+		s.runtimeMu.Unlock()
+		s.EndEpochChange("core", seq, key)
+	}()
 
 	listen, err := s.bindConfig(ctx)
 	if err != nil {
@@ -126,47 +122,11 @@ func (s *Server) foldPIDGuards(runtime *core.CoreRuntimeState) error {
 			return err
 		}
 	}
-	var window probeWindow
-	err = s.state.ReadJSON(probeWindowFile, &window)
-	s.probeBudgetMu.Lock()
-	defer s.probeBudgetMu.Unlock()
-	defer s.probeBudgetCond.Broadcast()
-	s.probeWindow = nil
 	var coreID route.CoreIdentity
 	if alive {
 		coreID = runtime.CoreIdentity
 	}
-	if errors.Is(err, fs.ErrNotExist) {
-		s.setProbeCoreLocked(coreID)
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if window.BootID == "" || window.PID <= 0 || window.Starttime == 0 ||
-		window.InFlightSlots < 0 || window.OrphanedSlots < 0 {
-		return errors.New("invalid probe budget window")
-	}
-	windowAlive, err := platform.TaintAlive(window.CoreIdentity)
-	if err != nil {
-		return err
-	}
-	if !windowAlive {
-		s.setProbeCoreLocked(coreID)
-		return removeFile(s.state, probeWindowFile)
-	}
-	window.OrphanedSlots = min(maxProbeSlots, min(maxProbeSlots, window.OrphanedSlots)+min(maxProbeSlots, window.InFlightSlots))
-	window.InFlightSlots = 0
-	if err := s.state.WriteJSONAtomic(probeWindowFile, window); err != nil {
-		return err
-	}
-	s.probeWindow = &window
-	if coreID != window.CoreIdentity {
-		// Keep the live window even when core.json is missing or disagrees.
-		coreID = route.CoreIdentity{}
-	}
-	s.setProbeCoreLocked(coreID)
-	return nil
+	return s.foldProbeWindow(coreID)
 }
 
 func (s *Server) reconcileUncommittedTx(ctx context.Context, tx store.ApplyTransaction, recovered bool) error {
@@ -424,7 +384,7 @@ func (s *Server) rollbackOrIsolate(ctx context.Context, tx store.ApplyTransactio
 				}
 				if err == nil {
 					outcome, info := rollbackOutcome(tx, work)
-					return s.finishTransaction(tx, healthyState(s.current, lkg.Manifest), work, outcome, recovered, info)
+					return s.finishTransaction(tx, healthyState(s.current, lkg.Manifest, tx.PreviousLKGProvenanceID), work, outcome, recovered, info)
 				}
 				if errors.Is(err, core.ErrIdentityUnverified) {
 					return s.unverifiedTx(tx, work, recovered, "identity_unverified", "")
@@ -440,7 +400,7 @@ func (s *Server) rollbackOrIsolate(ctx context.Context, tx store.ApplyTransactio
 		err = s.restartLKG(ctx, &tx, work, target, requireFullRelease)
 		if err == nil {
 			outcome, info := rollbackOutcome(tx, work)
-			return s.finishTransaction(tx, healthyState(s.current, lkg.Manifest), work, outcome, recovered, info)
+			return s.finishTransaction(tx, healthyState(s.current, lkg.Manifest, tx.PreviousLKGProvenanceID), work, outcome, recovered, info)
 		}
 		if errors.Is(err, core.ErrIdentityUnverified) {
 			return s.unverifiedTx(tx, work, recovered, "identity_unverified", "")
@@ -593,6 +553,7 @@ func (s *Server) finishStopped(tx store.ApplyTransaction, work *activation, reco
 		}
 	}
 	next.ActiveSnapshotID, next.LKGSnapshotID = tx.PreviousLKGID, tx.PreviousLKGID
+	next.ActiveProvenanceID, next.LKGProvenanceID = tx.PreviousLKGProvenanceID, tx.PreviousLKGProvenanceID
 	next.VerifiedAt = next.LKGVerifiedAt
 	if next.ActiveSnapshotID == "" {
 		next.VerifiedAt, next.LKGVerifiedAt = nil, nil
@@ -611,7 +572,7 @@ func (s *Server) adoptCore(ctx context.Context, runtime *core.CoreRuntimeState) 
 	}
 	fd, err := platform.OpenVerifiedPidfd(runtime.ProcessIdentity)
 	if core.IsStaleProcess(err) {
-		if err := s.clearStoppedCore(); err != nil {
+		if err := s.clearStoppedCore(nil); err != nil {
 			return err
 		}
 		return s.passiveUpdate(unavailableState(s.current, "stopped", "core_stopped"))
@@ -708,7 +669,7 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 		return s.passiveUpdate(next)
 	}
 
-	tx, err := s.newApplyTx(bundle.Manifest, "metadata_only", work, platform.FileIdentity{})
+	tx, err := s.newApplyTx(bundle.Manifest, s.current.ActiveProvenanceID, "metadata_only", work, platform.FileIdentity{})
 	if err != nil {
 		return err
 	}

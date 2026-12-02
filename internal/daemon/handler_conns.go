@@ -158,7 +158,7 @@ func (s *Server) handleCloseConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	s.mutation(w, r, func(ctx context.Context) (any, error) {
+	s.connectionMutationResponse(r.Context(), func(ctx context.Context) (any, error) {
 		client, err := s.connectionClient()
 		if err != nil {
 			return nil, err
@@ -170,7 +170,7 @@ func (s *Server) handleCloseConnection(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		return map[string]any{"id": id, "requested": true}, nil
-	})
+	}).write(w)
 }
 
 func (s *Server) handleCloseConnections(w http.ResponseWriter, r *http.Request) {
@@ -183,11 +183,11 @@ func (s *Server) handleCloseConnections(w http.ResponseWriter, r *http.Request) 
 		writeError(w, err)
 		return
 	}
-	s.mutation(w, r, func(ctx context.Context) (any, error) {
+	s.connectionMutationResponse(r.Context(), func(ctx context.Context) (any, error) {
 		ctx, cancel := s.settlement(ctx)
 		defer cancel()
 		return s.closeMatchingConnections(ctx, filter)
-	})
+	}).write(w)
 }
 
 func emptyConnectionBody(r *http.Request) bool {

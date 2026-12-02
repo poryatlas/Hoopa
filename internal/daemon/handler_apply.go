@@ -187,7 +187,9 @@ func (s *Server) planApply(ctx context.Context, work *activation, secret string,
 		defer client.CloseIdleConnections()
 		plan.replay, _ = s.divergedSelections(ctx, client, manifest.Routes, plan.selections)
 		plan.affected = sortedUnion(metadataChanges(prior.Manifest.Routes, manifest.Routes), plan.replay)
-		if manifest.SnapshotID == s.current.ActiveSnapshotID && len(plan.replay) == 0 {
+		if manifest.SnapshotID == s.current.ActiveSnapshotID &&
+			plan.candidate.ProvenanceID == s.current.ActiveProvenanceID &&
+			len(plan.replay) == 0 {
 			plan.mode = "noop"
 		}
 	}
@@ -224,7 +226,7 @@ func (s *Server) publishApply(ctx context.Context, plan applyPlan, secret string
 		result, err := s.noChangeRecord(work, plan.operation, "noop", nil)
 		return result, false, err
 	}
-	tx, err := s.newApplyTx(bundle.Manifest, plan.mode, work, plan.identity)
+	tx, err := s.newApplyTx(bundle.Manifest, plan.candidate.ProvenanceID, plan.mode, work, plan.identity)
 	if err != nil {
 		return zero, false, err
 	}
@@ -284,10 +286,12 @@ func (s *Server) publishApply(ctx context.Context, plan applyPlan, secret string
 		return result, false, settleErr
 	}
 	outcome := "applied"
-	if bundle.Manifest.SnapshotID == s.current.ActiveSnapshotID && plan.mode == "metadata_only" {
+	if bundle.Manifest.SnapshotID == s.current.ActiveSnapshotID &&
+		plan.candidate.ProvenanceID == s.current.ActiveProvenanceID &&
+		plan.mode == "metadata_only" {
 		outcome = "noop"
 	}
-	result, err := s.finishTransaction(tx, healthyState(s.current, bundle.Manifest), work, outcome, false, nil)
+	result, err := s.finishTransaction(tx, healthyState(s.current, bundle.Manifest, tx.CandidateProvenanceID), work, outcome, false, nil)
 	return result, false, err
 }
 
@@ -309,7 +313,7 @@ func (s *Server) stageApply(ctx context.Context, tx *store.ApplyTransaction, pla
 		}
 		return false, err
 	}
-	if fresh.DesiredInputsSHA256 != plan.candidate.DesiredInputsSHA256 {
+	if fresh.DesiredInputsSHA256 != plan.candidate.DesiredInputsSHA256 || fresh.ProvenanceID != plan.candidate.ProvenanceID {
 		return true, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -337,6 +341,13 @@ func (s *Server) stageApply(ctx context.Context, tx *store.ApplyTransaction, pla
 		if err := store.PinGeoDataBlob(s.state, digest, bundle.GeoData[name]); err != nil {
 			return false, err
 		}
+	}
+	if plan.candidate.ProvenanceID != "" {
+		provID, err := store.StageProvenance(s.state, plan.candidate.Provenance)
+		if err != nil {
+			return false, err
+		}
+		tx.CandidateProvenanceID = provID
 	}
 	if err := store.StageSnapshot(s.state, tx.TxID, bundle.Manifest, bundle.YAML); err != nil {
 		return false, err

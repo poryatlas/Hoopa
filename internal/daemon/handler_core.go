@@ -181,7 +181,7 @@ func (s *Server) startManagedCore(ctx context.Context) (any, error) {
 		}
 		return lifecycleResult("started", result), nil
 	}
-	target := rollbackTarget{}
+	target := rollbackTarget{provenanceID: s.current.LKGProvenanceID}
 	target.bundle, err = s.managedBundle(s.current.LKGSnapshotID)
 	if err == nil {
 		err = s.validateSnapshotPorts(target.bundle.Manifest)
@@ -205,11 +205,10 @@ func (s *Server) restartManagedCore(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	id := s.current.ActiveSnapshotID
+	id, provID := s.current.ActiveSnapshotID, s.current.ActiveProvenanceID
 	if work.runtime == nil || id == "" {
-		id = s.current.LKGSnapshotID
-		if id == "" {
-			id = s.current.ActiveSnapshotID
+		if s.current.LKGSnapshotID != "" {
+			id, provID = s.current.LKGSnapshotID, s.current.LKGProvenanceID
 		}
 	}
 	if id == "" {
@@ -220,6 +219,7 @@ func (s *Server) restartManagedCore(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, s.corePreflightFailure(ctx, work, "core_restart", retained, err)
 	}
+	target.provenanceID = provID
 	defer target.binary.Close()
 	return s.activateManagedCore(ctx, "core_restart", "restart", work, target, retained != nil, &id)
 }
@@ -361,7 +361,19 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 		return zero, err
 	}
 	bundle := target.bundle
-	tx, err := s.newApplyTx(bundle.Manifest, mode, work, target.identity)
+	provID := target.provenanceID
+	if stage && provID != "" {
+		existingProv, err := store.ReadProvenance(s.state, provID)
+		if err != nil {
+			return zero, fmt.Errorf("read restart provenance: %w", err)
+		}
+		existingProv.SnapshotID = bundle.Manifest.SnapshotID
+		provID, err = store.StageProvenance(s.state, existingProv)
+		if err != nil {
+			return zero, err
+		}
+	}
+	tx, err := s.newApplyTx(bundle.Manifest, provID, mode, work, target.identity)
 	if err != nil {
 		return zero, err
 	}
@@ -412,7 +424,7 @@ func (s *Server) activateManagedCore(ctx context.Context, operation, mode string
 	if err != nil {
 		result, err = s.rollbackOrIsolate(settlement, tx, false, work, err, retained, nil)
 	} else {
-		result, err = s.finishTransaction(tx, healthyState(s.current, bundle.Manifest), work, "applied", false, nil)
+		result, err = s.finishTransaction(tx, healthyState(s.current, bundle.Manifest, tx.CandidateProvenanceID), work, "applied", false, nil)
 	}
 	if err != nil {
 		return nil, err
@@ -463,7 +475,7 @@ func (s *Server) stopManagedCore(ctx context.Context) (any, error) {
 		case drainErr != nil && !errors.Is(drainErr, core.ErrLogSinkDrainTimeout) && !errors.Is(drainErr, core.ErrLogSinkStateRead):
 			return nil, drainErr
 		case drainErr == nil:
-			if err := s.clearStoppedCore(); err != nil {
+			if err := s.clearStoppedCore(nil); err != nil {
 				return nil, err
 			}
 			if s.current.CoreHealth != "stopped" {

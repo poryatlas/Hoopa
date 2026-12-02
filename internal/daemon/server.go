@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/meter"
+	"github.com/poryatlas/hoopa/internal/notify"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -25,12 +27,21 @@ import (
 )
 
 type Options struct {
-	Listen               string
-	PeerVerify           core.PeerVerifyFunc
-	ValidateExec         core.ValidateExecFunc
-	SettlementTimeout    time.Duration
-	DelayRequestDeadline time.Duration
-	ConnWrapHook         func(net.Conn) net.Conn
+	Listen                    string
+	PeerVerify                core.PeerVerifyFunc
+	ValidateExec              core.ValidateExecFunc
+	SettlementTimeout         time.Duration
+	DelayRequestDeadline      time.Duration
+	ConnWrapHook              func(net.Conn) net.Conn
+	OutageDirectResolver      outageDirectResolver
+	OutageDirectDialContext   func(context.Context, string, string) (net.Conn, error)
+	AfterDirectChecks         func(context.Context)
+	BeforeOutageCommit        func(context.Context)
+	outageRoundDeadline       time.Duration
+	beforeOutageListenerCheck func(context.Context)
+	afterOutageFinalSubRead   func(context.Context)
+	afterOutageInventoryRead  func(context.Context)
+	afterRouteInventoryRead   func(context.Context)
 
 	afterWAL        func(context.Context)
 	beforeApplyLock func(context.Context)
@@ -75,18 +86,44 @@ type Server struct {
 	budgetSnapshotID    string
 	budgetDirty         bool
 	budgetDirtySeq      uint64
+	budgetSealing       bool
 	budgetSealed        bool
 	budgetRoutes        map[string]store.ActiveRouteState
 	currentBudgetCoreID route.CoreIdentity
 	probeWindow         *probeWindow
+	probeWindowDirty    bool
+	probeWindowRevision uint64
+	backgroundWaves     map[*BackgroundWaveReservation]struct{}
+	interactiveWaiters  int
 	delaySampleSeq      uint64
 	lastDelays          map[string]delaySample
+
+	// v0.2 daemon-exclusive telemetry store & background lifecycle (strictly
+	// outside runtimeMu, .config.lock, and probeBudgetMu).
+	telemetry            *meter.Store
+	journalImporter      *meter.JournalImporter
+	legacyBootstrapDone  bool // guarded by telemetryBarrier
+	telemetryCtx         context.Context
+	telemetryCancel      context.CancelFunc
+	telemetryWG          sync.WaitGroup
+	publishTrigger       chan struct{}
+	telemetryBarrier     chan struct{}
+	publishedRuntime     atomic.Pointer[store.RuntimeState]
+	meteringReconciler   *meter.Reconciler
+	collectorInterrupted atomic.Bool
+	collectorWake        chan struct{}
+	notifyDispatcher     *notify.Dispatcher
+	notifyEnqueue        chan struct{}
+	notifyEnqueueMu      sync.Mutex
+	notifyEnqueuedEvents []string
+	outageScheduler
 }
 
 type shutdownCoord struct {
 	mu                  sync.Mutex
 	draining            bool
 	mutatingWG          sync.WaitGroup
+	v2WG                sync.WaitGroup
 	delayRequests       int
 	preflightCtx        context.Context
 	preflightCancel     context.CancelFunc
@@ -107,14 +144,24 @@ func (c *shutdownCoord) admitMutation() bool {
 	return true
 }
 
+func (c *shutdownCoord) admitV2() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.draining {
+		return false
+	}
+	c.v2WG.Add(1)
+	return true
+}
+
 func (c *shutdownCoord) drain() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.draining {
+		c.probeDispatchCancel()
 		c.draining = true
 		c.preflightCancel()
 		c.streamCancel()
-		c.probeDispatchCancel()
 		close(c.requested)
 	}
 }
@@ -179,6 +226,10 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 	if err != nil {
 		return err
 	}
+	if err := s.startTelemetry(ctx); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.stopTelemetry()) }()
 	if err := runtime.WriteJSONAtomic(store.DaemonDiscoveryFile, s.discovery); err != nil {
 		return errors.Join(err, s.removeDiscovery(runtime))
 	}
@@ -208,7 +259,9 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 		_ = httpServer.Close()
 	}
 	s.shutdown.mutatingWG.Wait()
-	return errors.Join(err, shutdownErr, s.sealProbeBudget())
+	s.shutdown.v2WG.Wait()
+	telemetryErr := s.stopTelemetry()
+	return errors.Join(err, shutdownErr, telemetryErr, s.SealProbeBudget())
 }
 
 func makeDiscovery(paths store.Paths, listen string) (store.DaemonDiscovery, error) {
@@ -253,6 +306,14 @@ func (s *Server) removeDiscovery(runtime *store.Root) error {
 func (s *Server) handler() http.Handler {
 	api := http.NewServeMux()
 	api.HandleFunc("GET /v1/status", s.handleStatus)
+	api.HandleFunc("/v1/usage", v2GetHandler(s.handleUsage))
+	api.HandleFunc("/v1/quota", v2GetHandler(s.handleQuota))
+	api.HandleFunc("/v1/health", v2GetHandler(s.handleHealth))
+	api.HandleFunc("/v1/health/check", s.handleHealthCheck)
+	api.HandleFunc("/v1/events", v2GetHandler(s.handleEvents))
+	api.HandleFunc("/v1/events/{event_id}", v2GetHandler(s.handleEvent))
+	api.HandleFunc("/v1/notify/channels", v2GetHandler(s.handleNotifyChannels))
+	api.HandleFunc("/v1/notify/test", s.handleNotifyTest)
 	api.HandleFunc("POST /v1/daemon/stop", s.handleStopDaemon)
 	api.HandleFunc("POST /v1/apply", s.handleApply)
 	api.HandleFunc("GET /v1/apply/last", s.handleApplyLast)
@@ -280,6 +341,19 @@ func (s *Server) handler() http.Handler {
 	})
 }
 
+func v2GetHandler(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			reply := prepareResponse(nil, store.ControlError("method_not_allowed", "This endpoint requires GET", nil))
+			reply.status = http.StatusMethodNotAllowed
+			reply.write(w)
+			return
+		}
+		handler(w, r)
+	}
+}
+
 func (s *Server) handleStopDaemon(w http.ResponseWriter, r *http.Request) {
 	if err := readRequest(r, &struct{}{}); err != nil {
 		writeError(w, err)
@@ -304,10 +378,50 @@ func (s *Server) mutationResponse(ctx context.Context, op func(context.Context) 
 	}, nil)
 }
 
+// Closing connections needs runtime serialization but changes the outage
+// epoch only when a pending settlement needs the ordinary mutation path.
+func (s *Server) connectionMutationResponse(ctx context.Context, op func(context.Context) (any, error)) jsonResponse {
+	if !s.shutdown.admitMutation() {
+		return prepareResponse(nil, daemonStopping())
+	}
+	defer s.shutdown.mutatingWG.Done()
+	ctx, cancel := s.shutdown.preflight(ctx)
+	defer cancel()
+	s.runtimeMu.Lock()
+	if s.shutdown.preflightCtx.Err() != nil {
+		s.runtimeMu.Unlock()
+		return prepareResponse(nil, daemonStopping())
+	}
+	if err := ctx.Err(); err != nil {
+		s.runtimeMu.Unlock()
+		return prepareResponse(nil, err)
+	}
+	if !s.applyLastSyncPending() {
+		tx, err := store.ReadApplyTransaction(s.state)
+		if err != nil {
+			s.runtimeMu.Unlock()
+			return prepareResponse(nil, txDiskError(err, "tx_finalization_failed"))
+		}
+		if tx == nil {
+			data, err := op(ctx)
+			s.runtimeMu.Unlock()
+			return prepareResponse(data, err)
+		}
+	}
+	s.runtimeMu.Unlock()
+	return s.mutationResponse(ctx, op)
+}
+
 func (s *Server) runtimeResponse(ctx context.Context, op func(context.Context) (any, error), duringDrain func() (any, error)) jsonResponse {
 	admitted := s.shutdown.admitMutation()
+	var authSeq uint64
+	var coreKey string
+	var finishEpoch func()
 	if admitted {
 		defer s.shutdown.mutatingWG.Done()
+		s.BeginEpochChange()
+		finishEpoch = sync.OnceFunc(func() { s.EndEpochChange("core", authSeq, coreKey) })
+		defer finishEpoch()
 	} else if duringDrain == nil {
 		return prepareResponse(nil, daemonStopping())
 	}
@@ -316,17 +430,28 @@ func (s *Server) runtimeResponse(ctx context.Context, op func(context.Context) (
 	ctx, cancel := s.shutdown.preflight(ctx)
 	defer cancel()
 	s.runtimeMu.Lock()
-	defer s.runtimeMu.Unlock()
 	if !admitted || s.shutdown.preflightCtx.Err() != nil {
 		if duringDrain != nil {
-			return prepareResponse(duringDrain())
+			res := prepareResponse(duringDrain())
+			s.runtimeMu.Unlock()
+			return res
 		}
+		s.runtimeMu.Unlock()
 		return prepareResponse(nil, daemonStopping())
 	}
 	if err := ctx.Err(); err != nil {
+		s.runtimeMu.Unlock()
 		return prepareResponse(nil, err)
 	}
-	return prepareResponse(op(ctx))
+	before := s.publishedRuntime.Load()
+	data, err := op(ctx)
+	runtimeChanged := before != s.publishedRuntime.Load()
+	authSeq, coreKey = s.nextEpochSeq(), s.outageCoreComponent()
+	s.runtimeMu.Unlock()
+	if s.telemetry != nil && (runtimeChanged || (err == nil && duringDrain == nil) || s.hasPendingSettlementHandoffs()) {
+		s.onRuntimeMutationSettled(s.shutdown.preflightCtx, finishEpoch)
+	}
+	return prepareResponse(data, err)
 }
 
 func (s *Server) settlement(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -334,8 +459,17 @@ func (s *Server) settlement(ctx context.Context) (context.Context, context.Cance
 }
 
 func readRequest(r *http.Request, target any) error {
+	return decodeRequest(r, target, false)
+}
+
+func readRequestV2(r *http.Request, target any) error {
+	return decodeRequest(r, target, true)
+}
+
+func decodeRequest(r *http.Request, target any, reportUnknownField bool) error {
+	const message = "Expected one JSON object of at most 1 MiB with supported fields"
 	invalid := func() error {
-		return store.ControlError("invalid_request", "Expected one JSON object of at most 1 MiB with supported fields", nil)
+		return store.ControlError("invalid_request", message, nil)
 	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -348,6 +482,9 @@ func readRequest(r *http.Request, target any) error {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(target); err != nil {
+		if reportUnknownField && strings.HasPrefix(err.Error(), "json: unknown field ") {
+			return store.ControlError("invalid_request", message, map[string]any{"reason": "unknown_field"})
+		}
 		return invalid()
 	}
 	var extra json.RawMessage
@@ -453,6 +590,9 @@ func (s *Server) markDrift() {
 
 func (s *Server) publishMemory(state store.RuntimeState) {
 	s.current = state
+	published := state
+	published.Routes = maps.Clone(state.Routes)
+	s.publishedRuntime.Store(&published)
 	s.probeBudgetMu.Lock()
 	defer s.probeBudgetMu.Unlock()
 	s.budgetGen = state.Generation

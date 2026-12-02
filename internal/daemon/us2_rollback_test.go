@@ -738,26 +738,26 @@ func us2SelectorFreshness(t *testing.T, cli string) {
 		t.Fatalf("unreadable selection was repaired without a full metadata WAL: %+v", wal)
 	}
 	f.receipt("apply", "noop", 0, 0)
-	before := us2StateTree(t, f.paths.StateDir)
+	before := us2FilterLiveTelemetry(f.paths.StateDir, us2StateTree(t, f.paths.StateDir))
 	puts := m.selectorPuts.Load()
 	edit.Store(true)
 	remainingReads.Store(3)
 	info := f.apiError(http.MethodPost, "/v1/apply", struct{}{}, 409, "generation_conflict", 1)
 	edit.Store(false)
 	if attempts.Load() != 3 || m.selectorPuts.Load() != puts || info.Details["attempts"] != float64(3) ||
-		info.Details["reason"] != "concurrent_config_change" || !reflect.DeepEqual(before, us2StateTree(t, f.paths.StateDir)) {
+		info.Details["reason"] != "concurrent_config_change" || !reflect.DeepEqual(before, us2FilterLiveTelemetry(f.paths.StateDir, us2StateTree(t, f.paths.StateDir))) {
 		t.Fatalf("freshness exhaustion staged or dispatched an apply: %+v, attempts=%d", info, attempts.Load())
 	}
 	// A real persisted-vs-live divergence must pass the same freshness gate.
 	m.fault.Store(&us2Fault{file: selectionsFile, op: stateWrite})
 	f.selectNode("b", us2Second, 500)
 	m.fault.Store(nil)
-	before = us2StateTree(t, f.paths.StateDir)
+	before = us2FilterLiveTelemetry(f.paths.StateDir, us2StateTree(t, f.paths.StateDir))
 	puts = m.selectorPuts.Load()
 	edit.Store(true)
 	f.apiError(http.MethodPost, "/v1/apply", struct{}{}, 409, "generation_conflict", 1)
 	edit.Store(false)
-	if attempts.Load() != 6 || m.selectorPuts.Load() != puts || !reflect.DeepEqual(before, us2StateTree(t, f.paths.StateDir)) {
+	if attempts.Load() != 6 || m.selectorPuts.Load() != puts || !reflect.DeepEqual(before, us2FilterLiveTelemetry(f.paths.StateDir, us2StateTree(t, f.paths.StateDir))) {
 		t.Fatal("diverged noop bypassed the three-attempt freshness gate")
 	}
 	m.fault.Store(&us2Fault{file: store.ApplyTxFile, op: stateWrite})
@@ -770,12 +770,35 @@ func us2SelectorFreshness(t *testing.T, cli string) {
 	f.apply(0, 0)
 }
 
+func us2FilterLiveTelemetry(stateDir string, tree map[string]string) map[string]string {
+	out := make(map[string]string, len(tree))
+	for k, v := range tree {
+		base := filepath.Base(k)
+		if k == stateDir ||
+			(filepath.Dir(k) == stateDir && (base == "telemetry.db" ||
+				base == "telemetry.db-wal" ||
+				base == "telemetry.db-shm" ||
+				base == "telemetry-ro.db" ||
+				strings.HasPrefix(base, ".telemetry-ro."))) {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
 func us2StateTree(t *testing.T, dir string) map[string]string {
 	t.Helper()
 	entries := map[string]string{}
 	us1Must(t, filepath.WalkDir(dir, func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) && strings.HasPrefix(filepath.Base(name), ".telemetry-ro.") {
+				return nil
+			}
 			return err
+		}
+		if filepath.Dir(name) == dir && strings.HasPrefix(d.Name(), ".telemetry-ro.") {
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -2472,7 +2495,23 @@ func us2DryRunShutdown(t *testing.T, cli string) {
 		close(validating)
 		return nil, cmd.Wait()
 	}})
-	before := us2StateTree(t, f.paths.StateDir)
+	filterTelemetryClose := func(tree map[string]string) map[string]string {
+		out := make(map[string]string, len(tree))
+		for k, v := range tree {
+			// Closing daemon-owned SQLite WAL on stopControl checkpoints and
+			// removes -wal/-shm sidecars (updating state dir mtime); telemetry-ro.db
+			// and all runtime/snapshot/tx files MUST stay byte- and mtime-identical.
+			if k == f.paths.StateDir ||
+				k == filepath.Join(f.paths.StateDir, "telemetry.db") ||
+				k == filepath.Join(f.paths.StateDir, "telemetry.db-wal") ||
+				k == filepath.Join(f.paths.StateDir, "telemetry.db-shm") {
+				continue
+			}
+			out[k] = v
+		}
+		return out
+	}
+	before := filterTelemetryClose(us2StateTree(t, f.paths.StateDir))
 	done := f.asyncApply(context.Background(), map[string]bool{"dry_run": true})
 	us2Await(t, validating)
 	started := time.Now()
@@ -2485,8 +2524,8 @@ func us2DryRunShutdown(t *testing.T, cli string) {
 	if got.err != nil || got.status != http.StatusServiceUnavailable || got.reply.Error == nil || got.reply.Error.Code != "daemon_stopping" {
 		t.Fatalf("dry-run did not return daemon_stopping on shutdown: %+v", got)
 	}
-	if after := us2StateTree(t, f.paths.StateDir); !reflect.DeepEqual(before, after) {
-		t.Fatal("canceled dry-run changed state")
+	if after := filterTelemetryClose(us2StateTree(t, f.paths.StateDir)); !reflect.DeepEqual(before, after) {
+		t.Fatalf("canceled dry-run changed state:\nbefore: %v\nafter:  %v", before, after)
 	}
 }
 

@@ -14,11 +14,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/meter"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -49,6 +51,228 @@ func unitServer(t *testing.T) (*Server, string) {
 		t.Fatal(err)
 	}
 	return s, boot
+}
+
+func TestPendingStopStartupReplayBeforeReplacement(t *testing.T) {
+	for _, phase := range []string{"settled", "stalled_sink_retry", "stalled_sink_retry_legacy_wal", "applying", "committing", "committed",
+		"legacy_retry_applying", "legacy_retry_committing"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			paths, err := store.ResolvePaths(t.TempDir())
+			us1Must(t, err)
+			openDaemon := func() (*Server, func()) {
+				t.Helper()
+				lock, err := paths.LockDaemon()
+				us1Must(t, err)
+				closeDaemon := sync.OnceFunc(func() { us1Must(t, lock.Close()) })
+				t.Cleanup(closeDaemon)
+				s := &Server{paths: paths, daemonLock: lock, state: lock.Root(), opts: Options{SettlementTimeout: 3 * time.Second}}
+				s.probeBudgetCond = sync.NewCond(&s.probeBudgetMu)
+				_, err = s.startup(ctx)
+				us1Must(t, err)
+				return s, closeDaemon
+			}
+			old, closeDaemon := openDaemon()
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			us1Must(t, err)
+			address := listener.Addr().String()
+			us1Must(t, listener.Close())
+			cmd := exec.Command("/bin/sleep", "60")
+			us1Must(t, cmd.Start())
+			t.Cleanup(func() {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			})
+			boot, err := platform.BootID()
+			us1Must(t, err)
+			pid := cmd.Process.Pid
+			starttime, err := platform.ProcessStarttime(pid)
+			us1Must(t, err)
+			dev, ino, err := platform.ProcessExeIdentity(pid)
+			us1Must(t, err)
+			record := core.CoreRuntimeState{
+				ProcessIdentity: platform.ProcessIdentity{
+					CoreIdentity: route.CoreIdentity{BootID: boot, PID: pid, Starttime: starttime},
+					UID:          os.Geteuid(), ExeDev: dev, ExeIno: ino,
+				},
+				ControllerListen: address,
+			}
+			us1Must(t, old.state.WriteJSONAtomic(core.RuntimeFile, record))
+			db, err := meter.Open(ctx, old.state)
+			us1Must(t, err)
+			lastSample := time.Now().UTC().Add(-time.Minute)
+			tick := meter.TickInput{
+				Core:       meter.CoreIdentity{BootID: boot, PID: pid, Starttime: starttime, CoreStartedAt: lastSample},
+				ObservedAt: lastSample, MeteringCfg: store.DefaultConfig().EffectiveMetering(),
+			}
+			us1Must(t, meter.NewReconciler(db).IngestTick(ctx, tick))
+			us1Must(t, db.Close())
+
+			retrying := strings.HasPrefix(phase, "stalled_sink_retry")
+			if retrying {
+				old.opts.waitLogDrain = func(context.Context, *store.Root) (bool, error) {
+					return false, core.ErrLogSinkDrainTimeout
+				}
+				_, err := old.stopManagedCore(ctx)
+				var info *store.ErrorInfo
+				if !errors.As(err, &info) || info.Code != "isolation_unverified" {
+					t.Fatalf("stop with a stalled sink = %v, want isolation_unverified", err)
+				}
+				fd, err := platform.OpenProcessPidfd(record.ProcessIdentity)
+				if err == nil {
+					unix.Close(fd)
+				}
+				if !core.IsStaleProcess(err) {
+					t.Fatalf("process was still running after the failed drain: %v", err)
+				}
+				wal, err := store.ReadApplyTransaction(old.state)
+				us1Must(t, err)
+				retained, err := core.ReadRuntime(old.state)
+				us1Must(t, err)
+				if wal == nil || wal.Operation != "core_stop" || wal.State != "isolation_unverified" ||
+					!wal.PriorCoreRunning || retained == nil || retained.CoreIdentity != record.CoreIdentity {
+					t.Fatalf("failed drain lost the WAL or runtime identity: %+v, %+v", wal, retained)
+				}
+				if phase == "stalled_sink_retry_legacy_wal" {
+					// Simulate the file left by an older daemon that began a
+					// replacement transaction with a false running flag.
+					wal.PriorCoreRunning = false
+					us1Must(t, old.state.WriteJSONAtomic(store.ApplyTxFile, wal))
+				}
+				old.opts.waitLogDrain = nil // The sink is now available to drain.
+			}
+			settled := phase == "settled" || retrying
+			faulted := false
+			old.opts.stateIO = func(name string, op stateFileOperation, perform func() error) error {
+				if op == stateWrite && (phase == "committing" && name == store.RuntimeStateFile ||
+					phase == "committed" && strings.HasPrefix(name, store.PendingEventsDir+"/stop-")) {
+					faulted = true
+					return errors.New("simulated crash checkpoint")
+				}
+				return perform()
+			}
+			legacyRetry := strings.HasPrefix(phase, "legacy_retry_")
+			if legacyRetry {
+				work, err := old.inspectLifecycleCore(ctx)
+				us1Must(t, err)
+				tx, err := old.newApplyTx(store.RuntimeSnapshot{}, "", "stop", work, platform.FileIdentity{})
+				us1Must(t, err)
+				us1Must(t, old.stopAndDrain(ctx, work))
+				// Write the WAL an older daemon would have left. A live retry
+				// through beginTransaction would repair the running flag.
+				tx.Operation, tx.CandidateConfigPath, tx.PriorCoreRunning = "core_stop", "", false
+				tx.State = strings.TrimPrefix(phase, "legacy_retry_")
+				if tx.State == "committing" {
+					tx.PendingLastRecord = &store.ApplyLastRecord{
+						TxID: tx.TxID, Operation: tx.Operation, Outcome: "applied",
+						CompletedAt: time.Now().UTC(),
+					}
+				}
+				us1Must(t, store.WriteApplyTransaction(old.state, tx))
+			} else if phase == "applying" {
+				work, err := old.inspectLifecycleCore(ctx)
+				us1Must(t, err)
+				_, err = old.beginCoreTransaction(ctx, "core_stop", "stop", work, rollbackTarget{}, false)
+				us1Must(t, err)
+				us1Must(t, old.stopAndDrain(ctx, work))
+			} else {
+				_, err := old.stopManagedCore(ctx)
+				if settled {
+					us1Must(t, err)
+				} else if err == nil || !faulted {
+					t.Fatalf("stop did not reach the %s checkpoint: %v", phase, err)
+				}
+			}
+			var confirmed store.ApplyLastRecord
+			if settled {
+				receipt, err := store.ReadApplyLastRecord(old.state)
+				us1Must(t, err)
+				if receipt == nil || receipt.Outcome != "applied" {
+					t.Fatalf("settled stop has no applied receipt: %+v", receipt)
+				}
+				confirmed = *receipt
+				pending, err := store.ListPendingStopEvents(old.state)
+				us1Must(t, err)
+				if len(pending) != 1 || pending[0].TxID != confirmed.TxID {
+					t.Fatalf("live stop settlement left handoffs %v for receipt %s", pending, confirmed.TxID)
+				}
+				wal, err := store.ReadApplyTransaction(old.state)
+				us1Must(t, err)
+				runtime, err := core.ReadRuntime(old.state)
+				us1Must(t, err)
+				if wal != nil || runtime != nil {
+					t.Fatalf("settled stop kept the WAL or runtime record: %+v, %+v", wal, runtime)
+				}
+			} else {
+				tx, err := store.ReadApplyTransaction(old.state)
+				us1Must(t, err)
+				runtime, err := core.ReadRuntime(old.state)
+				us1Must(t, err)
+				if tx == nil || tx.PriorCoreRunning != !legacyRetry || (tx.State == "committing" && tx.PendingLastRecord == nil) ||
+					runtime == nil || runtime.CoreIdentity != record.CoreIdentity {
+					t.Fatalf("stop cannot be recovered from WAL: %+v", tx)
+				}
+				confirmed.TxID = tx.TxID
+				if tx.PendingLastRecord != nil {
+					confirmed = *tx.PendingLastRecord
+				}
+			}
+			// SQLite was closed before the stop, so daemon startup must replay it.
+			closeDaemon()
+			startupAt := time.Now().UTC()
+			recovered, _ := openDaemon()
+			tx, err := store.ReadApplyTransaction(recovered.state)
+			us1Must(t, err)
+			pending, err := store.ListPendingStopEvents(recovered.state)
+			us1Must(t, err)
+			if tx != nil || len(pending) != 1 {
+				t.Fatalf("startup left WAL %v and stop events %v", tx, pending)
+			}
+			event := pending[0]
+			stoppedAt, err := time.Parse(time.RFC3339Nano, event.StoppedAt)
+			us1Must(t, err)
+			receipt, err := store.ReadApplyLastRecord(recovered.state)
+			us1Must(t, err)
+			if receipt == nil || !receipt.CompletedAt.Equal(stoppedAt) ||
+				(confirmed.CompletedAt.IsZero() && (stoppedAt.Before(startupAt) || stoppedAt.After(time.Now().UTC()))) {
+				t.Fatalf("recovered stop time %s does not match receipt %+v or startup confirmation", stoppedAt, receipt)
+			}
+			if event.TxID != confirmed.TxID || event.BootID != boot || event.PID != pid || event.Starttime != starttime ||
+				(!confirmed.CompletedAt.IsZero() && !confirmed.CompletedAt.Equal(stoppedAt)) {
+				t.Fatalf("wrong recovered handoff: %+v, prior receipt: %+v", event, confirmed)
+			}
+			us1Must(t, recovered.startTelemetry(ctx))
+			defer func() { us1Must(t, recovered.stopTelemetry()) }()
+			replacementAt := stoppedAt.Add(4 * time.Hour)
+			tick.Core.Starttime++
+			tick.Core.CoreStartedAt, tick.ObservedAt = replacementAt, replacementAt
+			us1Must(t, recovered.meteringReconciler.IngestTick(ctx, tick))
+
+			assertReplayed := func() {
+				t.Helper()
+				var count int
+				var start, end, endReason string
+				err := recovered.telemetry.WriterDB().QueryRowContext(ctx, `
+					SELECT COUNT(*), COALESCE(MIN(g.start_at), ''), COALESCE(MIN(g.end_at), ''), COALESCE(MIN(s.end_reason), '')
+					FROM metering_segments AS s JOIN telemetry_gaps AS g USING (segment_id)
+					WHERE s.boot_id = ? AND s.pid = ? AND s.starttime = ? AND g.reason = 'core_replaced_tail'
+				`, boot, pid, starttime).Scan(&count, &start, &end, &endReason)
+				us1Must(t, err)
+				if count != 1 || start != meter.FormatTimestamp(lastSample) || end != meter.FormatTimestamp(stoppedAt) || endReason != "core_stopped" {
+					t.Fatalf("stop-tail gaps = %d (%s through %s, %s), want one ending at %s", count, start, end, endReason, event.StoppedAt)
+				}
+				pending, err := store.ListPendingStopEvents(recovered.state)
+				us1Must(t, err)
+				if len(pending) != 0 {
+					t.Fatalf("committed stop handoff remains on disk: %v", pending)
+				}
+			}
+			assertReplayed()
+			us1Must(t, store.WritePendingStopEvent(recovered.state, event))
+			us1Must(t, recovered.drainPendingSettlementHandoffs(ctx))
+			assertReplayed()
+		})
+	}
 }
 
 func TestUnitDaemonFoldLiveProbeWindowWithoutRuntime(t *testing.T) {

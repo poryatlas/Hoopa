@@ -17,7 +17,6 @@ const (
 	maxDelayRequests = 16
 	maxDelayNodes    = 1024
 	maxDelayWorkers  = 32
-	maxProbeSlots    = 64
 	maxDelayDeadline = 300 * time.Second
 )
 
@@ -296,44 +295,6 @@ func (s *Server) checkProbeTaint(plan *delayPlan) error {
 	return nil
 }
 
-func (s *Server) checkDelayLocked(ctx context.Context, plan *delayPlan) error {
-	if s.budgetDirty || s.budgetDirtySeq != plan.dirtySeq {
-		return routeUnavailable(plan.name, "apply_in_progress")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.budgetSealed || s.shutdown.probeDispatchCtx.Err() != nil {
-		return daemonStopping()
-	}
-	if s.budgetEpoch%2 != 0 {
-		// An in-progress apply can still mark the budget dirty when it
-		// settles. Delay generation checks until that outcome is known.
-		return nil
-	}
-	if plan.request.stale(s.budgetGen, s.budgetSnapshotID) ||
-		(plan.request.Generation != nil && plan.epoch != s.budgetEpoch) ||
-		plan.snapshotID != s.budgetSnapshotID {
-		// Keep all waves on the content used to expand the node list.
-		return delayConflict()
-	}
-	if s.currentBudgetCoreID.PID == 0 {
-		return coreStopped()
-	}
-	if s.currentBudgetCoreID != plan.coreID {
-		return delayConflict()
-	}
-	if active := s.budgetRoutes[plan.name]; active.Status != "available" {
-		return routeUnavailable(plan.name, active.Reason)
-	}
-	return nil
-}
-
-type delaySample struct {
-	delayMS *int
-	seq     uint64
-}
-
 func (s *Server) delayPreflightLimit(plan *delayPlan, published bool, ceiling time.Duration) time.Duration {
 	if s.opts.DelayRequestDeadline > 0 {
 		return ceiling
@@ -386,8 +347,17 @@ func (s *Server) runDelay(ctx context.Context, plan *delayPlan) (delayResult, er
 
 	progress := &delayProgress{results: make([]delayNodeResult, len(plan.nodes))}
 	s.probeBudgetMu.Lock()
+	waiting := false
+	leaveWait := func() {
+		if waiting {
+			waiting = false
+			s.interactiveWaiters--
+			s.probeBudgetCond.Broadcast()
+		}
+	}
 	defer func() {
 		progress.done = true
+		leaveWait()
 		s.probeBudgetMu.Unlock()
 	}()
 	for next := 0; ; {
@@ -407,10 +377,7 @@ func (s *Server) runDelay(ctx context.Context, plan *delayPlan) (delayResult, er
 				URL: store.Redact(store.RedactURL(plan.probe.URL)), TimeoutMS: plan.probe.TimeoutMS, Results: progress.results,
 			}, nil
 		}
-		window := probeWindow{CoreIdentity: plan.coreID}
-		if s.probeWindow != nil {
-			window = *s.probeWindow
-		}
+		window := s.probeWindowLocked(plan.coreID)
 		capacity := maxProbeSlots - window.OrphanedSlots
 		if capacity <= 0 {
 			return delayResult{}, store.ControlError("too_many_requests", "All upstream probe slots are reserved", map[string]any{
@@ -419,15 +386,17 @@ func (s *Server) runDelay(ctx context.Context, plan *delayPlan) (delayResult, er
 		}
 		batch := min(len(plan.nodes)-next, plan.probe.Concurrency, capacity-window.InFlightSlots)
 		if batch == 0 {
+			if !waiting {
+				waiting = true
+				s.interactiveWaiters++
+			}
 			if s.opts.beforeProbeWait != nil {
 				s.opts.beforeProbeWait()
 			}
 			s.probeBudgetCond.Wait()
 			continue
 		}
-		reserved := window
-		reserved.InFlightSlots += batch
-		if err := s.writeStateJSON(probeWindowFile, reserved); err != nil {
+		if err := s.reserveProbeSlotsLocked(window, batch); err != nil {
 			return delayResult{}, store.ControlError("internal_error", "Could not reserve upstream probe slots", nil)
 		}
 		// The fsync can overlap cancellation. No worker has been dispatched yet.
@@ -435,7 +404,7 @@ func (s *Server) runDelay(ctx context.Context, plan *delayPlan) (delayResult, er
 			s.saveProbeWindowLocked(window)
 			return delayResult{}, err
 		}
-		s.probeWindow = &reserved
+		leaveWait()
 		progress.pending = batch
 		for index := next; index < next+batch; index++ {
 			s.delaySampleSeq++
@@ -470,12 +439,10 @@ func (s *Server) dispatchProbe(handlerCtx context.Context, plan *delayPlan, prog
 	}
 	s.probeBudgetMu.Lock()
 	defer s.probeBudgetMu.Unlock()
-	if s.budgetSealed || s.currentBudgetCoreID != plan.coreID {
+	if s.budgetSealed || s.currentBudgetCoreID != plan.coreID || s.probeWindow == nil {
 		return
 	}
-	defer s.probeBudgetCond.Broadcast()
-	window := *s.probeWindow
-	window.InFlightSlots--
+	orphaned := 0
 	if !outcome.ResponseReceived {
 		alive, err := platform.TaintAlive(plan.coreID)
 		if err == nil && !alive {
@@ -485,10 +452,10 @@ func (s *Server) dispatchProbe(handlerCtx context.Context, plan *delayPlan, prog
 			return
 		}
 		if outcome.WroteAnyByte {
-			window.OrphanedSlots++
+			orphaned = 1
 		}
 	}
-	s.saveProbeWindowLocked(window)
+	s.releaseProbeSlotsLocked(1, orphaned)
 	// Require exact monotonic generation + snapshot + sequence ordering so a
 	// slow response from an earlier A→B→A generation or probe never overwrites newer state.
 	if s.budgetGen == plan.generation && s.budgetSnapshotID == plan.snapshotID &&
@@ -507,50 +474,4 @@ func (s *Server) dispatchProbe(handlerCtx context.Context, plan *delayPlan, prog
 	}
 	progress.results[index] = result
 	progress.pending--
-}
-
-func (s *Server) saveProbeWindowLocked(window probeWindow) {
-	s.probeWindow = &window
-	if err := s.writeStateJSON(probeWindowFile, window); err != nil {
-		// The durable pre-dispatch count conservatively covers this slot.
-		log.Print("Could not persist upstream probe settlement")
-	}
-}
-
-func (s *Server) resetProbeBudgetLocked() error {
-	s.setProbeCoreLocked(route.CoreIdentity{})
-	s.probeWindow = nil
-	s.probeBudgetCond.Broadcast()
-	return removeFile(s.state, probeWindowFile)
-}
-
-func (s *Server) setProbeCoreLocked(id route.CoreIdentity) {
-	if s.currentBudgetCoreID != id {
-		s.lastDelays = nil
-		s.currentBudgetCoreID = id
-	}
-}
-
-func (s *Server) wakeProbeWaiters() {
-	s.probeBudgetMu.Lock()
-	s.probeBudgetCond.Broadcast()
-	s.probeBudgetMu.Unlock()
-}
-
-func (s *Server) sealProbeBudget() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	stop := context.AfterFunc(ctx, s.wakeProbeWaiters)
-	defer stop()
-	s.probeBudgetMu.Lock()
-	defer s.probeBudgetMu.Unlock()
-	for s.probeWindow != nil && s.probeWindow.InFlightSlots > 0 && ctx.Err() == nil {
-		s.probeBudgetCond.Wait()
-	}
-	s.budgetSealed = true
-	s.probeBudgetCond.Broadcast()
-	if s.probeWindow == nil || (s.probeWindow.InFlightSlots == 0 && s.probeWindow.OrphanedSlots == 0) {
-		return removeFile(s.state, probeWindowFile)
-	}
-	return s.writeStateJSON(probeWindowFile, *s.probeWindow)
 }

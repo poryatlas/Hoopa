@@ -158,10 +158,7 @@ func (s *Server) launch(ctx context.Context, tx store.ApplyTransaction, work *ac
 	}
 	s.noteUnsynced(err)
 	if result.Runtime != nil {
-		s.probeBudgetMu.Lock()
-		s.setProbeCoreLocked(result.Runtime.CoreIdentity)
-		s.probeBudgetCond.Broadcast()
-		s.probeBudgetMu.Unlock()
+		s.setProbeCore(result.Runtime.CoreIdentity)
 		work.runtime = result.Runtime
 		work.ambiguousMutation = false
 		work.logSinkUnverified = false
