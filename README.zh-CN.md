@@ -21,7 +21,7 @@
 
 ---
 
-> **项目状态** — Linux `v0.1` 核心控制面已实现。单个 Go 可执行文件 `hoopa` 提供 CLI、用户级守护进程和带鉴权的回环 Control API。
+> **项目状态** — Linux `v0.1` 核心控制面已实现。单个 Go 可执行文件 `hoopa` 提供 CLI、用户级守护进程和带鉴权的回环 Control API。`v0.2` 的用量计量、订阅健康和告警功能正在开发中。
 
 ## 为什么做 Hoopa？
 
@@ -37,15 +37,19 @@ Hoopa 旨在补齐这一空白，核心特征包括：
 ## 在 Linux 上构建与测试
 
 安装 Go 1.24 或更高版本。托管路由使用未经修改的官方 Mihomo。
-外部路由和离线测试不依赖 Mihomo。
+外部路由和 Tier 1 测试不依赖 Mihomo。
 
 ```sh
 GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa ./cmd/hoopa
-# 将官方 Mihomo 安装到 /bin/mihomo 后，运行完整测试。
-GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race ./...
 ```
 
-完整配置步骤和 Tier 1 测试命令见 [v0.1 快速入门](specs/001-core-control-plane/quickstart.md)。
+[v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)提供完整的测试命令、验证脚本用法和端到端场景。
+
+| 层级 | 验证范围 |
+| --- | --- |
+| **Tier 1 — 离线单元与契约测试** | 无需 Mihomo 二进制文件。使用 `scripts/check-test-evidence.py --mode tier1` 校验 Go 测试结果。 |
+| **Tier 2 — 本地集成测试** | 在隔离环境中使用未经修改的官方 `/bin/mihomo`（`v1.19.9+`）和本地测试夹具。使用 `scripts/check-test-evidence.py --mode full` 校验 Tier 1 和 Tier 2 的完整结果。 |
+| **Tier 3 — 外部实网验证** | 在离线 CI 之外按需手动验证，使用外部网络、真实订阅 URL 或真实的钉钉、飞书 Webhook。当前仓库没有由 `HOOPA_LIVE_TESTS=1` 启用的自动化 Go 测试目标。[`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) 会明确将 Tier 3 报告为未执行。 |
 
 ## v0.1 已实现的 CLI 工作流
 
@@ -89,6 +93,41 @@ hoopa run domestic -- /bin/true
 `hoopa core logs --lines 100 --follow` 持续输出最近和新增的脱敏日志。
 守护进程离线时仍可运行 `hoopa core geodata check`。在 `core.geodata_sources`
 配置来源 URL 后，可用 `hoopa core geodata download` 更新缓存，供后续 `apply` 使用。
+
+## v0.2 用量计量、订阅健康与告警
+
+### CLI
+
+[v0.2 CLI 契约](specs/002-metering-health-alerts/contracts/cli-and-exit-codes-v2.md)定义了以下命令。
+
+```text
+hoopa usage [summary | by-route | by-sub | by-node | by-process | by-domain]
+  [--window day|week|month] [--compare] [--offline] [--json]
+hoopa quota [list | show <sub-name>] [--offline] [--json]
+hoopa health [status] [--sub <name>] [--route <name>] [--offline] [--json]
+hoopa health check [--sub <name> | --all] [--outage] [--json]
+hoopa events [list | show <event-id>] [--offline] [--json]
+hoopa notify channels [--json]
+hoopa notify test <channel-name> [--json]
+hoopa sub add <name> (--file <path> | --url-file <path>)
+  [--direct | --route <name>] [--shared true|false|unknown] [--json]
+```
+
+用量窗口按 UTC 自然日、周一开始的自然周和自然月划分。`--compare` 对比所选类型中最近两个已结束的周期。`--from` 和 `--to` 自定义范围不在 v0.2 CLI 契约内。
+
+使用 `--offline` 时，用量、配额、健康状态和事件查询仅读取已发布的 `state/telemetry-ro.db` 快照，读取端零文件系统写入。`health check`、`notify channels` 和 `notify test` 要求守护进程正在运行。
+
+### 默认设置与出站请求
+
+- **外部定时监控需主动启用。** 沿用原有 `v0.1` 工作目录时，Hoopa 会启动本地计量和事件记录，不会自行发起任何外部网络请求。定时刷新订阅和全灭检测默认分别为 `health.refresh.enabled: false` 和 `health.outage.enabled: false`。
+- **全灭检测至少需要两个独立探测目标。** 定时检测和手动 `health check --outage` 都要求至少两个独立目标直连返回 HTTP `200` 或 `204`，之后才探测路由候选节点。直连检查不跟随任何重定向。`health.outage.allow_loopback_targets: false` 为默认值，Hoopa 会拒绝回环目标，并在建立连接时拒绝实际对端 IP 为回环地址或未指定地址的连接。使用本地测试夹具时可显式启用回环目标。
+- **外部 Webhook 渠道需主动启用。** 权限为 `0600` 的 `config/notify.yaml` 只保存 Webhook URL、签名密钥和请求头的引用。按渠道需要使用 `url_file`、`secret_file` 和 `headers_file` 指向各自独立的 `0600` 私有文件。告警投递和测试发送均不跟随重定向，且标准输出、标准错误、日志和事件历史均不会泄露密钥。详见[配置架构](specs/002-metering-health-alerts/contracts/config-schemas-v2.md)。
+
+### 报告的计量范围
+
+- **用量**总计来自 Mihomo 累计字节计数器，并分别展示代理、`DIRECT` 和未归因的流量。外部路由显示 `unknown`，原因为 `external_route`。内核替换和守护进程停机均记录明确的采集缺口，例如 `core_replaced_tail` 和 `daemon_downtime`。查询窗口仅覆盖部分缺口时，报告会显示实测小计并标记覆盖不完整，缺口流量不会按 UTC 午夜或其他窗口边界分摊。
+- **配额**估算分别展示服务商报告的用量和 `raw_local_delta_bytes`。共享状态未知（默认）或显式使用 `hoopa sub add --shared true` 声明多设备共享时，均报告 `local_delta_is_lower_bound: true`。使用 `--shared false` 声明仅单设备使用。
+- **健康**报告分别展示套餐配额、订阅刷新健康和实时节点可用性。缺少有效探测证据时，节点可用性显示 `unknown`，原因为 `no_probe_evidence`。刷新失败时保留最近一次有效的订阅缓存。
 
 ## v0.1 架构总览
 

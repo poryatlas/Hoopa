@@ -21,7 +21,7 @@
 
 ---
 
-> **Project status** — The Linux `v0.1` core control plane is implemented. The single `hoopa` Go binary provides the CLI, user daemon, and authenticated loopback Control API.
+> **Project status** — The Linux `v0.1` core control plane is implemented. The single `hoopa` Go binary provides the CLI, user daemon, and authenticated loopback Control API. The `v0.2` metering, health, and alerts milestone is in development.
 
 ## Why Hoopa?
 
@@ -37,15 +37,19 @@ Hoopa bridges that gap by combining:
 ## Build and test on Linux
 
 Install Go 1.24 or later. Managed routes use the official unmodified Mihomo binary.
-External routes and the offline test suite can run without Mihomo.
+External routes and Tier 1 tests can run without Mihomo.
 
 ```sh
 GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa ./cmd/hoopa
-# With official Mihomo installed at /bin/mihomo, run the full suite.
-GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race ./...
 ```
 
-See the [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) for all setup steps and the Tier 1 test command.
+The [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) covers core setup and testing. The [v0.2 quickstart](specs/002-metering-health-alerts/quickstart.md) gives the exact test commands, evidence checks, and end-to-end scenarios.
+
+| Tier | Verification scope |
+| --- | --- |
+| **1 — Offline unit and contract tests** | Requires no Mihomo binary. Validate the Go test results with `scripts/check-test-evidence.py --mode tier1`. |
+| **2 — Local integration tests** | Uses an isolated setup with official, unmodified `/bin/mihomo` (`v1.19.9+`) and local fixtures. Validate the combined Tier 1 and Tier 2 results with `scripts/check-test-evidence.py --mode full`. |
+| **3 — Live external verification** | Opt-in manual verification outside offline CI using the external network, real subscription URLs, or real DingTalk or Feishu webhooks. This repository currently has no automated Go test target wired to `HOOPA_LIVE_TESTS=1`. [`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) explicitly reports Tier 3 as unexecuted. |
 
 ## Implemented v0.1 CLI workflow
 
@@ -93,6 +97,41 @@ last known good snapshot when available.
 `hoopa core geodata check` works with the daemon offline. Configure the source
 URLs in `core.geodata_sources` before running `hoopa core geodata download`
 to refresh the cache for a future apply.
+
+## v0.2 metering, health, and alerts
+
+### CLI
+
+The [v0.2 CLI contract](specs/002-metering-health-alerts/contracts/cli-and-exit-codes-v2.md) defines these commands.
+
+```text
+hoopa usage [summary | by-route | by-sub | by-node | by-process | by-domain]
+  [--window day|week|month] [--compare] [--offline] [--json]
+hoopa quota [list | show <sub-name>] [--offline] [--json]
+hoopa health [status] [--sub <name>] [--route <name>] [--offline] [--json]
+hoopa health check [--sub <name> | --all] [--outage] [--json]
+hoopa events [list | show <event-id>] [--offline] [--json]
+hoopa notify channels [--json]
+hoopa notify test <channel-name> [--json]
+hoopa sub add <name> (--file <path> | --url-file <path>)
+  [--direct | --route <name>] [--shared true|false|unknown] [--json]
+```
+
+Usage windows follow UTC calendar days, Monday-start weeks, and calendar months. `--compare` compares the two most recently completed periods of the selected kind. Custom ranges via `--from` and `--to` are outside the v0.2 CLI contract.
+
+With `--offline`, usage, quota, health status, and event queries read the published `state/telemetry-ro.db` snapshot with zero reader filesystem writes. `health check`, `notify channels`, and `notify test` require a running daemon.
+
+### Defaults and outbound requests
+
+- **Scheduled external monitoring is opt-in.** An unchanged `v0.1` home starts local metering and event recording with zero unsolicited external network requests. Scheduled subscription refresh and outage detection default to `health.refresh.enabled: false` and `health.outage.enabled: false`.
+- **Outage checks require at least two independent probe targets.** Both scheduled checks and manual `health check --outage` rounds require direct HTTP `200` or `204` responses from at least two independent targets before probing route candidates. Direct checks follow zero redirects. With `health.outage.allow_loopback_targets: false` (the default), Hoopa rejects loopback targets and rejects loopback or unspecified peer IPs at dial time. Loopback targets can be enabled explicitly for local fixtures.
+- **External webhook channels are opt-in.** The `0600` file `config/notify.yaml` stores only references for webhook URLs, signing secrets, and headers. Use `url_file`, `secret_file`, and `headers_file` as applicable to point to separate, owner-only `0600` files. Both alert deliveries and test sends follow zero redirects and redact secrets from stdout, stderr, logs, and event history. See the [configuration schema](specs/002-metering-health-alerts/contracts/config-schemas-v2.md).
+
+### What the reports measure
+
+- **Usage** totals come from cumulative Mihomo byte counters and separate proxied, `DIRECT`, and unattributed traffic. External routes report `unknown` with reason `external_route`. Core replacement and daemon downtime are recorded as explicit gaps such as `core_replaced_tail` and `daemon_downtime`. A window that overlaps only part of a gap reports its measured subtotal and incomplete coverage, with zero prorating at UTC midnight or other window boundaries.
+- **Quota** estimates keep provider-reported usage separate from `raw_local_delta_bytes`. Unknown sharing status (the default) and explicit `hoopa sub add --shared true` both yield `local_delta_is_lower_bound: true`. Use `--shared false` to declare single-device use.
+- **Health** reports plan quota, subscription refresh health, and live node availability independently. Without qualifying probe evidence, node availability is `unknown` with reason `no_probe_evidence`. A failed refresh preserves the last valid cached subscription.
 
 ## v0.1 architecture
 
