@@ -16,14 +16,15 @@ import (
 )
 
 const (
-	configLockFile = ".config.lock"
-	daemonLockFile = ".daemon.lock"
-	configTxFile   = ".config-tx.json"
-	stateOwnerFile = ".state-owner.json"
-	RoutesFile     = "routes.yaml"
-	removeRouteOp  = "remove_route_clear_default"
-	ownerPending   = "pending"
-	ownerCommitted = "committed"
+	configLockFile    = ".config.lock"
+	subRetireLockFile = ".sub-retire.lock"
+	daemonLockFile    = ".daemon.lock"
+	configTxFile      = ".config-tx.json"
+	stateOwnerFile    = ".state-owner.json"
+	RoutesFile        = "routes.yaml"
+	removeRouteOp     = "remove_route_clear_default"
+	ownerPending      = "pending"
+	ownerCommitted    = "committed"
 )
 
 type stateOwner struct {
@@ -78,8 +79,9 @@ func (l *DaemonLock) Close() error {
 	return err
 }
 
-// ConfigLock holds a consistent desired-state view. The lock order is
-// daemon lock, runtimeMu, config lock, then probeBudgetMu.
+// ConfigLock owns a flock and its pinned config directory. For .config.lock,
+// it holds a consistent desired-state view. The lock order is daemon lock,
+// runtimeMu, config lock, then probeBudgetMu.
 type ConfigLock struct {
 	paths     Paths
 	root      *Root
@@ -115,6 +117,36 @@ func (p Paths) LockConfigContext(ctx context.Context, exclusive bool) (*ConfigLo
 		return nil, err
 	}
 	return l, nil
+}
+
+// LockSubRetireContext takes a shared or exclusive subscription retirement flock.
+// .sub-retire.lock is a leaf lock ordered below .config.lock in sub.Manager.Remove
+// and below outageCommitMu -> SQLite writerDB in daemon CommitOutageRound.
+// A holder must never acquire .config.lock, runtimeMu, probeBudgetMu,
+// outageCommitMu, journalImportMu, or roPublishMu, or start a SQLite transaction.
+func (p Paths) LockSubRetireContext(ctx context.Context, exclusive bool) (*ConfigLock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	root, err := OpenRoot(p.ConfigDir, true)
+	if err != nil {
+		return nil, err
+	}
+	file, err := root.OpenFile(subRetireLockFile, os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	lock := &ConfigLock{paths: p, root: root, file: file, exclusive: exclusive}
+	mode := unix.LOCK_SH
+	if exclusive {
+		mode = unix.LOCK_EX
+	}
+	if err := flockContext(ctx, int(file.Fd()), mode); err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("lock %s: %w", subRetireLockFile, err)
+	}
+	return lock, nil
 }
 
 func (l *ConfigLock) prepare(ctx context.Context) error {

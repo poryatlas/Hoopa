@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -19,40 +20,40 @@ type remoteFetchError struct{ error }
 
 func (e remoteFetchError) Unwrap() error { return e.error }
 
-func fetch(ctx context.Context, fetcher route.Fetcher, source SubscriptionSource, mode store.FetchConfig) ([]byte, error) {
+func fetch(ctx context.Context, fetcher route.Fetcher, source SubscriptionSource, mode store.FetchConfig) (route.HTTPResponse, error) {
 	file, err := fetcher.Paths.OpenInputFile(filepath.Clean(source.SourcePath))
 	if err != nil {
-		return nil, sourceFileError("open", err)
+		return route.HTTPResponse{}, sourceFileError("open", err)
 	}
 	limit := route.DefaultFetchLimit
 	if source.SourceType == "url_file" {
 		var info unix.Stat_t
 		if err := unix.Fstat(int(file.Fd()), &info); err != nil {
 			file.Close()
-			return nil, sourceFileError("inspect", err)
+			return route.HTTPResponse{}, sourceFileError("inspect", err)
 		}
 		if info.Uid != uint32(os.Geteuid()) || info.Mode != unix.S_IFREG|0o600 {
 			file.Close()
-			return nil, invalidf("url_file must be owned by the current user with mode 0600")
+			return route.HTTPResponse{}, invalidf("url_file must be owned by the current user with mode 0600")
 		}
 		limit = urlFileLimit
 	}
 	data, err := store.ReadBounded(file, limit)
 	file.Close()
 	if errors.Is(err, store.ErrInputTooLarge) {
-		return nil, invalidf("subscription source file exceeds %d bytes", limit)
+		return route.HTTPResponse{}, invalidf("subscription source file exceeds %d bytes", limit)
 	}
 	if err != nil {
-		return nil, sourceFileError("read", err)
+		return route.HTTPResponse{}, sourceFileError("read", err)
 	}
 	if source.SourceType == "file" {
-		return data, nil
+		return route.HTTPResponse{Body: data, FetchedAt: time.Now().UTC()}, nil
 	}
-	data, err = fetcher.Get(ctx, strings.TrimSpace(string(data)), mode, route.DefaultFetchLimit)
+	resp, err := fetcher.GetResponse(ctx, strings.TrimSpace(string(data)), mode, route.DefaultFetchLimit)
 	if err != nil {
-		return nil, remoteFetchError{err}
+		return resp, remoteFetchError{err}
 	}
-	return data, nil
+	return resp, nil
 }
 
 func sourceFileError(op string, err error) error {

@@ -1,6 +1,8 @@
 package sub
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -17,25 +19,65 @@ import (
 )
 
 type SubscriptionSource struct {
-	SchemaVersion string            `yaml:"schema_version"`
-	Name          string            `yaml:"name"`
-	SourceType    string            `yaml:"source_type"`
-	SourcePath    string            `yaml:"source_path"`
-	Fetch         store.FetchConfig `yaml:"fetch"`
+	SchemaVersion     string            `yaml:"schema_version"`
+	Name              string            `yaml:"name"`
+	SourceType        string            `yaml:"source_type"`
+	SourcePath        string            `yaml:"source_path"`
+	Fetch             store.FetchConfig `yaml:"fetch"`
+	RegistrationID    string            `yaml:"registration_id,omitempty"`
+	SharedMultiDevice *bool             `yaml:"shared_multi_device,omitempty"`
 }
 
 type SubscriptionCacheMeta struct {
-	Name            string     `json:"name"`
-	HasValidCache   bool       `json:"has_valid_cache"`
-	LastValidAt     *time.Time `json:"last_valid_at,omitempty"`
-	LastValidSHA256 string     `json:"last_valid_sha256,omitempty"`
-	NodeCount       int        `json:"node_count"`
-	LastAttemptAt   *time.Time `json:"last_attempt_at,omitempty"`
-	LastStatus      string     `json:"last_status"`
-	LastError       string     `json:"last_error,omitempty"`
+	Name            string                `json:"name"`
+	HasValidCache   bool                  `json:"has_valid_cache"`
+	LastValidAt     *time.Time            `json:"last_valid_at,omitempty"`
+	LastValidSHA256 string                `json:"last_valid_sha256,omitempty"`
+	NodeCount       int                   `json:"node_count"`
+	LastAttemptAt   *time.Time            `json:"last_attempt_at,omitempty"`
+	LastStatus      string                `json:"last_status"`
+	LastError       string                `json:"last_error,omitempty"`
+	RegistrationID  string                `json:"registration_id,omitempty"`
+	HeadSeq         *uint64               `json:"head_seq,omitempty"`
+	Userinfo        *SubscriptionUserinfo `json:"userinfo,omitempty"`
+	UserinfoError   string                `json:"userinfo_error,omitempty"`
 }
 
-var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+var (
+	validName           = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+	validRegistrationID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+func ValidateRegistrationID(id string) error {
+	if !validRegistrationID.MatchString(id) {
+		return invalidf("registration_id must be 32 lowercase hex characters")
+	}
+	return nil
+}
+
+func NewRegistrationID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// Equal compares two declarations with value semantics for SharedMultiDevice.
+func (s SubscriptionSource) Equal(other SubscriptionSource) bool {
+	if s.SchemaVersion != other.SchemaVersion ||
+		s.Name != other.Name ||
+		s.SourceType != other.SourceType ||
+		s.SourcePath != other.SourcePath ||
+		s.Fetch != other.Fetch ||
+		s.RegistrationID != other.RegistrationID {
+		return false
+	}
+	if s.SharedMultiDevice == nil || other.SharedMultiDevice == nil {
+		return s.SharedMultiDevice == other.SharedMultiDevice
+	}
+	return *s.SharedMultiDevice == *other.SharedMultiDevice
+}
 
 func ValidateName(name string) error {
 	if !validName.MatchString(name) || strings.HasPrefix(name, "hoopa-") {
@@ -65,6 +107,20 @@ func ParseSource(data []byte) (SubscriptionSource, error) {
 	if err := store.DecodeYAML(data, &source); err != nil {
 		return SubscriptionSource{}, err
 	}
+	if source.RegistrationID == "" {
+		// Strict decoding has already rejected null and non-string values.
+		// Only an omitted key may use the legacy zero value.
+		doc, err := store.ParseYAML(data)
+		if err != nil {
+			return SubscriptionSource{}, err
+		}
+		fields := doc.Content[0].Content
+		for i := 0; i < len(fields); i += 2 {
+			if fields[i].Value == "registration_id" {
+				return SubscriptionSource{}, ValidateRegistrationID(source.RegistrationID)
+			}
+		}
+	}
 	if err := source.validate(); err != nil {
 		return SubscriptionSource{}, err
 	}
@@ -83,6 +139,11 @@ func (s SubscriptionSource) validate() error {
 	}
 	if !filepath.IsAbs(s.SourcePath) || strings.ContainsRune(s.SourcePath, 0) {
 		return invalidf("subscription source_path must be absolute")
+	}
+	if s.RegistrationID != "" {
+		if err := ValidateRegistrationID(s.RegistrationID); err != nil {
+			return err
+		}
 	}
 	return s.Fetch.Validate()
 }
@@ -212,6 +273,11 @@ func (m SubscriptionCacheMeta) validate(name string) error {
 		}
 	} else if m.LastValidAt != nil || m.LastValidSHA256 != "" || m.NodeCount != 0 {
 		return invalidf("subscription %q has metadata for a nonexistent cache", name)
+	}
+	if m.RegistrationID != "" {
+		if err := ValidateRegistrationID(m.RegistrationID); err != nil {
+			return err
+		}
 	}
 	return nil
 }

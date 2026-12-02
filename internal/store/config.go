@@ -18,12 +18,194 @@ const (
 )
 
 type Config struct {
-	SchemaVersion string       `yaml:"schema_version"`
-	DefaultRoute  string       `yaml:"default_route"`
-	Daemon        DaemonConfig `yaml:"daemon"`
-	Core          CoreConfig   `yaml:"core"`
-	Env           EnvConfig    `yaml:"env"`
-	Probe         ProbeConfig  `yaml:"probe"`
+	SchemaVersion string          `yaml:"schema_version"`
+	DefaultRoute  string          `yaml:"default_route"`
+	Daemon        DaemonConfig    `yaml:"daemon"`
+	Core          CoreConfig      `yaml:"core"`
+	Env           EnvConfig       `yaml:"env"`
+	Probe         ProbeConfig     `yaml:"probe"`
+	Metering      *MeteringConfig `yaml:"metering,omitempty"`
+	Health        *HealthConfig   `yaml:"health,omitempty"`
+}
+
+type MeteringConfig struct {
+	Enabled              *bool `yaml:"enabled,omitempty"`
+	SampleIntervalMS     *int  `yaml:"sample_interval_ms,omitempty"`
+	PublishIntervalSec   *int  `yaml:"publish_interval_sec,omitempty"`
+	RetentionDailyDays   *int  `yaml:"retention_daily_days,omitempty"`
+	RetentionHourlyDays  *int  `yaml:"retention_hourly_days,omitempty"`
+	RetentionEventsDays  *int  `yaml:"retention_events_days,omitempty"`
+	MaxCardinalityPerDay *int  `yaml:"max_cardinality_per_day,omitempty"`
+}
+
+type EffectiveMeteringConfig struct {
+	Enabled              bool
+	SampleIntervalMS     int
+	PublishIntervalSec   int
+	RetentionDailyDays   int
+	RetentionHourlyDays  int
+	RetentionEventsDays  int
+	MaxCardinalityPerDay int
+}
+
+type HealthConfig struct {
+	Refresh *HealthRefreshConfig `yaml:"refresh,omitempty"`
+	Outage  *HealthOutageConfig  `yaml:"outage,omitempty"`
+}
+
+type HealthRefreshConfig struct {
+	Enabled            *bool `yaml:"enabled,omitempty"`
+	IntervalSec        *int  `yaml:"interval_sec,omitempty"`
+	QuotaWarningPct    *int  `yaml:"quota_warning_pct,omitempty"`
+	QuotaCriticalPct   *int  `yaml:"quota_critical_pct,omitempty"`
+	ExpiryWarningDays  *int  `yaml:"expiry_warning_days,omitempty"`
+	ExpiryCriticalDays *int  `yaml:"expiry_critical_days,omitempty"`
+}
+
+type EffectiveHealthRefreshConfig struct {
+	Enabled            bool
+	IntervalSec        int
+	QuotaWarningPct    int
+	QuotaCriticalPct   int
+	ExpiryWarningDays  int
+	ExpiryCriticalDays int
+}
+
+type HealthOutageConfig struct {
+	Enabled               *bool    `yaml:"enabled,omitempty"`
+	AllowLoopbackTargets  *bool    `yaml:"allow_loopback_targets,omitempty"`
+	Targets               []string `yaml:"targets,omitempty"`
+	IntervalSec           *int     `yaml:"interval_sec,omitempty"`
+	ReprobeIntervalSec    *int     `yaml:"reprobe_interval_sec,omitempty"`
+	ConfirmationWindowSec *int     `yaml:"confirmation_window_sec,omitempty"`
+	MinConsecutiveRounds  *int     `yaml:"min_consecutive_rounds,omitempty"`
+	TimeoutMS             *int     `yaml:"timeout_ms,omitempty"`
+}
+
+type EffectiveHealthOutageConfig struct {
+	Enabled               bool
+	AllowLoopbackTargets  bool
+	Targets               []string
+	IntervalSec           int
+	ReprobeIntervalSec    int
+	ConfirmationWindowSec int
+	MinConsecutiveRounds  int
+	TimeoutMS             int
+}
+
+type EffectiveHealthConfig struct {
+	Refresh EffectiveHealthRefreshConfig
+	Outage  EffectiveHealthOutageConfig
+}
+
+func (c Config) EffectiveMetering() EffectiveMeteringConfig {
+	eff := EffectiveMeteringConfig{
+		Enabled:              true,
+		SampleIntervalMS:     1000,
+		PublishIntervalSec:   5,
+		RetentionDailyDays:   93,
+		RetentionHourlyDays:  7,
+		RetentionEventsDays:  90,
+		MaxCardinalityPerDay: 1000,
+	}
+	if c.Metering == nil {
+		return eff
+	}
+	if c.Metering.Enabled != nil {
+		eff.Enabled = *c.Metering.Enabled
+	}
+	if c.Metering.SampleIntervalMS != nil {
+		eff.SampleIntervalMS = *c.Metering.SampleIntervalMS
+	}
+	if c.Metering.PublishIntervalSec != nil {
+		eff.PublishIntervalSec = *c.Metering.PublishIntervalSec
+	}
+	if c.Metering.RetentionDailyDays != nil {
+		eff.RetentionDailyDays = *c.Metering.RetentionDailyDays
+	}
+	if c.Metering.RetentionHourlyDays != nil {
+		eff.RetentionHourlyDays = *c.Metering.RetentionHourlyDays
+	}
+	if c.Metering.RetentionEventsDays != nil {
+		eff.RetentionEventsDays = *c.Metering.RetentionEventsDays
+	}
+	if c.Metering.MaxCardinalityPerDay != nil {
+		eff.MaxCardinalityPerDay = *c.Metering.MaxCardinalityPerDay
+	}
+	return eff
+}
+
+func (c Config) EffectiveHealth() EffectiveHealthConfig {
+	eff := EffectiveHealthConfig{
+		Refresh: EffectiveHealthRefreshConfig{
+			Enabled:            false,
+			IntervalSec:        3600,
+			QuotaWarningPct:    80,
+			QuotaCriticalPct:   95,
+			ExpiryWarningDays:  7,
+			ExpiryCriticalDays: 2,
+		},
+		Outage: EffectiveHealthOutageConfig{
+			Enabled:               false,
+			AllowLoopbackTargets:  false,
+			Targets:               []string{},
+			IntervalSec:           300,
+			ReprobeIntervalSec:    30,
+			ConfirmationWindowSec: 180,
+			MinConsecutiveRounds:  2,
+			TimeoutMS:             5000,
+		},
+	}
+	if c.Health == nil {
+		return eff
+	}
+	if r := c.Health.Refresh; r != nil {
+		if r.Enabled != nil {
+			eff.Refresh.Enabled = *r.Enabled
+		}
+		if r.IntervalSec != nil {
+			eff.Refresh.IntervalSec = *r.IntervalSec
+		}
+		if r.QuotaWarningPct != nil {
+			eff.Refresh.QuotaWarningPct = *r.QuotaWarningPct
+		}
+		if r.QuotaCriticalPct != nil {
+			eff.Refresh.QuotaCriticalPct = *r.QuotaCriticalPct
+		}
+		if r.ExpiryWarningDays != nil {
+			eff.Refresh.ExpiryWarningDays = *r.ExpiryWarningDays
+		}
+		if r.ExpiryCriticalDays != nil {
+			eff.Refresh.ExpiryCriticalDays = *r.ExpiryCriticalDays
+		}
+	}
+	if o := c.Health.Outage; o != nil {
+		if o.Enabled != nil {
+			eff.Outage.Enabled = *o.Enabled
+		}
+		if o.AllowLoopbackTargets != nil {
+			eff.Outage.AllowLoopbackTargets = *o.AllowLoopbackTargets
+		}
+		if o.Targets != nil {
+			eff.Outage.Targets = append([]string{}, o.Targets...)
+		}
+		if o.IntervalSec != nil {
+			eff.Outage.IntervalSec = *o.IntervalSec
+		}
+		if o.ReprobeIntervalSec != nil {
+			eff.Outage.ReprobeIntervalSec = *o.ReprobeIntervalSec
+		}
+		if o.ConfirmationWindowSec != nil {
+			eff.Outage.ConfirmationWindowSec = *o.ConfirmationWindowSec
+		}
+		if o.MinConsecutiveRounds != nil {
+			eff.Outage.MinConsecutiveRounds = *o.MinConsecutiveRounds
+		}
+		if o.TimeoutMS != nil {
+			eff.Outage.TimeoutMS = *o.TimeoutMS
+		}
+	}
+	return eff
 }
 
 type DaemonConfig struct {
@@ -163,6 +345,79 @@ func (c Config) ValidateWithDaemonListen(daemonOverride string) error {
 	}
 	if c.Probe.Concurrency < 1 || c.Probe.Concurrency > 32 {
 		return invalidf("probe.concurrency must be between 1 and 32")
+	}
+	if err := c.validateV2(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c Config) validateV2() error {
+	m := c.EffectiveMetering()
+	if m.SampleIntervalMS < 100 || m.SampleIntervalMS > 10000 {
+		return invalidf("metering.sample_interval_ms must be between 100 and 10000")
+	}
+	if m.PublishIntervalSec < 1 || m.PublishIntervalSec > 300 {
+		return invalidf("metering.publish_interval_sec must be between 1 and 300")
+	}
+	if m.RetentionDailyDays < 62 {
+		return invalidf("metering.retention_daily_days must be at least 62")
+	}
+	if m.RetentionHourlyDays < 1 || m.RetentionHourlyDays > 30 {
+		return invalidf("metering.retention_hourly_days must be between 1 and 30")
+	}
+	if m.RetentionEventsDays < 7 || m.RetentionEventsDays > 365 {
+		return invalidf("metering.retention_events_days must be between 7 and 365")
+	}
+	if m.MaxCardinalityPerDay < 100 || m.MaxCardinalityPerDay > 10000 {
+		return invalidf("metering.max_cardinality_per_day must be between 100 and 10000")
+	}
+
+	h := c.EffectiveHealth()
+	r := h.Refresh
+	if r.IntervalSec < 300 || r.IntervalSec > 86400 {
+		return invalidf("health.refresh.interval_sec must be between 300 and 86400")
+	}
+	if r.QuotaWarningPct < 1 || r.QuotaWarningPct > 99 {
+		return invalidf("health.refresh.quota_warning_pct must be between 1 and 99")
+	}
+	if r.QuotaCriticalPct < 2 || r.QuotaCriticalPct > 100 {
+		return invalidf("health.refresh.quota_critical_pct must be between 2 and 100")
+	}
+	if r.QuotaWarningPct >= r.QuotaCriticalPct {
+		return invalidf("health.refresh.quota_warning_pct must be strictly less than quota_critical_pct")
+	}
+	if r.ExpiryWarningDays < 1 || r.ExpiryWarningDays > 90 {
+		return invalidf("health.refresh.expiry_warning_days must be between 1 and 90")
+	}
+	if r.ExpiryCriticalDays < 0 || r.ExpiryCriticalDays > 89 {
+		return invalidf("health.refresh.expiry_critical_days must be between 0 and 89")
+	}
+	if r.ExpiryCriticalDays >= r.ExpiryWarningDays {
+		return invalidf("health.refresh.expiry_critical_days must be strictly less than expiry_warning_days")
+	}
+
+	o := h.Outage
+	if o.IntervalSec < 30 || o.IntervalSec > 3600 {
+		return invalidf("health.outage.interval_sec must be between 30 and 3600")
+	}
+	if o.ReprobeIntervalSec < 5 || o.ReprobeIntervalSec > 600 {
+		return invalidf("health.outage.reprobe_interval_sec must be between 5 and 600")
+	}
+	if o.ConfirmationWindowSec < 30 || o.ConfirmationWindowSec > 3600 {
+		return invalidf("health.outage.confirmation_window_sec must be between 30 and 3600")
+	}
+	if o.MinConsecutiveRounds < 2 || o.MinConsecutiveRounds > 10 {
+		return invalidf("health.outage.min_consecutive_rounds must be between 2 and 10")
+	}
+	if o.TimeoutMS < 500 || o.TimeoutMS > 30000 {
+		return invalidf("health.outage.timeout_ms must be between 500 and 30000")
+	}
+	if o.ReprobeIntervalSec*(o.MinConsecutiveRounds-1) >= o.ConfirmationWindowSec {
+		return invalidf("health.outage.reprobe_interval_sec * (min_consecutive_rounds - 1) must be strictly less than confirmation_window_sec")
+	}
+	if _, err := ValidateOutageTargets(o.Targets, o.AllowLoopbackTargets, o.Enabled); err != nil {
+		return err
 	}
 	return nil
 }

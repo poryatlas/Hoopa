@@ -9,7 +9,7 @@ import (
 
 const redacted = "<redacted>"
 
-const credentialKeys = `secret|password|uuid|psk|auth[-_]str|private[-_]key|pre[-_]shared[-_]key|authorization|(?:access[-_]?)?token|api[-_]key|(?:raw|subscription)[-_]url`
+const credentialKeys = `secret|password|uuid|psk|auth[-_]str|private[-_]key|pre[-_]shared[-_]key|authorization|(?:access[-_]?)?token|api[-_]key|x[-_]api[-_]key|(?:raw|subscription|webhook)[-_]?(?:url|token|secret)|client[-_]secret|bot[-_]token|sign(?:ature)?|cookie|set[-_]cookie`
 
 const urlOpeners, urlClosers = "'([{", "')]}"
 
@@ -243,4 +243,52 @@ func RedactURL(raw string) string {
 	u.RawQuery, u.Fragment, u.RawFragment = "", "", ""
 	u.ForceQuery = false
 	return u.String()
+}
+
+// RedactWebhookURL returns only the non-secret origin (scheme://host[:port]),
+// stripping paths, queries, userinfo, and fragments so embedded webhook path
+// tokens (Slack, Feishu, Telegram, custom) are never exposed.
+func RedactWebhookURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return redacted
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// SanitizeExternalError produces a safe diagnostic string containing only the
+// channel name, optional HTTP status code, and typed safe reason code — never
+// echoing secret-file contents, raw headers, invalid JSON tokens, or remote
+// response bodies.
+func SanitizeExternalError(channelName string, httpStatus int, reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "delivery_failed"
+	}
+	if httpStatus > 0 {
+		return "channel " + channelName + ": " + reason + " (http " + itoa(httpStatus) + ")"
+	}
+	return "channel " + channelName + ": " + reason
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
 }

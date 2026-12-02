@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -171,4 +172,79 @@ func TestUnitCoreControllerWriteLatch(t *testing.T) {
 			t.Fatalf("lost response did not preserve the write latch: %+v %v", got, err)
 		}
 	})
+}
+
+func TestUnitCoreControllerProbeDelayClassification(t *testing.T) {
+	pid := os.Getpid()
+	boot, err := platform.BootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := platform.ProcessStarttime(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, ino, err := platform.ProcessExeIdentity(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := platform.ProcessIdentity{
+		CoreIdentity: route.CoreIdentity{BootID: boot, PID: pid, Starttime: start},
+		UID:          os.Geteuid(), ExeDev: dev, ExeIno: ino,
+	}
+	const invalidProbe = "Mihomo returned an invalid probe result"
+	for _, tc := range []struct {
+		name          string
+		status        int
+		body, wantErr string
+		targetFailed  bool
+	}{
+		{"gateway_timeout", 504, "", "timeout", true},
+		{"request_timeout", 408, "", "timeout", true},
+		{"service_unavailable", 503, "", "Mihomo probe returned HTTP 503", true},
+		{"timeout_envelope", 500, `{"message":"Timeout"}`, "Mihomo probe returned HTTP 500", true},
+		{"mihomo_delay_error", 500, `{"message":"An error occurred in the delay test"}`, "Mihomo probe returned HTTP 500", true},
+		{"io_timeout", 502, `{"message":"dial tcp: i/o timeout"}`, "Mihomo probe returned HTTP 502", true},
+		{"deadline_exceeded", 502, `{"message":"context deadline exceeded"}`, "Mihomo probe returned HTTP 502", true},
+		{"unrelated_http_error", 500, `{"message":"Internal Server Error"}`, "Mihomo probe returned HTTP 500", false},
+		{"untrusted_auth_error", 401, `{"message":"Timeout"}`, "Mihomo probe returned HTTP 401", false},
+		{"malformed_timeout_envelope", 500, `{"message":"Timeout"`, "Mihomo probe returned HTTP 500", false},
+		{"trailing_timeout_envelope", 500, `{"message":"Timeout"} garbage`, "Mihomo probe returned HTTP 500", false},
+		{"malformed_delay", 200, `{"delay":`, invalidProbe, false},
+		{"trailing_delay", 200, `{"delay":0} garbage`, invalidProbe, false},
+		{"missing_delay", 200, `{"message":"Timeout"}`, invalidProbe, false},
+		{"negative_delay", 200, `{"delay":-1}`, invalidProbe, false},
+		{"zero_delay", 200, `{"delay":0}`, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer controller.Close()
+			client, err := NewProbeClient(CoreRuntimeState{
+				ProcessIdentity: identity, ControllerListen: controller.Listener.Addr().String(),
+			}, "fixture", ClientOptions{
+				VerifyPeer: func(context.Context, net.Conn, platform.ProcessIdentity) error { return nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			result, err := client.Delay(ctx, "node", "https://target.example/204", 500, nil)
+			if !result.ResponseReceived || result.StatusCode != tc.status {
+				t.Fatalf("probe receipt = %+v, err = %v", result, err)
+			}
+			if tc.wantErr == "" {
+				if err != nil || result.DelayMS == nil || *result.DelayMS != 0 {
+					t.Fatalf("zero delay probe = %+v, err = %v", result, err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tc.wantErr || errors.Is(err, ErrProbeTargetTimeout) != tc.targetFailed || result.DelayMS != nil {
+				t.Fatalf("probe = %+v, err = %v, want %q (target failure = %t)", result, err, tc.wantErr, tc.targetFailed)
+			}
+		})
+	}
 }

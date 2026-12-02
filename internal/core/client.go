@@ -59,17 +59,21 @@ func NewClient(listen, secret string, expected platform.ProcessIdentity, opts Cl
 			if network != "tcp" || addr != listen {
 				return nil, errors.New("unexpected Mihomo controller dial target")
 			}
+			watch, _ := ctx.Value(probeWriteWatchKey{}).(*writeWatch)
 			if opts.singleAttempt {
+				// The transport detaches dial cancellation so it can reuse a
+				// connection. Probes never reuse connections.
+				if watch != nil {
+					ctx = watch.ctx
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				fd, err := platform.OpenVerifiedPidfd(expected)
 				if err != nil {
 					return nil, fmt.Errorf("verify Mihomo process before dialing: %w", err)
 				}
 				defer unix.Close(fd)
-			}
-			if gate, ok := ctx.Value(probeWriteGateKey{}).(func() error); ok {
-				if err := gate(); err != nil {
-					return nil, err
-				}
 			}
 			conn, err := dialer.DialContext(ctx, network, addr)
 			if err != nil {
@@ -80,7 +84,7 @@ func NewClient(listen, secret string, expected platform.ProcessIdentity, opts Cl
 				return nil, fmt.Errorf("verify Mihomo controller peer: %w", err)
 			}
 			cc := &controllerConn{Conn: conn}
-			if watch, ok := ctx.Value(probeWriteWatchKey{}).(*writeWatch); ok {
+			if watch != nil {
 				cc.watch.Store(watch)
 			}
 			if opts.ConnWrapHook != nil {
@@ -184,15 +188,11 @@ func (c *Client) put(ctx context.Context, path string, payload map[string]string
 	return result, nil
 }
 
-type probeWriteGateKey struct{}
 type probeWriteWatchKey struct{}
 
 func (c *Client) watchedRequest(ctx context.Context, method, path string, body io.Reader, beforeFirstWrite func() error) (*http.Response, MutationResult, error) {
-	watch := &writeWatch{beforeFirstWrite: beforeFirstWrite}
+	watch := &writeWatch{ctx: ctx, beforeFirstWrite: beforeFirstWrite}
 	ctx = context.WithValue(ctx, probeWriteWatchKey{}, watch)
-	if beforeFirstWrite != nil {
-		ctx = context.WithValue(ctx, probeWriteGateKey{}, beforeFirstWrite)
-	}
 	resp, err := c.request(ctx, method, path, body, watch)
 	result := MutationResult{WroteAnyByte: watch.finish()}
 	if resp != nil {
@@ -241,6 +241,7 @@ func (c *controllerConn) Write(data []byte) (int, error) {
 }
 
 type writeWatch struct {
+	ctx              context.Context
 	mu               sync.Mutex
 	started          bool
 	finished         bool
@@ -253,9 +254,14 @@ func (w *writeWatch) begin() error {
 	if w.finished {
 		return context.Canceled
 	}
-	if !w.started && w.beforeFirstWrite != nil {
-		if err := w.beforeFirstWrite(); err != nil {
+	if !w.started {
+		if err := w.ctx.Err(); err != nil {
 			return err
+		}
+		if w.beforeFirstWrite != nil {
+			if err := w.beforeFirstWrite(); err != nil {
+				return err
+			}
 		}
 	}
 	// Latch before calling Write because an in-flight syscall may complete

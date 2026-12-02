@@ -83,6 +83,14 @@ func verifiedSummary(cache *store.Root, sourceType string, meta SubscriptionCach
 }
 
 func (m Manager) Add(ctx context.Context, name, sourceType, path string, mode store.FetchConfig) (Summary, error) {
+	return m.AddWithOptions(ctx, name, sourceType, path, mode, AddOptions{})
+}
+
+type AddOptions struct {
+	SharedMultiDevice *bool
+}
+
+func (m Manager) AddWithOptions(ctx context.Context, name, sourceType, path string, mode store.FetchConfig, opts AddOptions) (Summary, error) {
 	if err := ValidateName(name); err != nil {
 		return Summary{}, err
 	}
@@ -95,6 +103,7 @@ func (m Manager) Add(ctx context.Context, name, sourceType, path string, mode st
 	}
 	source := SubscriptionSource{
 		SchemaVersion: store.SchemaVersion, Name: name, SourceType: sourceType, SourcePath: abs, Fetch: mode,
+		SharedMultiDevice: opts.SharedMultiDevice,
 	}
 	if err := source.validate(); err != nil {
 		return Summary{}, err
@@ -110,8 +119,8 @@ func (m Manager) Add(ctx context.Context, name, sourceType, path string, mode st
 	}
 
 	attempt := time.Now().UTC()
-	raw, parsed, fetchErr := m.importSubscription(ctx, source, mode)
-	meta := refreshMeta(SubscriptionCacheMeta{Name: name}, attempt, parsed, fetchErr)
+	resp, parsed, fetchErr := m.importSubscription(ctx, source, mode)
+	meta := refreshMeta(SubscriptionCacheMeta{Name: name}, attempt, resp, parsed, fetchErr)
 	result := summary(source.SourceType, meta)
 	if fetchErr != nil && !retryableInitialImport(fetchErr) {
 		return result, fetchErr
@@ -140,32 +149,75 @@ func (m Manager) Add(ctx context.Context, name, sourceType, path string, mode st
 	if err := ensureSubscriptionDir(cache); err != nil {
 		return Summary{}, err
 	}
+	if err := SyncAuthoritativeSubDirs(lock.Root(), cache); err != nil {
+		return Summary{}, err
+	}
+	if err := reconcileUndeclaredCache(cache, name); err != nil {
+		return Summary{}, err
+	}
 	if configBytes == nil {
 		if err := store.WriteConfig(lock.Root(), cfg); err != nil {
 			return Summary{}, err
 		}
 	}
+	regID, err := NewRegistrationID()
+	if err != nil {
+		return Summary{}, err
+	}
+	source.RegistrationID = regID
 	declaration, err := yaml.Marshal(source)
 	if err != nil {
 		return Summary{}, err
 	}
-	if err := writeRefresh(cache, raw, meta); err != nil {
-		return Summary{}, err
+	seq := uint64(1)
+	meta.RegistrationID, meta.HeadSeq = regID, &seq
+	head := JournalHead{SchemaVersion: store.SchemaVersion, RegistrationID: regID, SubscriptionName: name, HeadSeq: seq}
+	if err := stageInitialObservation(cache, source, resp, meta); err != nil {
+		return Summary{}, cleanupStagedAdd(lock.Root(), cache, source, err)
 	}
 	if err := lock.Root().WriteFileAtomic(sourceName(name), declaration, store.PrivateFileMode); err != nil {
 		var unconfirmed *store.ErrDirSyncUnconfirmed
 		if !errors.As(err, &unconfirmed) {
-			// The declaration is absent. Remove the staging pointer so a
-			// later add cannot inherit metadata from this attempt.
-			_, cleanupErr := removeCache(cache, name)
-			err = errors.Join(err, cleanupErr)
+			err = cleanupStagedAdd(lock.Root(), cache, source, err)
 		}
 		return Summary{}, err
 	}
-	if _, err := prunePayloads(cache, name, meta.LastValidSHA256); err != nil {
-		return result, fmt.Errorf("subscription registered but cache cleanup failed: %w", err)
+	result = summary(source.SourceType, meta)
+	if err := writeJournalHead(cache, &head); err != nil {
+		return result, fmt.Errorf("subscription registered but journal head update failed: %w", err)
 	}
 	return result, fetchErr
+}
+
+func stageInitialObservation(cache *store.Root, source SubscriptionSource, resp route.HTTPResponse, meta SubscriptionCacheMeta) error {
+	if err := stageObservation(cache, source, resp, meta, 0); err != nil {
+		return err
+	}
+	if err := setNextSequence(cache, source.RegistrationID, 2); err != nil {
+		return err
+	}
+	return cache.WriteJSONAtomic(metaName(source.Name), meta)
+}
+
+func cleanupStagedAdd(config, cache *store.Root, source SubscriptionSource, cause error) error {
+	if err := SyncAuthoritativeSubDirs(config, cache); err != nil {
+		return errors.Join(cause, err)
+	}
+	_, err := reconcileInactive(cache, source.RegistrationID, source.Name)
+	return errors.Join(cause, err)
+}
+
+func reconcileUndeclaredCache(cache *store.Root, name string) error {
+	meta, err := loadCacheMeta(cache, name)
+	if err != nil {
+		return err
+	}
+	if meta.RegistrationID != "" {
+		_, err := reconcileInactive(cache, meta.RegistrationID, name)
+		return err
+	}
+	_, err = removeCache(cache, name)
+	return err
 }
 
 func retryableInitialImport(err error) bool {
@@ -282,16 +334,20 @@ func (m Manager) Validate(name string) (Summary, error) {
 }
 
 func (m Manager) Update(ctx context.Context, name string, override store.FetchConfig) (Summary, error) {
-	lock, err := m.Fetcher.Paths.LockConfigContext(ctx, false)
+	readLock, err := m.Fetcher.Paths.LockConfigContext(ctx, false)
 	if err != nil {
 		return Summary{}, err
 	}
-	source, declaration, err := openSource(lock.Root(), name)
-	lock.Close()
+	defer readLock.Close()
+	source, declaration, err := openSource(readLock.Root(), name)
 	if err != nil {
 		return Summary{}, declaredSourceError(name, err)
 	}
-	defer declaration.Close()
+	defer func() {
+		if declaration != nil {
+			declaration.Close()
+		}
+	}()
 	mode := source.Fetch
 	if override.Mode != "" {
 		if err := override.Validate(); err != nil {
@@ -299,10 +355,21 @@ func (m Manager) Update(ctx context.Context, name string, override store.FetchCo
 		}
 		mode = override
 	}
+	var reservedSeq uint64
+	if source.RegistrationID == "" {
+		readLock.Close()
+		source, declaration, reservedSeq, err = m.bootstrapAndReserveRefresh(ctx, source, declaration)
+	} else {
+		reservedSeq, err = m.reserveRefresh(ctx, source)
+		readLock.Close()
+	}
+	if err != nil {
+		return Summary{}, err
+	}
 	attempt := time.Now().UTC()
-	raw, parsed, fetchErr := m.importSubscription(ctx, source, mode)
+	resp, parsed, fetchErr := m.importSubscription(ctx, source, mode)
 
-	lock, err = m.Fetcher.Paths.LockConfigContext(ctx, true)
+	lock, err := m.Fetcher.Paths.LockConfigContext(ctx, true)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -315,33 +382,78 @@ func (m Manager) Update(ctx context.Context, name string, override store.FetchCo
 		return Summary{}, err
 	}
 	defer cache.Close()
-	previous, err := loadCacheMeta(cache, name)
+	if err := SyncAuthoritativeSubDirs(lock.Root(), cache); err != nil {
+		return Summary{}, err
+	}
+	head, previous, err := reconcileActive(cache, source)
 	if err != nil {
 		return Summary{}, err
 	}
-	if previous.LastAttemptAt != nil && previous.LastAttemptAt.After(attempt) {
+	if reservedSeq <= head.HeadSeq {
 		return verifiedSummary(cache, source.SourceType, previous), fmt.Errorf("subscription %q has a newer refresh attempt", name)
 	}
-	if err := ensureSubscriptionDir(cache); err != nil {
+	meta := refreshMeta(previous, attempt, resp, parsed, fetchErr)
+	meta.RegistrationID, meta.HeadSeq = source.RegistrationID, &reservedSeq
+	if err := stageObservation(cache, source, resp, meta, head.HeadSeq); err != nil {
 		return verifiedSummary(cache, source.SourceType, previous), err
 	}
-	meta := refreshMeta(previous, attempt, parsed, fetchErr)
-	if err := writeRefresh(cache, raw, meta); err != nil {
+	if err := cache.WriteJSONAtomic(metaName(name), meta); err != nil {
 		return verifiedSummary(cache, source.SourceType, previous), err
 	}
-	if fetchErr != nil {
-		return verifiedSummary(cache, source.SourceType, meta), fetchErr
+	head.HeadSeq = reservedSeq
+	if err := writeJournalHead(cache, &head); err != nil {
+		return verifiedSummary(cache, source.SourceType, meta), errors.Join(fetchErr, fmt.Errorf("subscription updated but journal head update failed: %w", err))
 	}
 	result := summary(source.SourceType, meta)
-	if _, err := prunePayloads(cache, name, meta.LastValidSHA256); err != nil {
-		return result, fmt.Errorf("subscription updated but cache cleanup failed: %w", err)
+	if fetchErr != nil {
+		result = verifiedSummary(cache, source.SourceType, meta)
 	}
-	return result, nil
+	if _, err := prunePayloads(cache, name, meta.LastValidSHA256); err != nil {
+		return result, errors.Join(fetchErr, fmt.Errorf("subscription updated but cache cleanup failed: %w", err))
+	}
+	return result, fetchErr
+}
+
+func (m Manager) reserveRefresh(ctx context.Context, source SubscriptionSource) (uint64, error) {
+	cache, err := m.openCache(true)
+	if err != nil {
+		return 0, err
+	}
+	defer cache.Close()
+	return reserveObservation(ctx, cache, source)
+}
+
+func (m Manager) bootstrapAndReserveRefresh(ctx context.Context, source SubscriptionSource, declaration *os.File) (SubscriptionSource, *os.File, uint64, error) {
+	lock, err := m.Fetcher.Paths.LockConfigContext(ctx, true)
+	if err != nil {
+		return source, declaration, 0, err
+	}
+	defer lock.Close()
+	if err := checkDeclaration(lock.Root(), source, declaration); err != nil {
+		return source, declaration, 0, err
+	}
+	source, declaration, err = ensureRegistration(lock.Root(), source, declaration)
+	if err != nil {
+		return source, declaration, 0, err
+	}
+	cache, err := m.openCache(true)
+	if err != nil {
+		return source, declaration, 0, err
+	}
+	defer cache.Close()
+	if err := SyncAuthoritativeSubDirs(lock.Root(), cache); err != nil {
+		return source, declaration, 0, err
+	}
+	if _, _, err := reconcileActive(cache, source); err != nil {
+		return source, declaration, 0, err
+	}
+	seq, err := reserveObservation(ctx, cache, source)
+	return source, declaration, seq, err
 }
 
 func checkDeclaration(config *store.Root, source SubscriptionSource, original *os.File) error {
 	current, file, err := openSource(config, source.Name)
-	if errors.Is(err, fs.ErrNotExist) || (err == nil && source != current) {
+	if errors.Is(err, fs.ErrNotExist) || (err == nil && !source.Equal(current)) {
 		if file != nil {
 			file.Close()
 		}
@@ -404,38 +516,63 @@ func (m Manager) Remove(name string) error {
 			return invalidf("subscription %q is referenced by route %q", name, r.Name)
 		}
 	}
-	declErr := lock.Root().RemoveFile(sourceName(name))
-	if declErr != nil && !errors.Is(declErr, fs.ErrNotExist) {
-		// Leave cache intact if declaration unlink or its directory sync failed,
-		// so a retry detects the unfinished removal and confirms directory durability.
-		return declaredSourceError(name, declErr)
+	source, err := LoadSource(lock.Root(), name)
+	declMissing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !declMissing {
+		return err
 	}
-	declMissing := errors.Is(declErr, fs.ErrNotExist)
-	cache, err := m.openCache(false)
+	cache, err := m.openCache(source.RegistrationID != "")
 	if err != nil {
 		return err
 	}
 	if cache != nil {
 		defer cache.Close()
 	}
-	if declMissing {
-		if cache == nil || !hasSubCache(cache, name) {
-			return declaredSourceError(name, fs.ErrNotExist)
+	if declMissing && (cache == nil || !hasSubCache(cache, name)) {
+		return declaredSourceError(name, fs.ErrNotExist)
+	}
+	if err := SyncAuthoritativeSubDirs(lock.Root(), cache); err != nil {
+		return err
+	}
+	var head JournalHead
+	if source.RegistrationID != "" {
+		if err := ensureJournal(cache, source.RegistrationID); err != nil {
+			return err
 		}
-		if subDir, err := lock.Root().OpenDir(subscriptionDir); err == nil {
-			syncErr := subDir.Sync()
-			subDir.Close()
-			if syncErr != nil {
-				return syncErr
-			}
-		} else if !errors.Is(err, fs.ErrNotExist) {
+		meta, err := registrationMeta(cache, source)
+		if err != nil {
+			return err
+		}
+		head = JournalHead{SchemaVersion: store.SchemaVersion, RegistrationID: source.RegistrationID, SubscriptionName: name}
+		if meta.HeadSeq != nil {
+			head.HeadSeq = *meta.HeadSeq
+		}
+		if err := writeJournalHead(cache, &head); err != nil {
 			return err
 		}
 	}
-	if cache != nil {
-		if _, err := removeCache(cache, name); err != nil {
+	retireLock, err := m.Fetcher.Paths.LockSubRetireContext(context.Background(), true)
+	if err != nil {
+		return err
+	}
+	defer retireLock.Close()
+	if !declMissing {
+		// A visible unlink with unconfirmed durability is reconciled on retry.
+		if err := lock.Root().RemoveFile(sourceName(name)); err != nil {
 			return err
 		}
+	}
+	if head.RegistrationID != "" {
+		head.Retired = true
+		if err := writeJournalHead(cache, &head); err != nil {
+			return err
+		}
+	}
+	if err := retireLock.Close(); err != nil {
+		return err
+	}
+	if cache != nil {
+		return reconcileUndeclaredCache(cache, name)
 	}
 	return nil
 }
@@ -467,13 +604,13 @@ func declaredSourceError(name string, err error) error {
 	return err
 }
 
-func (m Manager) importSubscription(ctx context.Context, source SubscriptionSource, mode store.FetchConfig) ([]byte, Subscription, error) {
-	raw, err := fetch(ctx, m.Fetcher, source, mode)
+func (m Manager) importSubscription(ctx context.Context, source SubscriptionSource, mode store.FetchConfig) (route.HTTPResponse, Subscription, error) {
+	resp, err := fetch(ctx, m.Fetcher, source, mode)
 	if err != nil {
-		return nil, Subscription{}, err
+		return resp, Subscription{}, err
 	}
-	parsed, err := Parse(source.Name, raw)
-	return raw, parsed, err
+	parsed, err := Parse(source.Name, resp.Body)
+	return resp, parsed, err
 }
 
 func (m Manager) openCache(create bool) (*store.Root, error) {
@@ -484,6 +621,70 @@ func (m Manager) openCache(create bool) (*store.Root, error) {
 	return cache, err
 }
 
+// BootstrapAllLegacy assigns registration_id to any legacy v0.1 declarations
+// and stamps registration_id + head_seq=0 onto existing legacy cache metadata
+// under an exclusive config lock. Idempotent across crashes between writes.
+func (m Manager) BootstrapAllLegacy(ctx context.Context) error {
+	lock, err := m.Fetcher.Paths.LockConfigContext(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	cache, err := m.openCache(false)
+	if err != nil {
+		return err
+	}
+	if cache != nil {
+		defer cache.Close()
+	}
+	if err := SyncAuthoritativeSubDirs(lock.Root(), cache); err != nil {
+		return err
+	}
+	names, err := sourceNames(lock.Root())
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		source, file, err := openSource(lock.Root(), name)
+		if err != nil {
+			return err
+		}
+		source, file, err = ensureRegistration(lock.Root(), source, file)
+		if file != nil {
+			file.Close()
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := registrationMeta(cache, source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureRegistration assigns a legacy declaration its identity under LOCK_EX
+// and replaces its open descriptor if the declaration was rewritten.
+func ensureRegistration(config *store.Root, source SubscriptionSource, file *os.File) (SubscriptionSource, *os.File, error) {
+	if source.RegistrationID != "" {
+		return source, file, nil
+	}
+	file.Close()
+	regID, err := NewRegistrationID()
+	if err != nil {
+		return SubscriptionSource{}, nil, err
+	}
+	source.RegistrationID = regID
+	data, err := yaml.Marshal(source)
+	if err != nil {
+		return SubscriptionSource{}, nil, err
+	}
+	if err := config.WriteFileAtomic(sourceName(source.Name), data, store.PrivateFileMode); err != nil {
+		return SubscriptionSource{}, nil, err
+	}
+	return openSource(config, source.Name)
+}
+
 func ensureSubscriptionDir(root *store.Root) error {
 	dir, err := root.MkdirAll(subscriptionDir)
 	if err != nil {
@@ -492,30 +693,46 @@ func ensureSubscriptionDir(root *store.Root) error {
 	return dir.Close()
 }
 
-func refreshMeta(meta SubscriptionCacheMeta, attempt time.Time, parsed Subscription, err error) SubscriptionCacheMeta {
+func refreshMeta(meta SubscriptionCacheMeta, attempt time.Time, resp route.HTTPResponse, parsed Subscription, err error) SubscriptionCacheMeta {
 	meta.LastAttemptAt = &attempt
+	meta.Userinfo, meta.UserinfoError = nil, ""
 	if err != nil {
 		meta.LastStatus = "refresh_failed"
 		meta.LastError = store.RedactPrivateURLs(err.Error())
 		return meta
 	}
-	now := time.Now().UTC()
 	meta.HasValidCache = true
-	meta.LastValidAt = &now
+	meta.LastValidAt = &resp.FetchedAt
 	meta.LastValidSHA256 = parsed.SHA256
 	meta.NodeCount = len(parsed.Nodes)
 	meta.LastStatus = "ok"
 	meta.LastError = ""
+	meta.Userinfo, meta.UserinfoError = ParseSubscriptionUserinfo(resp.Header)
 	return meta
 }
 
-func writeRefresh(cache *store.Root, raw []byte, meta SubscriptionCacheMeta) error {
+func stageObservation(cache *store.Root, source SubscriptionSource, resp route.HTTPResponse, meta SubscriptionCacheMeta, prevSeq uint64) error {
+	entry := ObservationEntry{
+		SchemaVersion: store.SchemaVersion, RegistrationID: source.RegistrationID, SubscriptionName: source.Name,
+		AttemptSeq: *meta.HeadSeq, PrevCommittedSeq: prevSeq, AttemptedAt: *meta.LastAttemptAt,
+		Status: meta.LastStatus, Error: meta.LastError, LastError: meta.LastError,
+		HasValidCache: meta.HasValidCache, LastValidAt: meta.LastValidAt, LastValidSHA256: meta.LastValidSHA256,
+		NodeCount: meta.NodeCount, Userinfo: meta.Userinfo, UserinfoError: meta.UserinfoError,
+		SourceType: source.SourceType, SharedMultiDevice: source.SharedMultiDevice,
+	}
+	if !resp.FetchedAt.IsZero() {
+		entry.FetchedAt = &resp.FetchedAt
+	}
 	if meta.LastStatus == "ok" {
-		if err := cache.WriteFileAtomic(payloadName(meta.Name, meta.LastValidSHA256), raw, store.PrivateFileMode); err != nil {
+		entry.PayloadSHA256 = meta.LastValidSHA256
+		if err := cache.WriteFileAtomic(payloadName(meta.Name, meta.LastValidSHA256), resp.Body, store.PrivateFileMode); err != nil {
 			return err
 		}
 	}
-	return cache.WriteJSONAtomic(metaName(meta.Name), meta)
+	if err := ensureJournal(cache, source.RegistrationID); err != nil {
+		return err
+	}
+	return cache.WriteJSONAtomic(journalDir(source.RegistrationID)+"/"+observationName(entry.AttemptSeq), entry)
 }
 
 func prunePayloads(cache *store.Root, name, keep string) (bool, error) {

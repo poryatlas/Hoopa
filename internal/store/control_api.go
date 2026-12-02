@@ -54,8 +54,10 @@ func ControlErrorStatus(code string) (httpStatus, exitCode int) {
 	switch code {
 	case "invalid_request":
 		return http.StatusBadRequest, 2
-	case "unauthorized":
+	case "unauthorized", "peer_identity_mismatch":
 		return http.StatusUnauthorized, 5
+	case "not_found":
+		return http.StatusNotFound, 3
 	case "route_not_found":
 		return http.StatusNotFound, 6
 	case "route_unavailable":
@@ -66,7 +68,7 @@ func ControlErrorStatus(code string) (httpStatus, exitCode int) {
 		return http.StatusConflict, 3
 	case "recovery_required":
 		return http.StatusConflict, 8
-	case "validation_failed":
+	case "validation_failed", "config_dir_mismatch":
 		return http.StatusUnprocessableEntity, 3
 	case "too_many_requests":
 		return http.StatusTooManyRequests, 1
@@ -74,14 +76,18 @@ func ControlErrorStatus(code string) (httpStatus, exitCode int) {
 		return http.StatusInternalServerError, 7
 	case "apply_failed_unrecovered", "isolation_unverified":
 		return http.StatusInternalServerError, 8
+	case "notify_delivery_failed":
+		return http.StatusBadGateway, 1
 	case "daemon_stopping", "daemon_offline":
 		return http.StatusServiceUnavailable, 4
 	case "core_stopped":
 		return http.StatusServiceUnavailable, 1
-	case "request_canceled":
+	case "request_canceled", "interrupted":
 		return 499, 130
 	case "request_timeout":
 		return http.StatusGatewayTimeout, 1
+	case "telemetry_snapshot_unavailable", "telemetry_snapshot_corrupt":
+		return http.StatusInternalServerError, 1
 	default:
 		return http.StatusInternalServerError, 1
 	}

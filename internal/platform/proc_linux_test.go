@@ -2,7 +2,9 @@ package platform
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -10,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -293,4 +296,236 @@ func TestUnitPlatformDropCapabilitiesAndNoNewPrivs(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("privilege drop subprocess: %v\n%s", err, out)
 	}
+}
+
+func TestV2UnitPlatformProcResolveRealLoopbackTCP(t *testing.T) {
+	comm, err := os.ReadFile("/proc/self/comm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.TrimRight(string(comm), "\r\n")
+	for _, tc := range []struct{ network, listen string }{
+		{"tcp4", "127.0.0.1:0"},
+		{"tcp6", "[::1]:0"},
+	} {
+		t.Run(tc.network, func(t *testing.T) {
+			addr := net.TCPAddrFromAddrPort(netip.MustParseAddrPort(tc.listen))
+			listener, err := net.ListenTCP(tc.network, addr)
+			if tc.network == "tcp6" && (errors.Is(err, unix.EAFNOSUPPORT) ||
+				errors.Is(err, unix.EPROTONOSUPPORT) || errors.Is(err, unix.EADDRNOTAVAIL)) {
+				t.Skipf("IPv6 loopback unavailable: %v", err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			conn, err := net.DialTimeout(tc.network, listener.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			accepted, err := listener.AcceptTCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer accepted.Close()
+			client := conn.LocalAddr().(*net.TCPAddr).AddrPort()
+			proxy := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
+			got := ResolveLoopbackTCPProcess(context.Background(), client, proxy)
+			if got == "unknown" || got != want {
+				t.Fatalf("resolve %s -> %s = %q, want %q", client, proxy, got, want)
+			}
+		})
+	}
+}
+
+func TestV2UnitPlatformProcEdgeCases(t *testing.T) {
+	client4 := netip.MustParseAddrPort("127.0.0.1:42001")
+	proxy4 := netip.MustParseAddrPort("127.0.0.1:42002")
+	client6 := netip.MustParseAddrPort("[::1]:42001")
+	proxy6 := netip.MustParseAddrPort("[::1]:42002")
+	mappedClient := netip.MustParseAddrPort("[::ffff:127.0.0.1]:42001")
+	mappedProxy := netip.MustParseAddrPort("[::ffff:127.0.0.1]:42002")
+	nonLoopback := netip.MustParseAddrPort("192.0.2.1:42001")
+	zeroPort := netip.AddrPortFrom(proxy4.Addr(), 0)
+
+	type row struct {
+		table         string
+		local, remote netip.AddrPort
+		state, inode  string
+	}
+	type process struct {
+		pid, comm string
+		fdTargets []string
+	}
+	const unknown = "unknown"
+	v4 := row{"tcp", client4, proxy4, "01", "77"}
+	v6 := row{"tcp6", client6, proxy6, "01", "77"}
+	mapped := row{"tcp6", mappedClient, mappedProxy, "01", "77"}
+	owner := process{"101", "client worker\r\n", []string{"socket:[77]", "socket:[77]"}}
+	other := process{"102", "proxy worker\n", []string{"socket:[78]"}}
+	singleOwner := []process{owner}
+	for _, tc := range []struct {
+		name                  string
+		client, proxy         netip.AddrPort
+		rows                  []row
+		processes             []process
+		denyFD, cancelContext bool
+		want                  string
+	}{
+		{
+			name: "ipv4_client_side", client: client4, proxy: proxy4,
+			rows:      []row{v4, {"tcp", proxy4, client4, "01", "78"}},
+			processes: []process{owner, other, {"non-pid", "not a process\n", owner.fdTargets}}, want: "client worker",
+		},
+		{
+			name: "ipv6", client: client6, proxy: proxy6,
+			rows: []row{v6}, processes: singleOwner, want: "client worker",
+		},
+		{
+			name: "mapped_ipv6_table", client: client4, proxy: proxy4,
+			rows: []row{mapped}, processes: singleOwner, want: "client worker",
+		},
+		{
+			name: "mapped_ipv6_input_and_duplicate_inode", client: mappedClient, proxy: mappedProxy,
+			rows: []row{v4, mapped}, processes: singleOwner, want: "client worker",
+		},
+		{
+			name: "multiple_matching_inodes", client: client4, proxy: proxy4,
+			rows:      []row{v4, {"tcp6", mappedClient, mappedProxy, "01", "78"}},
+			processes: singleOwner, want: unknown,
+		},
+		{
+			name: "multiple_owning_pids", client: client4, proxy: proxy4, rows: []row{v4},
+			processes: []process{owner, {"102", "second owner\n", []string{"socket:[77]"}}}, want: unknown,
+		},
+		{
+			name: "wrong_proxy_port", client: client4, proxy: netip.AddrPortFrom(proxy4.Addr(), 42003),
+			rows: []row{v4}, processes: singleOwner, want: unknown,
+		},
+		{
+			name: "non_loopback", client: nonLoopback, proxy: proxy4,
+			rows: []row{{"tcp", nonLoopback, proxy4, "01", "77"}}, processes: singleOwner, want: unknown,
+		},
+		{
+			name: "zero_port", client: client4, proxy: zeroPort,
+			rows: []row{{"tcp", client4, zeroPort, "01", "77"}}, processes: singleOwner, want: unknown,
+		},
+		{
+			name: "invalid_address", proxy: proxy4,
+			rows: []row{v4}, processes: singleOwner, want: unknown,
+		},
+		{
+			name: "non_established", client: client4, proxy: proxy4,
+			rows: []row{{"tcp", client4, proxy4, "06", "77"}}, processes: singleOwner, want: unknown,
+		},
+		{
+			name: "zero_inode", client: client4, proxy: proxy4,
+			rows:      []row{{"tcp", client4, proxy4, "01", "0"}},
+			processes: []process{{"101", owner.comm, []string{"socket:[0]"}}}, want: unknown,
+		},
+		{
+			name: "udp_only", client: client4, proxy: proxy4,
+			rows: []row{{"udp", client4, proxy4, "01", "77"}}, processes: singleOwner, want: unknown,
+		},
+		{
+			name: "missing_pid", client: client4, proxy: proxy4, rows: []row{v4},
+			want: unknown,
+		},
+		{
+			name: "missing_fd_directory", client: client4, proxy: proxy4, rows: []row{v4},
+			processes: []process{{"101", owner.comm, nil}}, want: unknown,
+		},
+		{
+			name: "unreadable_fd_directory", client: client4, proxy: proxy4, rows: []row{v4},
+			processes: singleOwner, denyFD: true, want: unknown,
+		},
+		{
+			name: "exited_before_comm_read", client: client4, proxy: proxy4, rows: []row{v4},
+			processes: []process{{"101", "", owner.fdTargets}}, want: unknown,
+		},
+		{
+			name: "not_a_socket_link", client: client4, proxy: proxy4, rows: []row{v4},
+			processes: []process{{"101", owner.comm, []string{"/tmp/socket:[77]", "socket:[77]extra"}}}, want: unknown,
+		},
+		{
+			name: "controls_in_comm", client: client4, proxy: proxy4, rows: []row{v4},
+			processes: []process{{"101", "client\x1b\t\u202e\nworker\r\n", owner.fdTargets}}, want: "clientworker",
+		},
+		{
+			name: "empty_comm", client: client4, proxy: proxy4, rows: []row{v4},
+			processes: []process{{"101", "\r\n", owner.fdTargets}}, want: unknown,
+		},
+		{
+			name: "canceled_context", client: client4, proxy: proxy4, rows: []row{v4},
+			processes: singleOwner, cancelContext: true, want: unknown,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			mkdir := func(path string) {
+				t.Helper()
+				if err := os.MkdirAll(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func(path, data string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mkdir(filepath.Join(root, "net"))
+			tables := make(map[string]string)
+			for _, row := range tc.rows {
+				tables[row.table] += fmt.Sprintf("0: %s %s %s 0:0 0:0 0 1002 0 %s\n",
+					testProcTCPEndpoint(row.local), testProcTCPEndpoint(row.remote), row.state, row.inode)
+			}
+			for table, rows := range tables {
+				write(filepath.Join(root, "net", table), "sl local_address rem_address st\n"+rows)
+			}
+			for _, p := range tc.processes {
+				pidPath := filepath.Join(root, p.pid)
+				mkdir(pidPath)
+				if p.comm != "" {
+					write(filepath.Join(pidPath, "comm"), p.comm)
+				}
+				fdPath := filepath.Join(pidPath, "fd")
+				if len(p.fdTargets) > 0 {
+					mkdir(fdPath)
+				}
+				for fd, target := range p.fdTargets {
+					if err := os.Symlink(target, filepath.Join(fdPath, strconv.Itoa(fd))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.denyFD {
+					if err := os.Chmod(fdPath, 0); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(fdPath, 0o700) })
+					if _, err := os.ReadDir(fdPath); !errors.Is(err, os.ErrPermission) {
+						t.Skipf("fixture directory does not deny access: %v", err)
+					}
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancelContext {
+				cancel()
+			}
+			if got := resolveLoopbackTCPProcessFrom(ctx, root, tc.client, tc.proxy); got != tc.want {
+				t.Fatalf("resolve %s -> %s = %q, want %q", tc.client, tc.proxy, got, tc.want)
+			}
+		})
+	}
+}
+
+func testProcTCPEndpoint(endpoint netip.AddrPort) string {
+	address := endpoint.Addr().AsSlice()
+	var encoded strings.Builder
+	for offset := 0; offset < len(address); offset += 4 {
+		fmt.Fprintf(&encoded, "%08X", binary.NativeEndian.Uint32(address[offset:offset+4]))
+	}
+	return fmt.Sprintf("%s:%04X", encoded.String(), endpoint.Port())
 }

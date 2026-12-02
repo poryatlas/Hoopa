@@ -36,6 +36,129 @@ func OpenRoot(dir string, create bool) (*Root, error) {
 	return root, nil
 }
 
+// OpenRootReadOnly opens an existing owner-only Hoopa directory without
+// following symlinks or creating any files/directories. It accepts either
+// 0700 (writable private) or 0500 (read-only private) owned by the current UID.
+func OpenRootReadOnly(dir string) (*Root, error) {
+	root, err := openAbsoluteDir(dir, false)
+	if errors.Is(err, fs.ErrPermission) {
+		return nil, fmt.Errorf("%w: %w", ErrValidation, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := root.verifyDirModeAny(PrivateDirMode, ReadOnlyDirMode); err != nil {
+		root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
+func (r *Root) verifyDirModeAny(modes ...fs.FileMode) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(r.fd(), &st); err != nil {
+		return pathError("stat directory", r.dir.Name(), err)
+	}
+	if st.Uid == uint32(os.Geteuid()) {
+		for _, mode := range modes {
+			if st.Mode == unix.S_IFDIR|uint32(mode) {
+				return nil
+			}
+		}
+	}
+	return invalidf("managed directory %q must be owned by the current user with mode 0700 or 0500", r.dir.Name())
+}
+
+// OpenFileVerifiedReadOnly opens a regular file strictly beneath r without
+// following symlinks and verifies via Fstat on the opened descriptor that it
+// is a regular file owned by the current UID with exact 0600 permissions.
+func (r *Root) OpenFileVerifiedReadOnly(name string) (*os.File, unix.Stat_t, error) {
+	if err := validRelativePath(name); err != nil {
+		return nil, unix.Stat_t{}, err
+	}
+	if r == nil {
+		return nil, unix.Stat_t{}, pathError("open file", name, fs.ErrNotExist)
+	}
+	fd, err := openBeneath(r.fd(), name, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, unix.Stat_t{}, pathError("open file", name, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return nil, unix.Stat_t{}, pathError("stat file", name, err)
+	}
+	if st.Uid != uint32(os.Geteuid()) || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != uint32(PrivateFileMode) {
+		unix.Close(fd)
+		return nil, unix.Stat_t{}, invalidf("private file %q must be a regular file owned by the current user with mode 0600", name)
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(r.dir.Name(), name)), st, nil
+}
+
+// OpenAbsoluteFileVerifiedReadOnly opens an absolute path with O_RDONLY|O_NOFOLLOW|O_CLOEXEC
+// and verifies via Fstat on the opened descriptor that it is a regular file owned
+// by the current UID with exact 0600 permissions. Used for refs-only secret files.
+func OpenAbsoluteFileVerifiedReadOnly(absPath string) (*os.File, unix.Stat_t, error) {
+	if !filepath.IsAbs(absPath) || filepath.Clean(absPath) != absPath || strings.ContainsRune(absPath, 0) {
+		return nil, unix.Stat_t{}, invalidf("secret file path must be a clean absolute path")
+	}
+	fd, err := unix.Open(absPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, unix.Stat_t{}, pathError("open secret file", absPath, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return nil, unix.Stat_t{}, pathError("stat secret file", absPath, err)
+	}
+	if st.Uid != uint32(os.Geteuid()) || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != uint32(PrivateFileMode) {
+		unix.Close(fd)
+		return nil, unix.Stat_t{}, invalidf("secret file must be a regular file owned by the current user with mode 0600")
+	}
+	return os.NewFile(uintptr(fd), absPath), st, nil
+}
+
+// PrecheckStateOwnerReadOnly checks bidirectional config<->state ownership
+// binding with zero filesystem writes, accepting both 0700 and 0500 dirs, and
+// returns the pinned read-only state *Root (or nil when state dir is absent).
+func (p Paths) PrecheckStateOwnerReadOnly() (*Root, error) {
+	config, err := openOptionalRootReadOnly(p.ConfigDir)
+	if err != nil {
+		return nil, err
+	}
+	if config != nil {
+		defer config.Close()
+		if _, err := readStateOwner(p, config); err != nil {
+			return nil, err
+		}
+	}
+	state, err := openOptionalRootReadOnly(p.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	if state != nil {
+		if _, err := ReadRuntimeState(state, p.ConfigDir); err != nil {
+			state.Close()
+			return nil, err
+		}
+	}
+	return state, nil
+}
+
+func openOptionalRootReadOnly(dir string) (*Root, error) {
+	root, err := OpenRootReadOnly(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return root, err
+}
+
+// FD returns the underlying pinned directory file descriptor for low-level unix.*at calls.
+func (r *Root) FD() int { return r.fd() }
+
+// Path returns the pinned directory path.
+func (r *Root) Path() string { return r.dir.Name() }
+
 // openAbsoluteDir also serves path selection, where the directory can be a
 // shared ancestor and need not meet Hoopa's role directory permissions.
 func openAbsoluteDir(dir string, create bool) (*Root, error) {

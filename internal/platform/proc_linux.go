@@ -12,9 +12,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -27,7 +29,12 @@ const (
 	peerWindow     = 250 * time.Millisecond
 )
 
-var ErrProcessIdentity = errors.New("process identity does not match")
+var (
+	ErrProcessIdentity = errors.New("process identity does not match")
+	// ErrLiveProcessIdentityMismatch identifies a matching live PID and
+	// start time with a different effective UID or executable.
+	ErrLiveProcessIdentityMismatch = fmt.Errorf("live %w", ErrProcessIdentity)
+)
 
 func PidfdOpen(pid int) (int, error) {
 	if pid <= 0 {
@@ -182,15 +189,7 @@ func OpenProcessPidfd(id ProcessIdentity) (int, error) {
 	if err != nil {
 		return -1, err
 	}
-	uid, err := processEUID(id.PID)
-	if err != nil {
-		err = processReadError(fd, err)
-	} else if uid != id.UID {
-		err = ErrProcessIdentity
-	} else {
-		err = requireRunning(fd)
-	}
-	if err != nil {
+	if err := verifyProcessUID(fd, id); err != nil {
 		unix.Close(fd)
 		return -1, err
 	}
@@ -245,19 +244,35 @@ func processReadError(fd int, err error) error {
 	return err
 }
 
-func verifyExecutable(fd int, id ProcessIdentity) error {
+func verifyProcessUID(fd int, id ProcessIdentity) error {
 	uid, err := processEUID(id.PID)
 	if err != nil {
 		return processReadError(fd, err)
+	}
+	if err := requireRunning(fd); err != nil {
+		return err
+	}
+	if uid != id.UID {
+		return ErrLiveProcessIdentityMismatch
+	}
+	return nil
+}
+
+func verifyExecutable(fd int, id ProcessIdentity) error {
+	if err := verifyProcessUID(fd, id); err != nil {
+		return err
 	}
 	dev, ino, err := ProcessExeIdentity(id.PID)
 	if err != nil {
 		return processReadError(fd, err)
 	}
-	if uid != id.UID || dev != id.ExeDev || ino != id.ExeIno {
-		return ErrProcessIdentity
+	if err := requireRunning(fd); err != nil {
+		return err
 	}
-	return requireRunning(fd)
+	if dev != id.ExeDev || ino != id.ExeIno {
+		return ErrLiveProcessIdentityMismatch
+	}
+	return nil
 }
 
 // TaintAlive checks the boot and start time stored in selector-taint.json.
@@ -404,6 +419,109 @@ func loopbackEndpoint(endpoint netip.AddrPort) bool {
 	}
 	_, err := store.ParseLoopbackAddr(endpoint.Addr().String())
 	return err == nil
+}
+
+// ResolveLoopbackTCPProcess returns the comm of the unique visible owner of
+// the established client-side TCP socket, or "unknown".
+func ResolveLoopbackTCPProcess(ctx context.Context, client, proxy netip.AddrPort) string {
+	return resolveLoopbackTCPProcessFrom(ctx, "/proc", client, proxy)
+}
+
+func resolveLoopbackTCPProcessFrom(ctx context.Context, procRoot string, client, proxy netip.AddrPort) string {
+	const unknown = "unknown"
+	client = netip.AddrPortFrom(client.Addr().Unmap(), client.Port())
+	proxy = netip.AddrPortFrom(proxy.Addr().Unmap(), proxy.Port())
+	if !loopbackEndpoint(client) || !loopbackEndpoint(proxy) || client.Addr().Is4() != proxy.Addr().Is4() {
+		return unknown
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	inodes := make(map[string]struct{})
+	for _, table := range []string{"tcp", "tcp6"} {
+		if table == "tcp" && client.Addr().Is6() {
+			continue
+		}
+		err := matchingTCPInodes(ctx, filepath.Join(procRoot, "net", table), client, proxy, tcpEstablished, inodes)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return unknown
+		}
+		if len(inodes) > 1 {
+			return unknown
+		}
+	}
+	if len(inodes) == 0 {
+		return unknown
+	}
+
+	owner := uniqueSocketOwner(ctx, procRoot, inodes)
+	if owner == "" {
+		return unknown
+	}
+	comm, err := os.ReadFile(filepath.Join(owner, "comm"))
+	if err != nil {
+		return unknown
+	}
+	// The original owner may have exited or closed the socket during the scan.
+	if found, err := hasSocketFD(ctx, filepath.Join(owner, "fd"), inodes); err != nil || !found || ctx.Err() != nil {
+		return unknown
+	}
+	name := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return -1
+		}
+		return r
+	}, strings.TrimRight(string(comm), "\r\n"))
+	if strings.TrimSpace(name) == "" {
+		return unknown
+	}
+	return name
+}
+
+func uniqueSocketOwner(ctx context.Context, procRoot string, inodes map[string]struct{}) string {
+	const maxPIDs = 4096
+	dir, err := os.Open(procRoot)
+	if err != nil {
+		return ""
+	}
+	defer dir.Close()
+
+	var owner string
+	scanned := 0
+	for ctx.Err() == nil {
+		entries, err := dir.ReadDir(128)
+		for _, entry := range entries {
+			if ctx.Err() != nil {
+				return ""
+			}
+			pid, parseErr := strconv.ParseUint(entry.Name(), 10, 31)
+			if parseErr != nil || pid == 0 || !entry.IsDir() {
+				continue
+			}
+			if scanned == maxPIDs {
+				return ""
+			}
+			scanned++
+			pidPath := filepath.Join(procRoot, entry.Name())
+			found, err := hasSocketFD(ctx, filepath.Join(pidPath, "fd"), inodes)
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, unix.ESRCH) {
+				continue
+			}
+			if err != nil || (found && owner != "") {
+				return ""
+			}
+			if found {
+				owner = pidPath
+			}
+		}
+		if errors.Is(err, io.EOF) && ctx.Err() == nil {
+			return owner
+		}
+		if err != nil {
+			return ""
+		}
+	}
+	return ""
 }
 
 // VerifyTCPPeer waits for the expected process to accept the server side of

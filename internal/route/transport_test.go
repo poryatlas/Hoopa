@@ -119,6 +119,64 @@ func TestUnitRouteFetchRedirectStripsHeaders(t *testing.T) {
 	}
 }
 
+func TestUnitRouteZeroRedirectHTTPClient(t *testing.T) {
+	var followed atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		followed.Add(1)
+	}))
+	defer other.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, "/destination", http.StatusTemporaryRedirect)
+		case "/cross":
+			http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+		default:
+			followed.Add(1)
+		}
+	}))
+	defer origin.Close()
+	var proxied atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		origin.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	for _, mode := range []store.FetchConfig{
+		{Mode: "direct"}, {Mode: "route", Route: "fixture"}, {Mode: "proxy_url", Route: proxy.URL},
+	} {
+		t.Run(mode.Mode, func(t *testing.T) {
+			before := proxied.Load()
+			fetch := fixtureFetcher(t, proxy.URL)
+			client, err := fetch.NewZeroRedirectHTTPClient(t.Context(), mode, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.CloseIdleConnections()
+			if client.Timeout != time.Second {
+				t.Fatalf("timeout = %v", client.Timeout)
+			}
+			for _, path := range []string{"/same", "/cross"} {
+				resp, err := client.Post(origin.URL+path, "application/json", strings.NewReader("{}"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusTemporaryRedirect || followed.Load() != 0 {
+					t.Fatalf("%s returned status %d and followed %d redirects", path, resp.StatusCode, followed.Load())
+				}
+			}
+			var wantProxyRequests int32
+			if mode.Mode != "direct" {
+				wantProxyRequests = 2
+			}
+			if got := proxied.Load() - before; got != wantProxyRequests {
+				t.Fatalf("proxy received %d requests, want %d", got, wantProxyRequests)
+			}
+		})
+	}
+}
+
 func TestUnitRouteFetchTransportHTTPSProxy(t *testing.T) {
 	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !r.URL.IsAbs() || r.URL.Host != "source.invalid" {

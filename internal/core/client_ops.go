@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 )
 
 // ProbeClient uses a fresh, identity-verified HTTP/1.1 connection for each
@@ -31,6 +34,15 @@ type ProbeResult struct {
 	DelayMS *int
 }
 
+// ErrProbeTargetTimeout marks a target failure reported by the Mihomo delay endpoint.
+var ErrProbeTargetTimeout = errors.New("timeout")
+
+// probeTimeoutResponse preserves the error text used by the interactive delay API.
+type probeTimeoutResponse string
+
+func (e probeTimeoutResponse) Error() string { return string(e) }
+func (e probeTimeoutResponse) Unwrap() error { return ErrProbeTargetTimeout }
+
 func (c *ProbeClient) Delay(ctx context.Context, node, target string, timeoutMS int, beforeFirstWrite func() error) (ProbeResult, error) {
 	query := url.Values{"url": {target}, "timeout": {strconv.Itoa(timeoutMS)}}
 	path := "/proxies/" + url.PathEscape(node) + "/delay?" + query.Encode()
@@ -42,12 +54,13 @@ func (c *ProbeClient) Delay(ctx context.Context, node, target string, timeoutMS 
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusGatewayTimeout, http.StatusRequestTimeout:
-		return result, errors.New("timeout")
+		return result, ErrProbeTargetTimeout
 	case http.StatusOK:
 		var reply struct {
 			Delay *int `json:"delay"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+		dec := json.NewDecoder(resp.Body)
+		if dec.Decode(&reply) != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
 			if err := ctx.Err(); err != nil {
 				return result, err
 			}
@@ -59,7 +72,34 @@ func (c *ProbeClient) Delay(ctx context.Context, node, target string, timeoutMS 
 		result.DelayMS = reply.Delay
 		return result, nil
 	default:
-		return result, fmt.Errorf("Mihomo probe returned HTTP %d", resp.StatusCode)
+		message := fmt.Sprintf("Mihomo probe returned HTTP %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusServiceUnavailable ||
+			(resp.StatusCode >= 400 && resp.StatusCode != http.StatusUnauthorized &&
+				resp.StatusCode != http.StatusForbidden && isProbeTimeoutEnvelope(resp.Body)) {
+			return result, probeTimeoutResponse(message)
+		}
+		return result, errors.New(message)
+	}
+}
+
+func isProbeTimeoutEnvelope(body io.Reader) bool {
+	const maxSize = 4 << 10
+	raw, err := io.ReadAll(io.LimitReader(body, maxSize+1))
+	if err != nil || len(raw) > maxSize || !utf8.Valid(raw) {
+		return false
+	}
+	var reply struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &reply) != nil {
+		return false
+	}
+	message := strings.ToLower(strings.TrimSpace(reply.Message))
+	switch message {
+	case "timeout", "an error occurred in the delay test", "i/o timeout", "context deadline exceeded":
+		return true
+	default:
+		return strings.HasSuffix(message, ": i/o timeout") || strings.HasSuffix(message, ": context deadline exceeded")
 	}
 }
 
@@ -111,6 +151,112 @@ func (c *Client) Connections(ctx context.Context) (Connections, error) {
 	var snapshot Connections
 	err := c.get(ctx, "/connections", &snapshot)
 	return snapshot, err
+}
+
+// ErrInvalidConnectionsSample marks malformed or incomplete metering snapshots.
+var ErrInvalidConnectionsSample = errors.New("invalid Mihomo connections sample")
+
+type RawConnectionMetadata struct {
+	Network         string         `json:"network"`
+	SourceIP        string         `json:"sourceIP"`
+	SourcePort      ConnectionPort `json:"sourcePort"`
+	DestinationIP   string         `json:"destinationIP"`
+	DestinationPort ConnectionPort `json:"destinationPort"`
+	Host            string         `json:"host"`
+	InboundName     string         `json:"inboundName"`
+	InboundIP       string         `json:"inboundIP"`
+	InboundPort     ConnectionPort `json:"inboundPort"`
+	Process         string         `json:"process"`
+	ProcessPath     string         `json:"processPath"`
+	UID             int            `json:"uid"`
+}
+
+type RawConnection struct {
+	ID       string                `json:"id"`
+	Metadata RawConnectionMetadata `json:"metadata"`
+	Upload   *uint64               `json:"upload"`
+	Download *uint64               `json:"download"`
+	Start    string                `json:"start"`
+	Chains   []string              `json:"chains"`
+	Rule     string                `json:"rule"`
+}
+
+type RawConnectionsSample struct {
+	DownloadTotal *uint64         `json:"downloadTotal"`
+	UploadTotal   *uint64         `json:"uploadTotal"`
+	Connections   []RawConnection `json:"connections"`
+}
+
+type ValidatedConnection struct {
+	ID       string
+	Metadata RawConnectionMetadata
+	Upload   uint64
+	Download uint64
+	Start    string
+	Chains   []string
+	Rule     string
+}
+
+type ValidatedConnectionsSample struct {
+	DownloadTotal uint64
+	UploadTotal   uint64
+	Connections   []ValidatedConnection
+}
+
+func DecodeConnectionsSample(raw []byte) (ValidatedConnectionsSample, error) {
+	var wire RawConnectionsSample
+	if !utf8.Valid(raw) || json.Unmarshal(raw, &wire) != nil {
+		return ValidatedConnectionsSample{}, fmt.Errorf("%w: malformed JSON", ErrInvalidConnectionsSample)
+	}
+	if wire.UploadTotal == nil || wire.DownloadTotal == nil {
+		return ValidatedConnectionsSample{}, fmt.Errorf("%w: missing total counter", ErrInvalidConnectionsSample)
+	}
+
+	sample := ValidatedConnectionsSample{
+		UploadTotal:   *wire.UploadTotal,
+		DownloadTotal: *wire.DownloadTotal,
+		Connections:   make([]ValidatedConnection, 0, len(wire.Connections)),
+	}
+	for i, conn := range wire.Connections {
+		if conn.ID == "" || conn.Start == "" || conn.Upload == nil || conn.Download == nil {
+			return ValidatedConnectionsSample{}, fmt.Errorf("%w: connection %d has a missing identity or counter", ErrInvalidConnectionsSample, i)
+		}
+		sample.Connections = append(sample.Connections, ValidatedConnection{
+			ID:       conn.ID,
+			Metadata: conn.Metadata,
+			Upload:   *conn.Upload,
+			Download: *conn.Download,
+			Start:    conn.Start,
+			Chains:   conn.Chains,
+			Rule:     conn.Rule,
+		})
+	}
+	return sample, nil
+}
+
+const maxConnectionsSampleSize = 16 << 20
+
+// RawConnections polls the same validated metering snapshot over HTTP.
+func (c *Client) RawConnections(ctx context.Context) (ValidatedConnectionsSample, error) {
+	resp, err := c.request(ctx, http.MethodGet, "/connections", nil, nil)
+	if err != nil {
+		return ValidatedConnectionsSample{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ValidatedConnectionsSample{}, fmt.Errorf("Mihomo controller returned HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxConnectionsSampleSize+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return ValidatedConnectionsSample{}, ctx.Err()
+		}
+		return ValidatedConnectionsSample{}, fmt.Errorf("read Mihomo connections sample: %w", err)
+	}
+	if len(raw) > maxConnectionsSampleSize {
+		return ValidatedConnectionsSample{}, fmt.Errorf("%w: sample exceeds size limit", ErrInvalidConnectionsSample)
+	}
+	return DecodeConnectionsSample(raw)
 }
 
 func (c *Client) CloseConnection(ctx context.Context, id string) error {

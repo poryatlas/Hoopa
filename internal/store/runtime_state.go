@@ -20,15 +20,17 @@ const (
 )
 
 type RuntimeState struct {
-	ConfigDir        string                      `json:"config_dir"`
-	Generation       uint64                      `json:"generation"`
-	CommittedTxID    string                      `json:"committed_tx_id"`
-	ActiveSnapshotID string                      `json:"active_snapshot_id"`
-	LKGSnapshotID    string                      `json:"lkg_snapshot_id"`
-	VerifiedAt       *time.Time                  `json:"verified_at"`
-	LKGVerifiedAt    *time.Time                  `json:"lkg_verified_at"`
-	CoreHealth       string                      `json:"core_health"`
-	Routes           map[string]ActiveRouteState `json:"routes"`
+	ConfigDir          string                      `json:"config_dir"`
+	Generation         uint64                      `json:"generation"`
+	CommittedTxID      string                      `json:"committed_tx_id"`
+	ActiveSnapshotID   string                      `json:"active_snapshot_id"`
+	LKGSnapshotID      string                      `json:"lkg_snapshot_id"`
+	ActiveProvenanceID string                      `json:"active_provenance_id,omitempty"`
+	LKGProvenanceID    string                      `json:"lkg_provenance_id,omitempty"`
+	VerifiedAt         *time.Time                  `json:"verified_at"`
+	LKGVerifiedAt      *time.Time                  `json:"lkg_verified_at"`
+	CoreHealth         string                      `json:"core_health"`
+	Routes             map[string]ActiveRouteState `json:"routes"`
 }
 
 type ActiveRouteState struct {
@@ -69,25 +71,27 @@ type SnapshotRoute struct {
 }
 
 type ApplyTransaction struct {
-	TxID                string           `json:"tx_id"`
-	Operation           string           `json:"operation"`
-	ExecMode            string           `json:"exec_mode"`
-	PreviousLKGID       string           `json:"previous_lkg_id"`
-	PriorCoreRunning    bool             `json:"prior_core_running"`
-	CandidateSnapshotID string           `json:"candidate_snapshot_id"`
-	CandidateConfigPath string           `json:"candidate_config_path"`
-	MihomoHomeDir       string           `json:"mihomo_home_dir"`
-	BootID              string           `json:"boot_id"`
-	ExpectedExeDev      uint64           `json:"expected_exe_dev"`
-	ExpectedExeIno      uint64           `json:"expected_exe_ino"`
-	AffectedRoutes      []string         `json:"affected_routes"`
-	CandidateRouteNames []string         `json:"candidate_route_names"`
-	CandidateEndpoints  []Endpoint       `json:"candidate_endpoints"`
-	PriorEndpoints      []Endpoint       `json:"prior_endpoints"`
-	State               string           `json:"state"`
-	BlockingReason      string           `json:"blocking_reason"`
-	PendingLastRecord   *ApplyLastRecord `json:"pending_last_record"`
-	StartedAt           time.Time        `json:"started_at"`
+	TxID                    string           `json:"tx_id"`
+	Operation               string           `json:"operation"`
+	ExecMode                string           `json:"exec_mode"`
+	PreviousLKGID           string           `json:"previous_lkg_id"`
+	PreviousLKGProvenanceID string           `json:"previous_lkg_provenance_id,omitempty"`
+	PriorCoreRunning        bool             `json:"prior_core_running"`
+	CandidateSnapshotID     string           `json:"candidate_snapshot_id"`
+	CandidateProvenanceID   string           `json:"candidate_provenance_id,omitempty"`
+	CandidateConfigPath     string           `json:"candidate_config_path"`
+	MihomoHomeDir           string           `json:"mihomo_home_dir"`
+	BootID                  string           `json:"boot_id"`
+	ExpectedExeDev          uint64           `json:"expected_exe_dev"`
+	ExpectedExeIno          uint64           `json:"expected_exe_ino"`
+	AffectedRoutes          []string         `json:"affected_routes"`
+	CandidateRouteNames     []string         `json:"candidate_route_names"`
+	CandidateEndpoints      []Endpoint       `json:"candidate_endpoints"`
+	PriorEndpoints          []Endpoint       `json:"prior_endpoints"`
+	State                   string           `json:"state"`
+	BlockingReason          string           `json:"blocking_reason"`
+	PendingLastRecord       *ApplyLastRecord `json:"pending_last_record"`
+	StartedAt               time.Time        `json:"started_at"`
 }
 
 type Endpoint struct {
@@ -292,6 +296,12 @@ func (s RuntimeState) validatePublished() error {
 	}
 	if s.LKGVerifiedAt != nil && s.LKGSnapshotID == "" {
 		return invalidf("state.json lkg_verified_at requires lkg_snapshot_id")
+	}
+	if s.ActiveProvenanceID != "" && !IsSHA256(s.ActiveProvenanceID) {
+		return invalidf("state.json active_provenance_id must be a valid sha256 digest")
+	}
+	if s.LKGProvenanceID != "" && !IsSHA256(s.LKGProvenanceID) {
+		return invalidf("state.json lkg_provenance_id must be a valid sha256 digest")
 	}
 	if s.Routes == nil {
 		return invalidf("state.json routes must be an object")

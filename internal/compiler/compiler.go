@@ -36,6 +36,8 @@ type Candidate struct {
 	store.SnapshotBundle
 	Config              store.Config
 	DesiredInputsSHA256 string
+	Provenance          store.PublicationProvenance
+	ProvenanceID        string
 }
 
 func invalidf(format string, args ...any) error {
@@ -59,7 +61,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err != nil {
 		return Candidate{}, err
 	}
-	subscriptions, err := loadSubscriptions(configRoot, cache, routes.Routes)
+	subscriptions, subSources, err := loadSubscriptions(configRoot, cache, routes.Routes)
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -170,10 +172,53 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err != nil {
 		return Candidate{}, err
 	}
+	prov, provID, err := buildProvenance(manifest, subscriptions, subSources)
+	if err != nil {
+		return Candidate{}, err
+	}
 	return Candidate{
 		SnapshotBundle: store.SnapshotBundle{Manifest: manifest, YAML: config, GeoData: geodata},
 		Config:         cfg, DesiredInputsSHA256: inputDigest,
+		Provenance: prov, ProvenanceID: provID,
 	}, nil
+}
+
+func buildProvenance(manifest store.RuntimeSnapshot, subscriptions map[string]sub.Subscription, subSources map[string]sub.SubscriptionSource) (store.PublicationProvenance, string, error) {
+	subs := make([]store.ProvenanceSubscription, 0, len(subscriptions))
+	for _, name := range slices.Sorted(maps.Keys(subscriptions)) {
+		cached := subscriptions[name]
+		decl := subSources[name]
+		nodes := make([]string, 0, len(cached.Nodes))
+		for _, n := range cached.Nodes {
+			nodes = append(nodes, n.Name)
+		}
+		subs = append(subs, store.ProvenanceSubscription{
+			Name:           name,
+			RegistrationID: decl.RegistrationID,
+			PayloadSHA256:  cached.SHA256,
+			AllNodes:       nodes,
+		})
+	}
+	routes := make([]store.ProvenanceRoute, 0, len(manifest.Routes))
+	for _, r := range manifest.Routes {
+		routes = append(routes, store.ProvenanceRoute{
+			Name:               r.Name,
+			Type:               r.Type,
+			EmptyRejected:      r.EmptyRejected,
+			EligibleCandidates: slices.Clone(r.Candidates),
+		})
+	}
+	prov := store.PublicationProvenance{
+		SchemaVersion: store.SchemaVersion,
+		SnapshotID:    manifest.SnapshotID,
+		Subscriptions: subs,
+		Routes:        routes,
+	}
+	norm, _, id, err := prov.Canonical()
+	if err != nil {
+		return store.PublicationProvenance{}, "", err
+	}
+	return norm, id, nil
 }
 
 func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *store.Root, subscriptions map[string]sub.Subscription, gfwEnabled bool, manifest store.RuntimeSnapshot) (string, error) {
@@ -221,30 +266,33 @@ func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *stor
 	return store.SHA256Hex(data), nil
 }
 
-func loadSubscriptions(config, cache *store.Root, routes []route.Route) (map[string]sub.Subscription, error) {
+func loadSubscriptions(config, cache *store.Root, routes []route.Route) (map[string]sub.Subscription, map[string]sub.SubscriptionSource, error) {
 	all := make(map[string]sub.Subscription)
+	sources := make(map[string]sub.SubscriptionSource)
 	for _, r := range routes {
 		if err := r.Validate(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, name := range r.Subscriptions {
 			if _, loaded := all[name]; loaded {
 				continue
 			}
-			if _, err := sub.LoadSource(config, name); err != nil {
+			decl, err := sub.LoadSource(config, name)
+			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
-					return nil, invalidf("route %q references undeclared subscription %q", r.Name, name)
+					return nil, nil, invalidf("route %q references undeclared subscription %q", r.Name, name)
 				}
-				return nil, err
+				return nil, nil, err
 			}
 			cached, err := sub.LoadCached(cache, name)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			all[name] = cached
+			sources[name] = decl
 		}
 	}
-	return all, nil
+	return all, sources, nil
 }
 
 func validatePortHandoffs(routes []route.Route, prior map[string]store.ActiveRouteState) error {

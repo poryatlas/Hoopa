@@ -26,16 +26,52 @@ type Fetcher struct {
 }
 
 func (f Fetcher) Get(ctx context.Context, rawURL string, mode store.FetchConfig, limit int64) ([]byte, error) {
-	if err := store.ValidateFetchURL(rawURL); err != nil {
+	resp, err := f.GetResponse(ctx, rawURL, mode, limit)
+	return resp.Body, err
+}
+
+// HTTPResponse contains the final successful response and its header receipt time.
+type HTTPResponse struct {
+	Body      []byte
+	Header    http.Header
+	FetchedAt time.Time
+}
+
+// NewZeroRedirectHTTPClient returns a client that uses the selected outbound
+// path without following redirects. For an already resolved proxy URL, use
+// Mode "proxy_url" and put the endpoint in Route. The returned *http.Transport
+// can be cloned before a caller installs request-specific dial hooks.
+func (f Fetcher) NewZeroRedirectHTTPClient(ctx context.Context, mode store.FetchConfig, timeout time.Duration) (*http.Client, error) {
+	if timeout <= 0 || timeout > 30*time.Second {
+		timeout = 30 * time.Second
+	}
+	// Leave time for the client to receive a typed proxy dial failure
+	// before its overall request timeout expires.
+	dialTimeout := min(max(timeout/2, time.Nanosecond), 10*time.Second)
+	transport, err := f.newTransport(ctx, mode, dialTimeout, true)
+	if err != nil {
 		return nil, err
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
+}
+
+func (f Fetcher) GetResponse(ctx context.Context, rawURL string, mode store.FetchConfig, limit int64) (HTTPResponse, error) {
+	if err := store.ValidateFetchURL(rawURL); err != nil {
+		return HTTPResponse{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, invalidf("could not create an HTTP fetch request")
+		return HTTPResponse{}, invalidf("could not create an HTTP fetch request")
 	}
 	transport, err := f.transport(ctx, mode)
 	if err != nil {
-		return nil, err
+		return HTTPResponse{}, err
 	}
 	defer transport.CloseIdleConnections()
 	client := http.Client{
@@ -57,17 +93,19 @@ func (f Fetcher) Get(ctx context.Context, rawURL string, mode store.FetchConfig,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fetchError(err)
+		return HTTPResponse{}, fetchError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP fetch returned status %d", resp.StatusCode)
+		return HTTPResponse{}, fmt.Errorf("HTTP fetch returned status %d", resp.StatusCode)
 	}
+	result := HTTPResponse{Header: resp.Header, FetchedAt: time.Now().UTC()}
 	data, err := store.ReadBounded(resp.Body, limit)
 	if err != nil {
-		return nil, fetchError(err)
+		return result, fetchError(err)
 	}
-	return data, nil
+	result.Body = data
+	return result, nil
 }
 
 func fetchError(err error) error {
@@ -90,30 +128,47 @@ func fetchError(err error) error {
 }
 
 func (f Fetcher) transport(ctx context.Context, mode store.FetchConfig) (*http.Transport, error) {
+	return f.newTransport(ctx, mode, 10*time.Second, false)
+}
+
+func (f Fetcher) newTransport(ctx context.Context, mode store.FetchConfig, dialTimeout time.Duration, allowProxyURL bool) (*http.Transport, error) {
 	if mode.Mode == "" {
 		mode.Mode = "direct"
 	}
-	if err := mode.Validate(); err != nil {
-		return nil, err
+	useProxyURL := allowProxyURL && mode.Mode == "proxy_url"
+	if !useProxyURL {
+		if err := mode.Validate(); err != nil {
+			return nil, err
+		}
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	transport := &http.Transport{
 		Proxy:                  nil,
 		DialContext:            dialer.DialContext,
 		ForceAttemptHTTP2:      true,
-		TLSHandshakeTimeout:    10 * time.Second,
+		TLSHandshakeTimeout:    dialTimeout,
 		MaxResponseHeaderBytes: 1 << 20,
 	}
 	if mode.Mode == "direct" {
 		return transport, nil
 	}
-	resolved, err := f.resolve(ctx, mode.Route)
-	if err != nil {
-		return nil, err
+	var proxyURL, routeName string
+	if useProxyURL {
+		proxyURL = mode.Route
+		if err := ValidateExternalURL(proxyURL); err != nil {
+			return nil, err
+		}
+	} else {
+		routeName = mode.Route
+		resolved, err := f.resolve(ctx, routeName)
+		if err != nil {
+			return nil, err
+		}
+		proxyURL = resolved.ProxyURL
 	}
-	proxy, err := url.Parse(resolved.ProxyURL)
+	proxy, err := url.Parse(proxyURL)
 	if err != nil {
-		return nil, unavailable(mode.Route, "invalid_proxy_endpoint")
+		return nil, unavailable(routeName, "invalid_proxy_endpoint")
 	}
 	// net/http implements HTTP, HTTPS, SOCKS5 and SOCKS5h proxying itself,
 	// including resolving SOCKS destination names at the proxy.
@@ -121,7 +176,7 @@ func (f Fetcher) transport(ctx context.Context, mode store.FetchConfig) (*http.T
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := dialer.DialContext(ctx, network, addr)
 		if err != nil && ctx.Err() == nil {
-			return nil, unavailable(mode.Route, "proxy_unreachable")
+			return nil, unavailable(routeName, "proxy_unreachable")
 		}
 		return conn, err
 	}
