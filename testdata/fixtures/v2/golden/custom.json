@@ -1,0 +1,14 @@
+{
+  "id": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  "type": "route_outage",
+  "scope": "overseas-us",
+  "summary": "All eligible candidates for pinned route overseas-us failed 2 consecutive rounds",
+  "context": {
+    "affected_routes": [
+      "overseas-us"
+    ],
+    "consecutive_fail_rounds": 2
+  },
+  "check": "hoopa status --json",
+  "doctor": "hoopa doctor --route overseas-us"
+}

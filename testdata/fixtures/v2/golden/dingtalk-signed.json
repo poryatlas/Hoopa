@@ -1,0 +1,12 @@
+{
+  "timestamp_ms": 1764599460000,
+  "sign_query_value": "oczH0srJzdAFeko0qiygJ4YM+NsaXfbNQ7RM7GER9vA=",
+  "sign_query_encoded": "oczH0srJzdAFeko0qiygJ4YM%2BNsaXfbNQ7RM7GER9vA%3D",
+  "payload": {
+    "msgtype": "markdown",
+    "markdown": {
+      "title": "[Hoopa critical] route_outage (overseas-us)",
+      "text": "All eligible candidates for pinned route overseas-us failed 2 consecutive rounds\nContext: affected_routes=[overseas-us], consecutive_fail_rounds=2\nEvent ID: a1b2c3d4e5f60718293a4b5c6d7e8f90\nCheck: `hoopa status --json`\nDoctor: `hoopa doctor --route overseas-us`"
+    }
+  }
+}

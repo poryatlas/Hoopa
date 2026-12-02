@@ -1,0 +1,13 @@
+schema_version: v1
+channels:
+  - name: terminal-log
+    instance_id: "22222222222222222222222222222222"
+    type: webhook
+    url_file: /fixture/secrets/reserved-name.secret
+rules:
+  - name: dangling-rule
+    events:
+      - route_outage
+    min_severity: warning
+    channels:
+      - missing-channel

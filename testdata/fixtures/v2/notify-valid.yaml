@@ -1,0 +1,79 @@
+schema_version: v1
+channels:
+  - name: ops-dingtalk
+    instance_id: "3a7bd3e2360a3d29eea436fcfb7e44c7"
+    type: dingtalk
+    enabled: false
+    url_file: /fixture/secrets/dingtalk-url.secret
+    secret_file: /fixture/secrets/dingtalk-sign.secret
+    allow_insecure_loopback: true
+    fetch:
+      mode: direct
+      route: ""
+    timeout_ms: 5000
+    max_attempts: 3
+    max_pending_deliveries: 256
+  - name: feishu-alerts
+    instance_id: "c1b2a3d4e5f60718293a4b5c6d7e8f90"
+    type: webhook
+    preset: feishu
+    enabled: false
+    url_file: /fixture/secrets/feishu-url.secret
+    headers_file: /fixture/secrets/feishu-headers.secret
+    allow_insecure_loopback: true
+    fetch:
+      mode: direct
+      route: ""
+    timeout_ms: 5000
+    max_attempts: 3
+    max_pending_deliveries: 256
+  - name: tg-alerts
+    instance_id: "e3f4a5b6c7d8091a2b3c4d5e6f7a8b9c"
+    type: webhook
+    preset: telegram
+    chat_id: "-1001234567890"
+    enabled: false
+    url_file: /fixture/secrets/telegram-url.secret
+    allow_insecure_loopback: true
+    fetch:
+      mode: direct
+      route: ""
+    timeout_ms: 5000
+    max_attempts: 3
+    max_pending_deliveries: 256
+  - name: custom-hook
+    instance_id: "d2e3f4a5b6c708192a3b4c5d6e7f8091"
+    type: webhook
+    preset: custom
+    enabled: false
+    url_file: /fixture/secrets/custom-url.secret
+    custom_body_template: '{"id":{{event_id}},"type":{{event_type}},"scope":{{scope_name}},"summary":{{summary}},"context":{{context}},"check":{{diagnostic_command}},"doctor":{{doctor_command}}}'
+    allow_insecure_loopback: true
+    fetch:
+      mode: direct
+      route: ""
+    timeout_ms: 5000
+    max_attempts: 3
+    max_pending_deliveries: 256
+rules:
+  - name: default-alerts
+    routes: []
+    subscriptions: []
+    events:
+      - sub_refresh_failed
+      - apply_rolled_back
+      - expiry_warning
+      - expiry_critical
+      - expired
+      - quota_warning
+      - quota_critical
+      - quota_exhausted
+      - route_outage
+      - subscription_outage
+      - recovery
+    min_severity: warning
+    channels:
+      - ops-dingtalk
+      - feishu-alerts
+      - tg-alerts
+      - custom-hook

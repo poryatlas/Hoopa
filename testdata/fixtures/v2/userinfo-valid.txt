@@ -1,0 +1,5 @@
+# Sanitized valid Subscription-Userinfo header fixtures (one per line)
+upload=1073741824; download=5368709120; total=107374182400; expire=1798761600
+UPLOAD=0; Download=4096; Total=1048576; Expire=0
+upload=100; download=200; unknown_vendor_key=ignored; total=1000
+upload=512; download=1024

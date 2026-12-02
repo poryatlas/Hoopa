@@ -1,0 +1,171 @@
+{
+  "usage_empty_offline": {
+    "schema_version": "v1",
+    "ok": true,
+    "data": {
+      "source": "offline_snapshot",
+      "daemon_state": "unknown",
+      "commit_seq": null,
+      "has_observations": false,
+      "latest_observed_at": null,
+      "published_at": null,
+      "window": {
+        "kind": "day",
+        "start_at": "2026-12-01T00:00:00Z",
+        "end_at": "2026-12-02T00:00:00Z",
+        "timezone": "UTC",
+        "coverage": "incomplete",
+        "has_gap": false,
+        "sampling_ambiguous": false,
+        "overflow_truncated": false
+      },
+      "totals": {
+        "upload_bytes": 0,
+        "download_bytes": 0,
+        "total_bytes": 0,
+        "proxied_bytes": 0,
+        "direct_bytes": 0,
+        "unattributed_bytes": 0,
+        "gap_included_bytes": 0,
+        "unseen_tail_unknown": false
+      },
+      "overlapping_gaps": [],
+      "by": "summary",
+      "items": [],
+      "comparison": null
+    }
+  },
+  "quota_empty_offline": {
+    "schema_version": "v1",
+    "ok": true,
+    "data": {
+      "source": "offline_snapshot",
+      "daemon_state": "unknown",
+      "commit_seq": null,
+      "has_observations": false,
+      "latest_observed_at": null,
+      "published_at": null,
+      "subscriptions": []
+    }
+  },
+  "health_empty_offline": {
+    "schema_version": "v1",
+    "ok": true,
+    "data": {
+      "source": "offline_snapshot",
+      "daemon_state": "unknown",
+      "commit_seq": null,
+      "has_observations": false,
+      "latest_observed_at": null,
+      "published_at": null,
+      "monitoring": {
+        "metering_enabled": true,
+        "scheduled_refresh_enabled": false,
+        "outage_detection_enabled": false,
+        "last_outage_round_at": null,
+        "last_direct_connectivity": "unknown"
+      },
+      "subscriptions": [],
+      "routes": []
+    }
+  },
+  "health_check_ok": {
+    "schema_version": "v1",
+    "ok": true,
+    "data": {
+      "refreshed": [],
+      "outage_round": null,
+      "partial_failure": false,
+      "offline_snapshot_stale": false,
+      "health": {
+        "source": "live_daemon",
+        "daemon_state": "running",
+        "commit_seq": 0,
+        "has_observations": false,
+        "latest_observed_at": null,
+        "published_at": null,
+        "monitoring": {
+          "metering_enabled": true,
+          "scheduled_refresh_enabled": false,
+          "outage_detection_enabled": false,
+          "last_outage_round_at": null,
+          "last_direct_connectivity": "unknown"
+        },
+        "subscriptions": [],
+        "routes": []
+      }
+    }
+  },
+  "events_empty_offline": {
+    "schema_version": "v1",
+    "ok": true,
+    "data": {
+      "source": "offline_snapshot",
+      "daemon_state": "unknown",
+      "commit_seq": null,
+      "has_observations": false,
+      "latest_observed_at": null,
+      "published_at": null,
+      "next_after_seq": 0,
+      "has_more": false,
+      "incidents": [],
+      "events": []
+    }
+  },
+  "event_show_not_found": {
+    "schema_version": "v1",
+    "ok": false,
+    "error": {
+      "code": "not_found",
+      "message": "event not found",
+      "exit_code": 3,
+      "details": {
+        "reason": "event_not_found"
+      }
+    }
+  },
+  "notify_channels_default": {
+    "schema_version": "v1",
+    "ok": true,
+    "data": {
+      "channels": [
+        {
+          "name": "terminal-log",
+          "instance_id": "builtin-terminal-log",
+          "type": "terminal-log",
+          "preset": "",
+          "builtin": true,
+          "enabled": true,
+          "fetch": {
+            "mode": "direct",
+            "route": ""
+          },
+          "allow_insecure_loopback": false,
+          "timeout_ms": 0,
+          "max_attempts": 0,
+          "max_pending_deliveries": 0,
+          "has_secret_ref": false,
+          "pending_deliveries": 0,
+          "in_flight_count": 0,
+          "confirmed_count": 0,
+          "failed_count": 0,
+          "unconfirmed_count": 0,
+          "dropped_count": 0
+        }
+      ],
+      "rules": []
+    }
+  },
+  "notify_test_builtin_rejected": {
+    "schema_version": "v1",
+    "ok": false,
+    "error": {
+      "code": "validation_failed",
+      "message": "built-in channel terminal-log cannot be tested via notify test",
+      "exit_code": 3,
+      "details": {
+        "reason": "builtin_channel_not_testable"
+      }
+    }
+  }
+}

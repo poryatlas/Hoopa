@@ -1,0 +1,9 @@
+schema_version: v1
+channels:
+  - name: bad-inline
+    instance_id: "11111111111111111111111111111111"
+    type: dingtalk
+    enabled: true
+    url: https://webhook.invalid/inline-disallowed
+    secret: synthetic-inline-disallowed
+rules: []
