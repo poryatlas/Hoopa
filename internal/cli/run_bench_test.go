@@ -90,3 +90,44 @@ func startupLatencyCPU() string {
 	}
 	return strconv.Itoa(runtime.NumCPU()) + " logical CPUs"
 }
+
+// Measure the shipped binary, not a race-instrumented test helper. Interleave
+// each invocation with the same direct exec to account for host scheduling.
+func TestV3StartupProfiles(t *testing.T) {
+	binary := us3BuildHoopa(t)
+	home := t.TempDir()
+	if out, err := exec.CommandContext(t.Context(), binary, "--home", home, "route", "add", "local", "--type", "external", "--url", "http://127.0.0.1:28080").CombinedOutput(); err != nil {
+		t.Fatalf("setup: %v %s", err, out)
+	}
+	for _, target := range []string{"generic", "cursor", "t3-acp", "pi", "codex", "claude", "resolve"} {
+		t.Run(target, func(t *testing.T) {
+			args := []string{"--home", home, "run", "local", "--target", target, "--", "/bin/true"}
+			if target == "resolve" {
+				args = []string{"--home", home, "env", "resolve", "local"}
+			}
+			elapsed := func(exe string, args ...string) time.Duration {
+				cmd := exec.CommandContext(t.Context(), exe, args...)
+				start := time.Now()
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("%s %v: %v", exe, args, err)
+				}
+				return time.Since(start)
+			}
+			const samples = 100
+			paired := make([]time.Duration, 0, samples)
+			for i := -5; i < samples; i++ {
+				baseline := elapsed("/bin/true")
+				d := elapsed(binary, args...) - baseline
+				if i >= 0 {
+					paired = append(paired, d)
+				}
+			}
+			slices.Sort(paired)
+			median := (paired[49] + paired[50]) / 2
+			t.Logf("target=%s GOOS=%s GOARCH=%s cpu=%q samples=%d p50=%v p95=%v", target, runtime.GOOS, runtime.GOARCH, startupLatencyCPU(), samples, median, paired[94])
+			if median >= 15*time.Millisecond {
+				t.Errorf("paired median %v must be below 15 ms", median)
+			}
+		})
+	}
+}

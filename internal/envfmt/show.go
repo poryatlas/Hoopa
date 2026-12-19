@@ -6,88 +6,65 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
-var proxyVariables = [...]string{
-	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
-}
-
-type assignment struct{ name, value string }
-
-func proxyAssignments(resolved route.ResolvedRoute) []assignment {
-	assignments := make([]assignment, 0, len(proxyVariables))
-	for _, name := range proxyVariables {
-		value := resolved.ProxyURL
-		if name == "NO_PROXY" || name == "no_proxy" {
-			value = resolved.NoProxy
-		}
-		assignments = append(assignments, assignment{name, value})
-	}
-	return assignments
-}
-
-func ChildEnvironment(parent []string, resolved route.ResolvedRoute) []string {
-	child := make([]string, 0, len(parent)+len(proxyVariables)+1)
-	for _, item := range parent {
-		name, _, _ := strings.Cut(item, "=")
-		if name != "HOOPA_ROUTE" && !slices.Contains(proxyVariables[:], name) {
-			child = append(child, item)
-		}
-	}
-	for _, item := range proxyAssignments(resolved) {
-		child = append(child, item.name+"="+item.value)
-	}
-	return append(child, "HOOPA_ROUTE="+resolved.Route)
-}
-
 func ValidTarget(target string) bool {
 	switch target {
-	case "bash", "zsh", "fish", "pwsh", "cursor", "node", "pi", "docker", "dotenv", "ide", "t3-acp":
+	case "bash", "zsh", "fish", "pwsh", "node", "docker", "dotenv", "ide":
 		return true
 	default:
-		return false
+		return ValidProfile(target)
 	}
+}
+
+// LaunchSnippet captures the logical route and invocation only. The caller
+// replaces the final placeholder with one or more literal argv elements.
+func LaunchSnippet(target, routeName string, inv Invocation) (string, error) {
+	if !ValidProfile(target) {
+		return "", fmt.Errorf("unsupported launch profile")
+	}
+	return launchJSON(inv, append(inv.homeArgs(), "run", routeName, "--target", target, "--", "<agent-cmd>"))
+}
+
+func launchJSON(inv Invocation, args []string) (string, error) {
+	// encoding/json replaces malformed bytes with U+FFFD, which can point a
+	// saved launch at a different executable or home on Linux.
+	if !utf8.ValidString(inv.Executable) || !utf8.ValidString(inv.Home) {
+		return "", fmt.Errorf("%w: launch paths must be valid UTF-8", store.ErrValidation)
+	}
+	var snippet strings.Builder
+	encoder := json.NewEncoder(&snippet)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "  ")
+	err := encoder.Encode(struct {
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+	}{inv.Executable, args})
+	return snippet.String(), err
 }
 
 func Show(target string, resolved route.ResolvedRoute, dockerHost *string, inv Invocation) (string, error) {
+	if !ValidTarget(target) {
+		return "", fmt.Errorf("unsupported env show target")
+	}
 	if target == "t3-acp" {
-		var snippet strings.Builder
-		encoder := json.NewEncoder(&snippet)
-		encoder.SetEscapeHTML(false)
-		encoder.SetIndent("", "  ")
-		err := encoder.Encode(struct {
-			Command string   `json:"command"`
-			Args    []string `json:"args"`
-		}{inv.Executable, append(inv.homeArgs(), "run", resolved.Route, "--", "<agent-cmd>")})
-		return snippet.String(), err
+		// Keep the original unprofiled ACP command for static exports.
+		return launchJSON(inv, append(inv.homeArgs(), "run", resolved.Route, "--", "<agent-cmd>"))
 	}
 	if target == "docker" {
 		return dockerSnippet(resolved, dockerHost)
 	}
 
-	items := proxyAssignments(resolved)
-	switch target {
-	case "cursor", "node":
-		items = append(items,
-			assignment{"NODE_USE_ENV_PROXY", "1"},
-			assignment{"GLOBAL_AGENT_HTTP_PROXY", resolved.ProxyURL},
-			assignment{"GLOBAL_AGENT_HTTPS_PROXY", resolved.ProxyURL},
-			assignment{"GLOBAL_AGENT_NO_PROXY", resolved.NoProxy},
-		)
-	case "pi":
-		items = append(items, assignment{"PI_PROXY_CURSOR", resolved.ProxyURL})
-	case "bash", "zsh", "fish", "pwsh", "dotenv", "ide":
-	default:
-		return "", fmt.Errorf("unsupported env show target")
+	if target == "node" {
+		target = "cursor"
 	}
-
+	items := profileAssignments(resolved, target)
 	var snippet strings.Builder
 	if target == "bash" || target == "zsh" {
 		snippet.WriteString("export")
@@ -162,7 +139,7 @@ func dockerSnippet(resolved route.ResolvedRoute, override *string) (string, erro
 		snippet.WriteString("# and --add-host=host.docker.internal:host-gateway when using the host gateway.\n")
 	}
 	fmt.Fprintf(&snippet, "docker run%s \\\n", option)
-	for _, item := range proxyAssignments(resolved) {
+	for _, item := range profileAssignments(resolved, "generic") {
 		fmt.Fprintf(&snippet, "  -e %s \\\n", shellQuote("bash", item.name+"="+item.value))
 	}
 	snippet.WriteString("  IMAGE [COMMAND...]\n")

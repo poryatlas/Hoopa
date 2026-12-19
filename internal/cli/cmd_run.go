@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/envfmt"
@@ -12,12 +13,32 @@ import (
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
-const runUsage = "hoopa run <route> -- <command> [args...]"
+const (
+	basicRunUsage = "hoopa run <route> -- <command> [args...]"
+	runUsage      = "hoopa run <route> [--target <profile>] -- <command> [args...]"
+)
 
 func (a App) runCommand(inv Invocation, args []string) error {
-	if len(args) < 3 || strings.HasPrefix(args[0], "-") || args[1] != "--" || args[2] == "" {
-		return commandUsage("run requires a route and a command after --", runUsage)
+	boundary := slices.Index(args, "--")
+	if boundary < 1 || strings.HasPrefix(args[0], "-") || boundary+1 >= len(args) || args[boundary+1] == "" {
+		// This usage error is part of the original v1 JSON contract.
+		return commandUsage("run requires a route and a command after --", basicRunUsage)
 	}
+	var target string
+	switch {
+	case boundary == 1:
+		target = "generic"
+	case boundary == 2 && strings.HasPrefix(args[1], "--target="):
+		target = strings.TrimPrefix(args[1], "--target=")
+	case boundary == 3 && args[1] == "--target":
+		target = args[2]
+	default:
+		return commandUsage("Invalid run arguments", runUsage)
+	}
+	if !envfmt.ValidProfile(target) {
+		return commandUsage("Unknown launch profile", runUsage)
+	}
+	argv := args[boundary+1:]
 	resolved, err := a.resolveRoute(inv.Paths, &args[0], false)
 	if err != nil {
 		return err
@@ -26,7 +47,10 @@ func (a App) runCommand(inv Invocation, args []string) error {
 	if run == nil {
 		run = platform.Exec
 	}
-	err = run(args[2:], envfmt.ChildEnvironment(os.Environ(), resolved))
+	if advisory := envfmt.ReuseAdvisory(target); advisory != "" {
+		fmt.Fprintln(inv.Stderr, advisory)
+	}
+	err = run(argv, envfmt.ProfileEnvironment(os.Environ(), resolved, target))
 	if err == nil {
 		return nil // Tests can inject an exec implementation that returns.
 	}
@@ -35,6 +59,6 @@ func (a App) runCommand(inv Invocation, args []string) error {
 		code, kind = ExitNotFound, "command_not_found"
 	}
 	return &store.ErrorInfo{
-		Code: kind, ExitCode: code, Message: fmt.Sprintf("run %q: %v", args[2], err),
+		Code: kind, ExitCode: code, Message: fmt.Sprintf("run %q: %v", argv[0], err),
 	}
 }

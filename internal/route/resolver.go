@@ -124,6 +124,15 @@ type ResolvedRoute struct {
 	NoProxyList []string `json:"no_proxy_list"`
 }
 
+// ValidateEnvironment checks the effective bypass list before exporting it
+// or using it for a child process. Managed routes use the published list.
+func (r ResolvedRoute) ValidateEnvironment() error {
+	if strings.ContainsRune(r.NoProxy, 0) {
+		return invalidf("no_proxy cannot contain a NUL byte")
+	}
+	return nil
+}
+
 type UnavailableError struct {
 	Route  string
 	Code   string
