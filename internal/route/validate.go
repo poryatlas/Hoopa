@@ -116,6 +116,46 @@ func (r Route) validateManaged() error {
 	return nil
 }
 
+// FilterCandidates applies a validated route's ordering and regex filters to
+// namespaced nodes in subscription order. Unknown and repeated names are ignored.
+func (r Route) FilterCandidates(available []string) []string {
+	remaining := make(map[string]bool, len(available))
+	for _, name := range available {
+		remaining[name] = true
+	}
+	ordered := available
+	if len(r.Filter.Nodes) > 0 {
+		ordered = r.Filter.Nodes
+	}
+	include := compileRegexps(r.Filter.Include)
+	exclude := compileRegexps(r.Filter.Exclude)
+	candidates := []string{}
+	for _, name := range ordered {
+		if remaining[name] && (len(include) == 0 || matchesOne(include, name)) && !matchesOne(exclude, name) {
+			candidates = append(candidates, name)
+			delete(remaining, name)
+		}
+	}
+	return candidates
+}
+
+func compileRegexps(patterns []string) []*regexp.Regexp {
+	expressions := make([]*regexp.Regexp, len(patterns))
+	for i, pattern := range patterns {
+		expressions[i] = regexp.MustCompile(pattern) // validated by Route.Validate
+	}
+	return expressions
+}
+
+func matchesOne(patterns []*regexp.Regexp, name string) bool {
+	for _, pattern := range patterns {
+		if pattern.MatchString(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateRoutes validates the whole desired route set against the actual
 // subscription declarations and the effective daemon/controller listen ports.
 func ValidateRoutes(routes []Route, cfg store.Config, daemonListen string, subscriptions map[string]struct{}) error {
