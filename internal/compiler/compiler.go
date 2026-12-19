@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -322,42 +321,15 @@ func filterCandidates(r route.Route, all map[string]sub.Subscription) ([]string,
 			}
 		}
 	}
-	if len(r.Filter.Nodes) > 0 {
-		ordered = r.Filter.Nodes
-	}
-	include := compileRegexps(r.Filter.Include)
-	exclude := compileRegexps(r.Filter.Exclude)
-	candidates := []string{}
-	eligible := make(map[string]sub.Node)
-	for _, name := range ordered {
-		if node, exists := nodes[name]; exists && (len(include) == 0 || matchesOne(include, name)) && !matchesOne(exclude, name) {
-			if _, seen := eligible[name]; !seen {
-				eligible[name] = node
-				candidates = append(candidates, name)
-			}
-		}
+	candidates := r.FilterCandidates(ordered)
+	eligible := make(map[string]sub.Node, len(candidates))
+	for _, name := range candidates {
+		eligible[name] = nodes[name]
 	}
 	if err := checkDialerClosure(r.Name, candidates, eligible); err != nil {
 		return nil, err
 	}
 	return candidates, nil
-}
-
-func compileRegexps(patterns []string) []*regexp.Regexp {
-	expressions := make([]*regexp.Regexp, len(patterns))
-	for i, pattern := range patterns {
-		expressions[i] = regexp.MustCompile(pattern) // validated by Route.Validate
-	}
-	return expressions
-}
-
-func matchesOne(patterns []*regexp.Regexp, name string) bool {
-	for _, pattern := range patterns {
-		if pattern.MatchString(name) {
-			return true
-		}
-	}
-	return false
 }
 
 func checkDialerClosure(routeName string, candidates []string, eligible map[string]sub.Node) error {
