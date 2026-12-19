@@ -75,6 +75,11 @@ func TestAppNestedHelp(t *testing.T) {
 func TestAppVersionAndUsage(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	app := App{Stdout: &stdout, Stderr: &stderr}
+	if code := app.Run([]string{"version"}); code != ExitOK || stderr.Len() != 0 ||
+		stdout.String() != "hoopa 0.2.0 (compiler hoopa-compiler/v1, schema v1)\n" {
+		t.Fatalf("version: exit %d, stdout=%q, stderr=%q", code, &stdout, &stderr)
+	}
+	stdout.Reset()
 	if code := app.Run([]string{"--version", "--json"}); code != ExitOK || stderr.Len() != 0 {
 		t.Fatalf("version: exit %d, stderr=%q", code, &stderr)
 	}

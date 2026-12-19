@@ -22,7 +22,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
-const Version = "0.1.0-dev"
+const Version = "0.2.0"
 
 type Invocation struct {
 	Paths  store.Paths
@@ -252,13 +252,12 @@ func parseGlobals(args []string) (globalFlags, []string, error) {
 }
 
 func (a App) printVersion(asJSON bool) error {
-	const compilerVersion = "hoopa-compiler/v1"
 	if asJSON {
 		return WriteSuccess(a.Stdout, map[string]string{
-			"version": Version, "compiler_version": compilerVersion, "schema_version": store.SchemaVersion,
+			"version": Version, "compiler_version": store.CompilerVersionV1, "schema_version": store.SchemaVersion,
 		})
 	}
-	_, err := fmt.Fprintf(a.Stdout, "hoopa %s (compiler %s, schema %s)\n", Version, compilerVersion, store.SchemaVersion)
+	_, err := fmt.Fprintf(a.Stdout, "hoopa %s (compiler %s, schema %s)\n", Version, store.CompilerVersionV1, store.SchemaVersion)
 	return err
 }
 
