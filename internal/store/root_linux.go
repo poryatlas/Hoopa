@@ -12,11 +12,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// ErrUnsafeDiagnosticInput distinguishes unsafe descriptors from invalid
+// contents that individual readers can report as unavailable evidence.
+var ErrUnsafeDiagnosticInput = fmt.Errorf("%w: unsafe diagnostic input", ErrValidation)
+
+func (r *Root) diagnosticOpenError(err error) error {
+	if r != nil && r.diagnostic && err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %w", ErrUnsafeDiagnosticInput, err)
+	}
+	return err
+}
+
 // Root is a directory capability. Relative operations stay on its pinned
 // directory tree even if a pathname outside that tree changes.
 type Root struct {
-	dir     *os.File
-	syncDir func(int) error
+	dir        *os.File
+	syncDir    func(int) error
+	diagnostic bool // Verified, read-only input for local diagnostics.
 }
 
 // OpenRoot opens a private Hoopa role directory without following symlinks.
@@ -54,6 +66,17 @@ func OpenRootReadOnly(dir string) (*Root, error) {
 	return root, nil
 }
 
+// OpenDiagnosticRoot opens an optional role directory without creating it.
+// Every regular input read via this root must be private and owner-verified.
+// An absent directory returns (nil, nil), just like an absent shared view.
+func OpenDiagnosticRoot(dir string) (*Root, error) {
+	root, err := openOptionalRootReadOnly(dir)
+	if root != nil {
+		root.diagnostic = true
+	}
+	return root, err
+}
+
 func (r *Root) verifyDirModeAny(modes ...fs.FileMode) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(r.fd(), &st); err != nil {
@@ -79,7 +102,7 @@ func (r *Root) OpenFileVerifiedReadOnly(name string) (*os.File, unix.Stat_t, err
 	if r == nil {
 		return nil, unix.Stat_t{}, pathError("open file", name, fs.ErrNotExist)
 	}
-	fd, err := openBeneath(r.fd(), name, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	fd, err := r.openReadFD(name, unix.O_NONBLOCK)
 	if err != nil {
 		return nil, unix.Stat_t{}, pathError("open file", name, err)
 	}
@@ -277,17 +300,30 @@ func (r *Root) RemoveDir(name string) error {
 }
 
 func (r *Root) openDir(name string, create bool) (*Root, error) {
+	if r == nil {
+		return nil, pathError("open directory", name, fs.ErrNotExist)
+	}
+	if r.diagnostic && create {
+		return nil, invalidf("diagnostic root is read-only")
+	}
 	if err := validRelativePath(name); err != nil {
 		return nil, err
 	}
-	fd, err := openBeneath(r.fd(), name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	fd, err := r.openReadFD(name, unix.O_DIRECTORY)
 	if create && errors.Is(err, fs.ErrNotExist) {
 		fd, err = r.makeDirs(name)
 	}
 	if err != nil {
-		return nil, pathError("open directory", name, err)
+		return nil, r.diagnosticOpenError(pathError("open directory", name, err))
 	}
-	return &Root{dir: os.NewFile(uintptr(fd), filepath.Join(r.dir.Name(), name)), syncDir: r.syncDir}, nil
+	child := &Root{dir: os.NewFile(uintptr(fd), filepath.Join(r.dir.Name(), name)), syncDir: r.syncDir, diagnostic: r.diagnostic}
+	if child.diagnostic {
+		if err := child.verifyDirModeAny(PrivateDirMode, ReadOnlyDirMode); err != nil {
+			child.Close()
+			return nil, r.diagnosticOpenError(err)
+		}
+	}
+	return child, nil
 }
 
 func (r *Root) makeDirs(name string) (int, error) {
@@ -354,6 +390,32 @@ func validRelativePath(name string) error {
 	return nil
 }
 
+// Diagnostic reads pin and verify each parent before opening the next
+// component. OpenDir on a single component verifies the directory itself.
+func (r *Root) openReadFD(name string, flags int) (int, error) {
+	parent := r
+	if r.diagnostic {
+		for {
+			part, rest, more := strings.Cut(name, "/")
+			if !more {
+				break
+			}
+			child, err := parent.OpenDir(part)
+			if parent != r {
+				parent.Close()
+			}
+			if err != nil {
+				return -1, err
+			}
+			parent, name = child, rest
+		}
+		if parent != r {
+			defer parent.Close()
+		}
+	}
+	return openBeneath(parent.fd(), name, unix.O_RDONLY|flags, 0)
+}
+
 func openBeneath(base int, name string, flags int, mode uint32) (int, error) {
 	flags |= unix.O_CLOEXEC | unix.O_NOFOLLOW
 	fd, err := unix.Openat2(base, name, &unix.OpenHow{
@@ -397,6 +459,17 @@ func pathError(op, name string, err error) error {
 // OpenFile opens a confined regular file. Mutable opens enforce private
 // permissions and defer truncation until after verifying the opened inode.
 func (r *Root) OpenFile(name string, flags int) (*os.File, error) {
+	if r != nil && r.diagnostic {
+		if flags != os.O_RDONLY {
+			return nil, invalidf("diagnostic root is read-only")
+		}
+		file, st, err := r.OpenFileVerifiedReadOnly(name)
+		if err == nil && st.Nlink != 1 {
+			file.Close()
+			return nil, ErrUnsafeDiagnosticInput
+		}
+		return file, r.diagnosticOpenError(err)
+	}
 	if err := validRelativePath(name); err != nil {
 		return nil, err
 	}
@@ -476,6 +549,12 @@ func ReadExternalFile(dir, name string) ([]byte, error) {
 
 // SetDirMode seals a staging directory or makes it writable again for cleanup.
 func (r *Root) SetDirMode(mode fs.FileMode) error {
+	if r == nil {
+		return fs.ErrNotExist
+	}
+	if r.diagnostic {
+		return invalidf("diagnostic root is read-only")
+	}
 	if mode != PrivateDirMode && mode != ReadOnlyDirMode {
 		return invalidf("managed directory mode must be 0700 or 0500")
 	}
@@ -573,6 +652,12 @@ func (r *Root) openPinnedFile(name string, modes ...fs.FileMode) (*os.File, erro
 }
 
 func (r *Root) parentDir(name string) (*Root, string, error) {
+	if r == nil {
+		return nil, "", pathError("open parent directory", name, fs.ErrNotExist)
+	}
+	if r.diagnostic {
+		return nil, "", invalidf("diagnostic root is read-only")
+	}
 	if err := validRelativePath(name); err != nil {
 		return nil, "", err
 	}

@@ -65,12 +65,20 @@ func LoadCacheSummary(cache *store.Root, name string) (Summary, error) {
 	if err != nil {
 		return Summary{}, err
 	}
-	return verifiedSummary(cache, "", meta), nil
+	return checkedSummary(cache, "", meta)
 }
 
 func verifiedSummary(cache *store.Root, sourceType string, meta SubscriptionCacheMeta) Summary {
+	result, _ := checkedSummary(cache, sourceType, meta)
+	return result
+}
+
+func checkedSummary(cache *store.Root, sourceType string, meta SubscriptionCacheMeta) (Summary, error) {
 	if meta.HasValidCache {
 		if _, err := loadPayload(cache, meta); err != nil {
+			if errors.Is(err, store.ErrUnsafeDiagnosticInput) {
+				return Summary{}, err
+			}
 			meta.HasValidCache = false
 			meta.LastValidAt, meta.LastValidSHA256, meta.NodeCount = nil, "", 0
 			if meta.LastError != "" {
@@ -79,7 +87,7 @@ func verifiedSummary(cache *store.Root, sourceType string, meta SubscriptionCach
 			meta.LastError += err.Error()
 		}
 	}
-	return summary(sourceType, meta)
+	return summary(sourceType, meta), nil
 }
 
 func (m Manager) Add(ctx context.Context, name, sourceType, path string, mode store.FetchConfig) (Summary, error) {

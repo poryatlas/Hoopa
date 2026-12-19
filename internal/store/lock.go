@@ -83,11 +83,12 @@ func (l *DaemonLock) Close() error {
 // it holds a consistent desired-state view. The lock order is daemon lock,
 // runtimeMu, config lock, then probeBudgetMu.
 type ConfigLock struct {
-	paths     Paths
-	root      *Root
-	file      *os.File
-	exclusive bool
-	intent    *configTx
+	paths      Paths
+	root       *Root
+	file       *os.File
+	exclusive  bool
+	diagnostic bool
+	intent     *configTx
 }
 
 // LockConfig takes a shared read-only lock or an exclusive writer lock.
@@ -111,7 +112,24 @@ func (p Paths) LockConfigContext(ctx context.Context, exclusive bool) (*ConfigLo
 	if err != nil {
 		return nil, err
 	}
-	l := &ConfigLock{paths: p, root: root, exclusive: exclusive}
+	return (&ConfigLock{paths: p, root: root, exclusive: exclusive}).acquire(ctx)
+}
+
+// LockConfigReadOnly takes the same shared flock and observes the same pending
+// intent as LockConfigContext. It permits owner-only read-only directories and
+// rejects unsafe inputs without replaying an intent or repairing permissions.
+func (p Paths) LockConfigReadOnly(ctx context.Context) (*ConfigLock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	root, err := OpenDiagnosticRoot(p.ConfigDir)
+	if err != nil {
+		return nil, err
+	}
+	return (&ConfigLock{paths: p, root: root, diagnostic: true}).acquire(ctx)
+}
+
+func (l *ConfigLock) acquire(ctx context.Context) (*ConfigLock, error) {
 	if err := l.prepare(ctx); err != nil {
 		l.Close()
 		return nil, err
@@ -277,18 +295,25 @@ func (p Paths) PrecheckStateOwner() error {
 	if config != nil {
 		defer config.Close()
 	}
-	return verifyStateOwner(p, config)
+	return verifyStateOwner(p, config, false)
 }
 
 func (l *ConfigLock) VerifyStateOwnerReadOnly() error {
-	return verifyStateOwner(l.paths, l.root)
+	return verifyStateOwner(l.paths, l.root, l.diagnostic)
 }
 
-func verifyStateOwner(p Paths, config *Root) error {
+func openBindingRoot(dir string, diagnostic bool) (*Root, error) {
+	if diagnostic {
+		return OpenDiagnosticRoot(dir)
+	}
+	return openOptionalRoot(dir, false)
+}
+
+func verifyStateOwner(p Paths, config *Root, diagnostic bool) error {
 	if _, err := readStateOwner(p, config); err != nil {
 		return err
 	}
-	state, err := openOptionalRoot(p.StateDir, false)
+	state, err := openBindingRoot(p.StateDir, diagnostic)
 	if err != nil {
 		return err
 	}
@@ -320,7 +345,7 @@ func readStateOwner(p Paths, root *Root) (stateOwner, error) {
 	if p.Root != "" || owner.Status == ownerCommitted {
 		return stateOwner{}, invalidf("config directory belongs to a different state directory")
 	}
-	other, err := openOptionalRoot(owner.StateDir, false)
+	other, err := openBindingRoot(owner.StateDir, root.diagnostic)
 	if err != nil {
 		return stateOwner{}, fmt.Errorf("%w: inspect pending state owner: %w", ErrValidation, err)
 	}
