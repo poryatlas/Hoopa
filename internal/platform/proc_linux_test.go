@@ -43,15 +43,35 @@ func testProcessIdentity(t *testing.T, pid int) ProcessIdentity {
 }
 
 func TestUnitPlatformPidfdAndDeletedExecutable(t *testing.T) {
-	exe, err := os.ReadFile("/bin/sleep")
+	// A copied multicall utility can depend on its executable path during
+	// startup. Run our own child and wait for it to be ready before unlinking.
+	const ready = "ready"
+	if os.Getenv("HOOPA_TEST_PIDFD_CHILD") == "1" {
+		fmt.Print(ready)
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	exe, err := os.ReadFile("/proc/self/exe")
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "sleep")
+	path := filepath.Join(t.TempDir(), "pidfd-child")
 	if err := os.WriteFile(path, exe, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(path, "20")
+	childCtx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+	defer stop()
+	cmd := exec.CommandContext(childCtx, path, "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "HOOPA_TEST_PIDFD_CHILD=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +79,10 @@ func TestUnitPlatformPidfdAndDeletedExecutable(t *testing.T) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
+	var msg [len(ready)]byte
+	if _, err := io.ReadFull(stdout, msg[:]); err != nil || string(msg[:]) != ready {
+		t.Fatalf("pidfd child readiness: %q, %v", msg, err)
+	}
 	id := testProcessIdentity(t, cmd.Process.Pid)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
