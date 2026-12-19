@@ -129,7 +129,7 @@ We follow **[Conventional Commits 1.0](https://www.conventionalcommits.org/)**:
 - **Go Quality Baseline** (starting from `v0.1`):
   - Module slug: `github.com/poryatlas/hoopa` (all-lowercase); keep domain packages under `internal/` rather than top-level `pkg/`.
   - Format with `gofmt` / `goimports`.
-  - Run `go vet ./...` and `go test -race ./...` before opening a PR (also enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+  - Run `go vet ./...` and `go test -race ./...` before opening a PR. Follow the [v0.2 verification guide](specs/002-metering-health-alerts/quickstart.md) for dependencies and commands. [CI](.github/workflows/ci.yml) runs Tier 1 with Bash and Zsh on every PR to `main`. It runs the full suite only when the runner has an executable `/bin/mihomo`.
   - Keep unit/integration tests deterministic and offline by default; isolate live network tests behind explicit opt-in flags/build tags.
 - **Honest Verification Evidence**:
   - Always distinguish offline unit/fixture tests from live external network or real AI agent verification in PR descriptions.
