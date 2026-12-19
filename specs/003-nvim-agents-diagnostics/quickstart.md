@@ -97,6 +97,8 @@ PY
 
 Run the [formatting, vet, offline build and focused checks](plan.md#constitution-check) and both suites below. The full Tier 1 suite also requires Python 3, `/bin/bash` and `/bin/zsh`. Provision these before starting offline work. Use temporary homes and sanitized fixtures only. Retain all [v0.2 prerequisites](../002-metering-health-alerts/quickstart.md), including the separate zero-CGO build and race-enabled tests.
 
+Run the suites in a network namespace with only loopback enabled. The socket tests must rule out other owners of both ends of a connection. An unreadable same-user process in the same namespace can make that check inconclusive. [CI](../../scripts/ci-go-test.sh) sets up the namespace and drops privileges before running Go. On Linux with unprivileged user namespaces and Bubblewrap available, start a shell from the repository root with `bwrap --unshare-net --dev-bind / / --proc /proc -- bash` and run the commands below there.
+
 ### Tier 1 — offline units, fixtures and contracts
 
 Keep the CI selector and verifier synchronized when adding groups. Match the package and exact top-level name below even when the selector uses a prefix. Each package/group pair must record at least one top-level pass. In both evidence modes require the exact 16 `internal/doctor:TestV3DoctorReport/<case>` passes from the [standalone check](#first-independent-implementation) in addition to the parent. Verify rejection of a passing parent with a missing, skipped, failed or wrong-package subtest. Fail on any unexpected skip, missing group or failed process. Run with no Mihomo dependency.

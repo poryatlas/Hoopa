@@ -19,7 +19,9 @@ jobs:
 
       - name: Check shell hook syntax & whitespace
         run: |
-          sh -n .githooks/pre-commit .githooks/commit-msg
+          for script in .githooks/pre-commit .githooks/commit-msg scripts/ci-go-test.sh; do
+            sh -n "$script"
+          done
           empty_tree=$(git hash-object -t tree /dev/null)
           git diff-tree --check "$empty_tree" HEAD
 
@@ -131,7 +133,7 @@ jobs:
           json_out=$(mktemp)
           trap 'rm -f "$json_out"' EXIT
           rc=0
-          GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -json ./... \
+          scripts/ci-go-test.sh -mod=vendor -count=1 -race -json ./... \
             -run '^(TestUnitStore|TestUnitRoute|TestUS3EnvAndRun|TestUnitCompiler|TestUnitApplyDryRun|TestUnitSub|TestUnitPolicy|TestUnitOps|TestUnitControlAPISecurity$|TestUnitHomeRedirectionAndPermissions$|TestUnitGeodata|TestContractRegression|TestAppVersionAndUsage$|TestUnitPlatformPidfdAndDeletedExecutable$|TestRunStartupLatencySC005$|TestV2UnitStore|TestV2UnitCoreWS|TestV2UnitPlatformProc|TestV2UnitSub|TestV2UnitMeter|TestV2UnitHealth|TestV2UnitNotify|TestV2ContractRegression|TestV2UnitCLIFallbackCausesMatrix$|TestV3Doctor|TestV3Contract|TestV3Agent|TestV3Startup)' >"$json_out" || rc=$?
           python3 scripts/check-test-evidence.py --mode tier1 --rc "$rc" "$json_out"
 
@@ -143,7 +145,7 @@ jobs:
             json_out=$(mktemp)
             trap 'rm -f "$json_out"' EXIT
             rc=0
-            GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -timeout=20m -json ./... >"$json_out" || rc=$?
+            scripts/ci-go-test.sh -mod=vendor -count=1 -race -timeout=20m -json ./... >"$json_out" || rc=$?
             python3 scripts/check-test-evidence.py --mode full --rc "$rc" "$json_out"
           else
             echo '/bin/mihomo is absent or not executable on this runner. Tier 2 was not executed. Tier 3 (live external network / real webhooks, HOOPA_LIVE_TESTS=1) unexecuted.'
