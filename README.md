@@ -21,7 +21,7 @@
 
 ---
 
-> **Project status** — Hoopa implements the Linux `v0.2` feature set. A single Go binary provides the CLI, user daemon, and authenticated loopback Control API. In addition to managing routes, you can now track usage, estimate subscription quotas, check health, and receive alerts.
+> **Project status** — This branch includes the Linux `v0.2` feature set and the unreleased v0.3 M1 diagnostics and launch profiles. A single Go binary provides the CLI, user daemon, and authenticated loopback Control API. In addition to managing routes, you can now track usage, estimate subscription quotas, check health, and receive alerts.
 
 ## Why Hoopa?
 
@@ -46,7 +46,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 
 The CLI reports `0.2.0`. The configuration schema, compiler, and Control API remain at `v1`.
 
-The [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) covers core setup and testing. The [v0.2 quickstart](specs/002-metering-health-alerts/quickstart.md) gives the exact test commands, evidence checks, and end-to-end scenarios.
+The [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) covers core setup and testing. The [v0.2 quickstart](specs/002-metering-health-alerts/quickstart.md) covers metering and alerts. Use the [M1 validation guide](specs/003-nvim-agents-diagnostics/quickstart.md) for this branch's test commands and evidence checks.
 
 Tier 1 requires `/bin/bash` and `/bin/zsh` for native shell tests. It also tests `fish` and PowerShell (`pwsh`) when available on `PATH`. The race detector needs CGO and a C compiler. The evidence checker uses Python 3.
 
@@ -54,7 +54,7 @@ Tier 1 requires `/bin/bash` and `/bin/zsh` for native shell tests. It also tests
 | --- | --- |
 | **1 — Offline unit and contract tests** | Requires no Mihomo binary. Validate the Go test results with `scripts/check-test-evidence.py --mode tier1`. |
 | **2 — Local integration tests** | Uses an isolated setup with official, unmodified `/bin/mihomo` (`v1.19.9+`) and local fixtures. Validate the combined Tier 1 and Tier 2 results with `scripts/check-test-evidence.py --mode full`. |
-| **3 — Live external verification** | Opt-in manual verification outside offline CI using the external network, real subscription URLs, or real DingTalk or Feishu webhooks. This repository currently has no automated Go test target wired to `HOOPA_LIVE_TESTS=1`. [`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) explicitly reports Tier 3 as unexecuted. |
+| **3 — Live external verification** | Opt-in manual verification outside offline CI using real clients, external services, real subscription URLs, or live DingTalk or Feishu webhooks. This repository currently has no automated Go test target wired to `HOOPA_LIVE_TESTS=1`. [`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) explicitly reports Tier 3 as unexecuted. |
 
 ## Route and session management
 
@@ -110,6 +110,29 @@ last known good snapshot when available.
 URLs in `core.geodata_sources` before running `hoopa core geodata download`
 to refresh the cache for a future apply.
 
+## Launch profiles and diagnostics (v0.3 M1)
+
+Save one command per logical route. Hoopa resolves the current endpoint on each launch, even after a port change or rollback. Only the child receives the new proxy environment.
+
+```sh
+hoopa run domestic --target generic -- /bin/true
+hoopa env show domestic --target t3-acp --launch --json
+hoopa doctor
+hoopa doctor --route domestic --target cursor --offline --json
+```
+
+Choose `generic` (default), `cursor`, `t3-acp`, `pi`, `codex`, or `claude`. Supply the executable and its arguments after `--`. For ACP, decode the JSON string in `data.snippet` and replace the last placeholder with the agent's argument array. Use a single launch with `cursor` or `pi` for those agents over ACP. An explicit home or `HOOPA_HOME` is captured at export. Under XDG, replay with the same XDG directories and no home override. Ordinary static environment snippets capture the current settings. Start a fresh agent session to avoid reusing an older proxy.
+
+Bare `doctor` checks route eligibility, local listener reachability and subscription health without sending an external probe. It uses the live daemon when available. `--offline` reads local evidence with no network access or writes. Historical signals carry their observation time. A successful listener check alone leaves **client path unknown**.
+
+| Explicit action on one `--route` | What the result means |
+| --- | --- |
+| `--probe <echo-url>` | One GET through the route reports that request's exit IP and optional region. Supply your own HTTPS service or a loopback HTTP fixture. |
+| `--observe <host:port> -- <command> [args...]` | A live managed route can verify one TCP connection from the foreground child. Short requests and missing evidence may stay unknown. |
+| `--self-check -- <adapter> [args...]` | A trusted adapter can run **twice**. The second run uses a reserved, closed proxy port. A fresh reply indicates bypass risk. This can incur provider costs or send a request outside the intended route. |
+
+Use only a repeatable, noninteractive [adapter implementing the challenge protocol](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#self-check-adapter). The default total timeout is 10 seconds (`--timeout 1s` to `60s`). Ctrl+C cancels diagnosis with exit 130. For JSON, read both the [exit code](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#doctor-output-and-exits) and the report. A completed report may have `ok:true` with exit 1 for a finding or 6 for an unavailable named route.
+
 ## v0.2 metering, health, and alerts
 
 If you already use `v0.1`, start the new daemon with your existing configuration. It records usage and events locally by default. These commands show this week's usage by route, quota estimates, health, and recent events without triggering a subscription refresh.
@@ -121,7 +144,7 @@ hoopa health status
 hoopa events list
 ```
 
-Inspect an alert with `hoopa events show <event-id> --json`. Use its `diagnostic_command` to investigate in v0.2. The `doctor_command` field points to the planned v0.3 command.
+Inspect an alert with `hoopa events show <event-id> --json`. Its `diagnostic_command` still narrows the investigation. On this branch you can also run the existing `doctor_command` (`hoopa doctor`) in the same home.
 
 ### CLI
 

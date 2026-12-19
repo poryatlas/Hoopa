@@ -21,7 +21,7 @@
 
 ---
 
-> **项目状态** — Hoopa 已实现 Linux `v0.2` 的功能。单个 Go 可执行文件 `hoopa` 提供 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理路由，还可以统计用量、估算订阅配额、检查健康状态并接收告警。
+> **项目状态** — 本分支包含 Linux `v0.2` 的功能，以及尚未发布的 v0.3 M1 诊断和启动配置。单个 Go 可执行文件 `hoopa` 提供 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理路由，还可以统计用量、估算订阅配额、检查健康状态并接收告警。
 
 ## 为什么做 Hoopa？
 
@@ -46,7 +46,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 
 CLI 版本为 `0.2.0`。配置格式、编译器和 Control API 均沿用 `v1`。
 
-[v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)提供完整的测试命令、验证脚本用法和端到端场景。
+[v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)介绍计量和告警。本分支的测试命令和证据检查见 [M1 验证指南](specs/003-nvim-agents-diagnostics/quickstart.md)。
 
 Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试。如果在 `PATH` 中找到 `fish` 或 PowerShell（`pwsh`），也会运行对应的原生测试。竞态检测需要启用 CGO 并安装 C 编译器，测试结果校验脚本需要 Python 3。
 
@@ -54,7 +54,7 @@ Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试。如果在 `
 | --- | --- |
 | **Tier 1 — 离线单元与契约测试** | 无需 Mihomo 二进制文件。使用 `scripts/check-test-evidence.py --mode tier1` 校验 Go 测试结果。 |
 | **Tier 2 — 本地集成测试** | 在隔离环境中使用未经修改的官方 `/bin/mihomo`（`v1.19.9+`）和本地测试夹具。使用 `scripts/check-test-evidence.py --mode full` 校验 Tier 1 和 Tier 2 的完整结果。 |
-| **Tier 3 — 外部实网验证** | 在离线 CI 之外按需手动验证，使用外部网络、真实订阅 URL 或真实的钉钉、飞书 Webhook。当前仓库没有由 `HOOPA_LIVE_TESTS=1` 启用的自动化 Go 测试目标。[`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) 会明确将 Tier 3 报告为未执行。 |
+| **Tier 3 — 外部实网验证** | 在离线 CI 之外按需手动验证，使用真实客户端、外部服务、真实订阅 URL 或真实的钉钉、飞书 Webhook。当前仓库没有由 `HOOPA_LIVE_TESTS=1` 启用的自动化 Go 测试目标。[`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) 会明确将 Tier 3 报告为未执行。 |
 
 ## 路由与终端会话管理
 
@@ -106,6 +106,29 @@ hoopa -- run domestic -- /bin/true
 守护进程离线时仍可运行 `hoopa core geodata check`。在 `core.geodata_sources`
 配置来源 URL 后，可用 `hoopa core geodata download` 更新缓存，供后续 `apply` 使用。
 
+## 启动配置与分层诊断（v0.3 M1）
+
+为逻辑路由保存一次启动命令即可。每次启动时 Hoopa 会重新解析当前入口，端口变更或回滚后仍可沿用原命令。新的代理环境仅对本次子进程生效。
+
+```sh
+hoopa run domestic --target generic -- /bin/true
+hoopa env show domestic --target t3-acp --launch --json
+hoopa doctor
+hoopa doctor --route domestic --target cursor --offline --json
+```
+
+支持 `generic`（默认）、`cursor`、`t3-acp`、`pi`、`codex` 和 `claude`。在 `--` 后逐项传入可执行文件和参数。配置 ACP 时，将 `data.snippet` 字符串解析为 JSON，把最后一个占位符替换成 Agent 的命令和各个参数。通过 ACP 启动 Cursor 或 Pi 时，直接选对应的 `cursor` 或 `pi`，无需嵌套启动。导出时会固定显式指定的工作目录或 `HOOPA_HOME`。使用 XDG 时，重放命令需沿用相同的 XDG 目录，并保持 `HOOPA_HOME` 未设置。普通静态环境片段记录导出时的设置。建议开启新会话，避免常驻进程继续使用旧代理。
+
+直接运行 `doctor` 会检查路由是否可用、本机入口是否可达以及订阅健康状态，不会发起外部探测。守护进程可用时读取实时数据。`--offline` 只读取本地证据，不联网、不写入，历史信号会标注观测时间。仅确认入口可达时，报告仍显示 **client path unknown**（客户端路径未知）。
+
+| 单条 `--route` 上的显式操作 | 结果含义 |
+| --- | --- |
+| `--probe <echo-url>` | 经指定路由发送一次 GET，报告这次请求的出口 IP 和可选地区。需自行提供 HTTPS 服务或本机回环 HTTP 夹具。 |
+| `--observe <host:port> -- <command> [args...]` | 配合在线守护进程和托管路由，可验证前台子进程的一条 TCP 连接。请求过短或证据不足时仍可能显示未知。 |
+| `--self-check -- <adapter> [args...]` | 受信任的适配器最多执行**两次**。第二次使用保留但不监听的代理端口，若仍获得新响应则提示绕过风险。测试可能产生服务商费用，也可能经预期路由之外的路径发出请求。 |
+
+自检仅适用于可重复、非交互并[实现挑战应答协议的适配器](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#self-check-adapter)。命令总时限默认为 10 秒，`--timeout` 可设为 `1s` 至 `60s`。Ctrl+C 取消诊断时退出码为 130。处理 JSON 时请同时读取[退出码](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#doctor-output-and-exits)和报告。完整报告即使是 `ok:true`，也可能因发现问题退出 1，或因指定路由不可用退出 6。
+
 ## v0.2 用量计量、订阅健康与告警
 
 从 `v0.1` 升级时，可直接沿用原有配置启动新版守护进程。它默认在本机记录用量和事件。以下命令可按路由查看本周用量，并查询配额、健康状态和事件，不会触发订阅刷新。
@@ -117,7 +140,7 @@ hoopa health status
 hoopa events list
 ```
 
-用 `hoopa events show <event-id> --json` 查看告警详情。v0.2 可运行其中的 `diagnostic_command` 排查问题，`doctor_command` 指向计划在 v0.3 实现的命令。
+用 `hoopa events show <event-id> --json` 查看告警详情。仍可用 `diagnostic_command` 缩小排查范围。本分支也支持在同一个 Hoopa 工作目录运行原有 `doctor_command` 字段指向的 `hoopa doctor`。
 
 ### CLI
 
