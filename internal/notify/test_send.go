@@ -103,6 +103,12 @@ func testSendRouteUnavailable() error {
 func awaitTestSendClaim(ctx context.Context, s *meter.Store, target FrozenTarget, channelName string, clock func() time.Time) (*DeliveryClaim, error) {
 	for {
 		claim, err := claimTestSend(ctx, s, target, channelName, clock)
+		// Cancellation during a poll can surface as SQLite's SQLITE_INTERRUPT.
+		// Preserve the same result as cancellation between polls. A committed
+		// claim must still go through completion.
+		if claim == nil && err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil || claim != nil {
 			return claim, err
 		}
