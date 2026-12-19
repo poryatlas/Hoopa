@@ -291,12 +291,27 @@ func TaintAlive(id route.CoreIdentity) (bool, error) {
 
 type LocalCoreLiveness struct {
 	State *store.Root
+	ctx   context.Context
 }
 
 var _ route.LocalCoreLiveness = LocalCoreLiveness{}
 
+// WithContext scopes a copy to a single resolution without changing other
+// users of this liveness reader or the route.LocalCoreLiveness interface.
+func (l LocalCoreLiveness) WithContext(ctx context.Context) route.LocalCoreLiveness {
+	l.ctx = ctx
+	return l
+}
+
 // OwnsListener verifies the published PID, executable and exact TCP listener.
 func (l LocalCoreLiveness) OwnsListener(host string, port uint16) (bool, error) {
+	ctx := l.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	id := ProcessIdentity{UID: -1}
 	if err := l.State.ReadJSON("core.json", &id); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -308,7 +323,7 @@ func (l LocalCoreLiveness) OwnsListener(host string, port uint16) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	return VerifyTCPListener(id, netip.AddrPortFrom(addr, port))
+	return VerifyTCPListenerContext(ctx, id, netip.AddrPortFrom(addr, port))
 }
 
 func VerifyTCPListener(id ProcessIdentity, endpoint netip.AddrPort) (bool, error) {
