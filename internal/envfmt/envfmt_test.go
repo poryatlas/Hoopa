@@ -90,17 +90,15 @@ func TestUS3EnvAndRunInitGoldens(t *testing.T) {
 						t.Errorf("set LASTEXITCODE before WriteError: %q", line)
 					}
 				}
-				if strings.Contains(wrapper, "[CmdletBinding()]") {
-					t.Error("PowerShell hoopa wrapper must stay a simple function so literal -- reaches hoopa run")
-				}
-				for _, part := range []string{"$rawArgs = @($args)", "-ErrorAction SilentlyContinue -ErrorVariable hoopaFailure",
-					"Write-Error -ErrorAction Continue -ErrorRecord $hoopaFailure[0]", "& ", "@rawArgs"} {
+				for _, part := range []string{"[Parameter(ValueFromRemainingArguments)]", "-ErrorAction SilentlyContinue -ErrorVariable hoopaFailure",
+					"$PSCmdlet.WriteError($hoopaFailure[0])", "& ", "@rawArgs"} {
 					if !strings.Contains(wrapper, part) {
 						t.Errorf("PowerShell wrapper is missing %q", part)
 					}
 				}
-				if strings.Contains(wrapper, "$global:LASTEXITCODE =") {
-					t.Error("PowerShell wrapper rewrites the command's exit code")
+				if strings.Count(wrapper, "$global:LASTEXITCODE =") != 1 ||
+					!strings.Contains(wrapper, "$global:LASTEXITCODE = 2") {
+					t.Error("only an argument binding error should set the wrapper exit code")
 				}
 			}
 			xdg, _ := Init(tc.shell, Invocation{Executable: pin.Executable})

@@ -154,7 +154,9 @@ function global:hoopa-env {
 }
 
 function global:hoopa {
-    $rawArgs = @($args)
+    [CmdletBinding(PositionalBinding=$false)]
+    param([Parameter(ValueFromRemainingArguments)] [object[]] $rawArgs = @())
+
     $offset = 0
     $json = $false
     $pinnedHome = @HOME@
@@ -180,8 +182,17 @@ function global:hoopa {
         }
         hoopa-env -Arguments $forward -ErrorAction SilentlyContinue -ErrorVariable hoopaFailure
         if ($hoopaFailure.Count -gt 0) {
-            Write-Error -ErrorAction Continue -ErrorRecord $hoopaFailure[0]
+            # Write-Error alone leaves a wrapper's caller with $? = $true.
+            $ErrorActionPreference = 'Continue'
+            $PSCmdlet.WriteError($hoopaFailure[0])
         }
+    } elseif ($rawArgs -ccontains '--' -and ($PSBoundParameters.Keys -ne 'rawArgs')) {
+        # Never run a child after PowerShell has consumed one of its flags.
+        $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = 2
+        $PSCmdlet.WriteError([System.Management.Automation.ErrorRecord]::new(
+            [System.ArgumentException]::new('PowerShell bound a command option. Use hoopa -- run <route> -- <command> [args...] to forward all arguments.'),
+            'HoopaRunArguments', 'InvalidArgument', $null))
     } else {
         & @HOOPA@ @rawArgs
     }
