@@ -1501,6 +1501,13 @@ hoopa env status > "$env:HOOPA_TEST_DIR/active-plain"
 hoopa --home $env:HOOPA_TEST_PINNED_HOME --json env status > "$env:HOOPA_TEST_DIR/active-a"
 & $env:HOOPA_TEST_SHELL -NoProfile -NonInteractive -File $env:HOOPA_TEST_CHILD_SCRIPT
 if ($LASTEXITCODE -ne 0) { throw 'Child shell failed' }
+# The first -- ends PowerShell parameter binding. The second is Hoopa's separator.
+hoopa -- run b -- /bin/sh -c 'test "$HOOPA_ROUTE" = b && test "$#" = 3 && test "$1" = "--json" && test "$2" = "a b" && test "$3" = "-v"' sh --json 'a b' -v
+if ($LASTEXITCODE -ne 0 -or $env:HOOPA_ROUTE -cne 'a') { throw 'Run changed argv or the parent route' }
+hoopa run b '--' /bin/sh -c 'exit 17'
+if ($LASTEXITCODE -ne 17) { throw 'Run lost the child exit code' }
+hoopa run b '--' /bin/true -v 2>$null
+if ($? -or $LASTEXITCODE -ne 2) { throw 'Run silently dropped an option bound by PowerShell' }
 hoopa env switch b
 if ($LASTEXITCODE -ne 0) { throw 'Switch failed' }
 $continued = $false
