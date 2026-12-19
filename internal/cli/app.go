@@ -32,6 +32,7 @@ type Invocation struct {
 	Stderr io.Writer
 
 	signalContext context.Context
+	doctorHome    string
 }
 
 // Command receives the remaining arguments, including any literal -- boundary.
@@ -88,15 +89,19 @@ func (a App) Run(args []string) int {
 	if command == nil {
 		return a.report(globals.json, a.usageError("unknown command or flag"))
 	}
-	paths, err := store.ResolvePaths(globals.home)
-	if err != nil {
-		return a.report(globals.json, err)
-	}
-	inv := Invocation{
-		Paths: paths, JSON: globals.json, Stdin: a.Stdin, Stdout: a.Stdout, Stderr: a.Stderr,
+	inv := Invocation{JSON: globals.json, Stdin: a.Stdin, Stdout: a.Stdout, Stderr: a.Stderr}
+	if rest[0] == "doctor" && a.Commands["doctor"] == nil {
+		// Reject malformed actions before opening the workspace and include
+		// home validation in the command deadline.
+		inv.doctorHome = globals.home
+	} else {
+		inv.Paths, err = store.ResolvePaths(globals.home)
+		if err != nil {
+			return a.report(globals.json, err)
+		}
 	}
 	switch rest[0] {
-	case "usage", "quota", "health", "events", "notify":
+	case "usage", "quota", "health", "events", "notify", "doctor":
 		ctx, stop := WithSignalContext(context.Background())
 		defer stop()
 		inv.signalContext = ctx
@@ -155,6 +160,8 @@ func (a App) command(name string) Command {
 		return a.policyCommand
 	case "env":
 		return a.envCommand
+	case "doctor":
+		return a.doctorCommand
 	case "run":
 		return a.runCommand
 	case "daemon":
@@ -322,6 +329,8 @@ func helpSynopsis(command []string) string {
 			return "hoopa env status [--json]"
 		}
 		return envUsage
+	case "doctor":
+		return doctorUsage
 	case "run":
 		return runUsage
 	case "daemon":
@@ -389,7 +398,7 @@ func helpSynopsis(command []string) string {
 
 func (a App) usage() string {
 	commands := []string{"help", "version", "route", "sub", "policy", "env", "run", "daemon", "status", "apply", "rollback", "select",
-		"groups", "nodes", "delay", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify"}
+		"groups", "nodes", "delay", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "doctor"}
 	for name := range a.Commands {
 		if !slices.Contains(commands, name) {
 			commands = append(commands, name)
