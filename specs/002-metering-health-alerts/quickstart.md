@@ -1,6 +1,8 @@
 # Quickstart & Validation Guide: Hoopa v0.2
 
-**Feature**: `002-metering-health-alerts` | **Prerequisite**: `v0.1` green baseline + official `/bin/mihomo` (`v1.19.9+`) for Tier 2 tests
+**Feature**: `002-metering-health-alerts` | **Platform**: Linux
+
+Install Go 1.24+, a C compiler for the race detector, Python 3, `/bin/bash`, and `/bin/zsh` before running the offline checks. Native shell tests also exercise Fish and PowerShell when `fish` and `pwsh` are on `PATH`. Only Tier 2 requires official, unmodified `/bin/mihomo` (`v1.19.9+`).
 
 All default verification commands below run **100% offline** using isolated temporary `--home` directories, dynamically allocated loopback ports, local mock HTTP/webhook servers, and local `/bin/mihomo`. No real subscription URLs, real DingTalk/Feishu tokens, or live external internet access are required.
 
@@ -22,7 +24,7 @@ fmt_out=$(gofmt -l cmd internal) && test -z "$fmt_out" \
   && {
        set +e
        GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -json ./... \
-         -run '^(TestUnitStore|TestUnitRoute|TestUS3EnvAndRun|TestUnitCompiler|TestUnitApplyDryRun|TestUnitSub|TestUnitPolicy|TestUnitOps|TestUnitControlAPISecurity$|TestUnitHomeRedirectionAndPermissions$|TestUnitGeodata|TestContractRegression|TestRunStartupLatencySC005$|TestV2UnitStore|TestV2UnitCoreWS|TestV2UnitPlatformProc|TestV2UnitSub|TestV2UnitMeter|TestV2UnitHealth|TestV2UnitNotify|TestV2ContractRegression)' >"$json_out"
+         -run '^(TestUnitStore|TestUnitRoute|TestUS3EnvAndRun|TestUnitCompiler|TestUnitApplyDryRun|TestUnitSub|TestUnitPolicy|TestUnitOps|TestUnitControlAPISecurity$|TestUnitHomeRedirectionAndPermissions$|TestUnitGeodata|TestContractRegression|TestAppVersionAndUsage$|TestUnitPlatformPidfdAndDeletedExecutable$|TestRunStartupLatencySC005$|TestV2UnitStore|TestV2UnitCoreWS|TestV2UnitPlatformProc|TestV2UnitSub|TestV2UnitMeter|TestV2UnitHealth|TestV2UnitNotify|TestV2ContractRegression)' >"$json_out"
        rc=$?
        set -e
        python3 scripts/check-test-evidence.py --mode tier1 --rc "$rc" "$json_out"
@@ -31,22 +33,22 @@ fmt_out=$(gofmt -l cmd internal) && test -z "$fmt_out" \
 
 ### 1B. Full Offline Tier 1 + Local `/bin/mihomo` Tier 2 Verification Suite
 ```bash
-# Separate race test run (race detector requires CGO on Linux) covering ALL v0.1 + v0.2 Tier 1 & Tier 2 groups
+# Allow 20 minutes per package for the serial daemon integration scenarios under -race.
 json_out=$(mktemp)
 trap 'rm -f "$json_out"' EXIT
 /bin/mihomo -v \
   && {
        set +e
-       GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -json ./... >"$json_out"
+       GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -timeout=20m -json ./... >"$json_out"
        rc=$?
        set -e
        python3 scripts/check-test-evidence.py --mode full --rc "$rc" "$json_out"
      }
 ```
 
-- **Strictly non-overlapping Tier 1 groups (zero Mihomo binary required)**: all 13 `v0.1` CI Tier 1 selectors plus 8 new `v0.2` Tier 1 groups (`TestV2UnitStore*`, `TestV2UnitCoreWS*`, `TestV2UnitPlatformProc*`, `TestV2UnitSub*`, `TestV2UnitMeter*`, `TestV2UnitHealth*`, `TestV2UnitNotify*`, `TestV2ContractRegression*`). Both §1A and `.github/workflows/ci.yml` invoke shared `scripts/check-test-evidence.py`, which preserves the `go test` exit status, requires a top-level `pass` for every expected `(Package, group)` pair (specifically asserting `TestContractRegression*` and `TestV2ContractRegression*` pass in **both** `internal/daemon` and `internal/cli`, plus `internal/compiler`, `TestUnitControlAPISecurity`, and `TestRunStartupLatencySC005`), and rejects any unexpected skips.
+- **Tier 1 (no Mihomo binary required)** covers the v0.1 and v0.2 unit and contract groups, CLI version metadata (`TestAppVersionAndUsage`), and Linux process identity after unlink (`TestUnitPlatformPidfdAndDeletedExecutable`). Both §1A and CI use `scripts/check-test-evidence.py` to preserve the Go exit status, require a top-level pass for each listed package and group, and reject unexpected skips.
 - **Tier 2 groups (isolated local `/bin/mihomo`)**: all 7 `v0.1` Tier 2 groups plus new `v0.2` Tier 2 groups (`TestV2US1MeteringMihomo*`, `TestV2US2QuotaLifecycle*`, `TestV2US3HealthAndOutageMihomo*`, `TestV2US5NotifyDelivery*`).
-- **Tier 3 (live external network / real DingTalk or Feishu webhook)**: disabled by default (`HOOPA_LIVE_TESTS=1`); report as unverified unless explicitly executed.
+- **Tier 3 (live external network or real webhooks)** requires separate manual verification. No automated Go tests use `HOOPA_LIVE_TESTS=1`. Report this tier as unverified unless explicitly executed.
 
 ---
 

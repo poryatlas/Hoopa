@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections import Counter
@@ -28,6 +29,8 @@ TIER1 = (
     ("internal/daemon", "TestContractRegression*"),
     ("internal/cli", "TestContractRegression*"),
     ("internal/store", "TestContractRegression*"),
+    ("internal/cli", "TestAppVersionAndUsage"),
+    ("internal/platform", "TestUnitPlatformPidfdAndDeletedExecutable"),
     ("internal/cli", "TestRunStartupLatencySC005"),
     ("internal/store", "TestV2UnitStore*"),
     ("internal/core", "TestV2UnitCoreWS*"),
@@ -72,6 +75,16 @@ VALID_ACTIONS = frozenset(
 )
 
 
+def report_error(message):
+    # Make the failing test names visible in the public job summary without
+    # publishing test output, environment variables, or the raw JSON file.
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error::{escaped}", file=sys.stderr)
+    else:
+        print(f"ERROR: {message}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", required=True, choices=("tier1", "full"))
@@ -100,7 +113,7 @@ def main():
         evidence = args.json_path.open("rb")
     except OSError as error:
         for message in errors + [str(error)]:
-            print(f"ERROR: {message}", file=sys.stderr)
+            report_error(message)
         return failure_status
 
     with evidence:
@@ -173,7 +186,7 @@ def main():
             errors.append(f"required test group had skips: {label} ({skips[label]})")
     if errors:
         for message in errors:
-            print(f"ERROR: {message}", file=sys.stderr)
+            report_error(message)
         return failure_status
 
     if args.mode == "tier1":

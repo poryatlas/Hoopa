@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check shell hook syntax & whitespace
         run: |
@@ -98,7 +98,7 @@ jobs:
 
       - name: Set up Go
         if: hashFiles('go.mod') != ''
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -115,6 +115,16 @@ jobs:
           empty_cache=$(mktemp -d)
           GOTOOLCHAIN=local GOPROXY=off GOMODCACHE="$empty_cache" CGO_ENABLED=0 go build -mod=vendor -o "$tmp_bin" ./cmd/hoopa
 
+      - name: Prepare required shells for native session tests
+        if: hashFiles('go.mod') != ''
+        run: |
+          if [ ! -x /bin/zsh ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zsh
+          fi
+          /bin/bash --version
+          /bin/zsh --version
+
       - name: Go test (Tier 1 standalone)
         if: hashFiles('go.mod') != ''
         run: |
@@ -122,7 +132,7 @@ jobs:
           trap 'rm -f "$json_out"' EXIT
           rc=0
           GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -json ./... \
-            -run '^(TestUnitStore|TestUnitRoute|TestUS3EnvAndRun|TestUnitCompiler|TestUnitApplyDryRun|TestUnitSub|TestUnitPolicy|TestUnitOps|TestUnitControlAPISecurity$|TestUnitHomeRedirectionAndPermissions$|TestUnitGeodata|TestContractRegression|TestRunStartupLatencySC005$|TestV2UnitStore|TestV2UnitCoreWS|TestV2UnitPlatformProc|TestV2UnitSub|TestV2UnitMeter|TestV2UnitHealth|TestV2UnitNotify|TestV2ContractRegression)' >"$json_out" || rc=$?
+            -run '^(TestUnitStore|TestUnitRoute|TestUS3EnvAndRun|TestUnitCompiler|TestUnitApplyDryRun|TestUnitSub|TestUnitPolicy|TestUnitOps|TestUnitControlAPISecurity$|TestUnitHomeRedirectionAndPermissions$|TestUnitGeodata|TestContractRegression|TestAppVersionAndUsage$|TestUnitPlatformPidfdAndDeletedExecutable$|TestRunStartupLatencySC005$|TestV2UnitStore|TestV2UnitCoreWS|TestV2UnitPlatformProc|TestV2UnitSub|TestV2UnitMeter|TestV2UnitHealth|TestV2UnitNotify|TestV2ContractRegression)' >"$json_out" || rc=$?
           python3 scripts/check-test-evidence.py --mode tier1 --rc "$rc" "$json_out"
 
       - name: Go test (Full Tier 1 + Tier 2 with /bin/mihomo)
@@ -133,7 +143,7 @@ jobs:
             json_out=$(mktemp)
             trap 'rm -f "$json_out"' EXIT
             rc=0
-            GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -json ./... >"$json_out" || rc=$?
+            GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -timeout=20m -json ./... >"$json_out" || rc=$?
             python3 scripts/check-test-evidence.py --mode full --rc "$rc" "$json_out"
           else
             echo '/bin/mihomo is absent or not executable on this runner. Tier 2 was not executed. Tier 3 (live external network / real webhooks, HOOPA_LIVE_TESTS=1) unexecuted.'
