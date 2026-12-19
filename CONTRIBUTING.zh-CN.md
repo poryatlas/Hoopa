@@ -129,7 +129,7 @@ Hoopa 涉及代理配置、订阅链接与告警通知，**仓库洁净度同时
 - **Go 代码基线**（自 `v0.1` 启动）：
   - 模块路径统一全小写 `github.com/poryatlas/hoopa`，内部领域包收敛于 `internal/`，不建顶层 `pkg/`；
   - 使用 `gofmt` / `goimports` 保持格式统一；
-  - 提 PR 前本地通过 `go vet ./...` 与 `go test -race ./...`（远端由 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 自动兜底）；
+  - 提 PR 前本地通过 `go vet ./...` 与 `go test -race ./...`，依赖和命令见 [v0.2 验证指南](specs/002-metering-health-alerts/quickstart.md)。[CI](.github/workflows/ci.yml) 对每个目标为 `main` 的 PR 运行包含 Bash 和 Zsh 的 Tier 1 测试。仅当运行环境中有可执行的 `/bin/mihomo` 时，CI 才运行完整套件。
   - 默认测试必须离线可复现，涉及外网或真实 Agent 的测试通过显式开关/tag 隔离。
 - **验证证据诚实标注**：
   - 在 PR 说明中明确区分离线单元测试与真实外网/真实客户端实测结果，不夸大验证覆盖范围。

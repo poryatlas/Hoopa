@@ -21,7 +21,7 @@
 
 ---
 
-> **项目状态** — Linux `v0.1` 核心控制面已实现。单个 Go 可执行文件 `hoopa` 提供 CLI、用户级守护进程和带鉴权的回环 Control API。`v0.2` 的用量计量、订阅健康和告警功能正在开发中。
+> **项目状态** — Hoopa 已实现 Linux `v0.2` 的功能。单个 Go 可执行文件 `hoopa` 提供 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理路由，还可以统计用量、估算订阅配额、检查健康状态并接收告警。
 
 ## 为什么做 Hoopa？
 
@@ -41,9 +41,14 @@ Hoopa 旨在补齐这一空白，核心特征包括：
 
 ```sh
 GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa ./cmd/hoopa
+./bin/hoopa --version
 ```
 
+CLI 版本为 `0.2.0`。配置格式、编译器和 Control API 均沿用 `v1`。
+
 [v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)提供完整的测试命令、验证脚本用法和端到端场景。
+
+Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试。如果在 `PATH` 中找到 `fish` 或 PowerShell（`pwsh`），也会运行对应的原生测试。竞态检测需要启用 CGO 并安装 C 编译器，测试结果校验脚本需要 Python 3。
 
 | 层级 | 验证范围 |
 | --- | --- |
@@ -51,7 +56,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 | **Tier 2 — 本地集成测试** | 在隔离环境中使用未经修改的官方 `/bin/mihomo`（`v1.19.9+`）和本地测试夹具。使用 `scripts/check-test-evidence.py --mode full` 校验 Tier 1 和 Tier 2 的完整结果。 |
 | **Tier 3 — 外部实网验证** | 在离线 CI 之外按需手动验证，使用外部网络、真实订阅 URL 或真实的钉钉、飞书 Webhook。当前仓库没有由 `HOOPA_LIVE_TESTS=1` 启用的自动化 Go 测试目标。[`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) 会明确将 Tier 3 报告为未执行。 |
 
-## v0.1 已实现的 CLI 工作流
+## 路由与终端会话管理
 
 将 `hoopa` 加入 PATH。若已有 HTTP 代理监听 28080 端口，可配置外部路由并在 Bash 中使用。
 
@@ -67,6 +72,13 @@ hoopa run domestic -- /bin/true
 ```
 
 注册另一条路由后，可用 `hoopa-env switch <route>` 切换当前终端会话的路由。
+
+PowerShell 用户升级后请重新加载 Shell 集成。需要向子命令传递 `-v` 等选项的脚本请使用 `hoopa -- run`。第一个 `--` 结束 PowerShell 的参数绑定。如果旧写法 `hoopa run domestic '--' …` 中的子命令选项被 PowerShell 截获，包装函数会拒绝执行，避免丢失参数。
+
+```powershell
+Invoke-Expression ((hoopa env init pwsh) -join [Environment]::NewLine)
+hoopa -- run domestic -- /bin/true
+```
 
 使用 `hoopa sub add primary --file ./primary.yaml` 注册本地订阅，或通过
 `--url-file` 读取保存 URL 的 `0600` 私有文件。`hoopa sub update --all`
@@ -95,6 +107,17 @@ hoopa run domestic -- /bin/true
 配置来源 URL 后，可用 `hoopa core geodata download` 更新缓存，供后续 `apply` 使用。
 
 ## v0.2 用量计量、订阅健康与告警
+
+从 `v0.1` 升级时，可直接沿用原有配置启动新版守护进程。它默认在本机记录用量和事件。以下命令可按路由查看本周用量，并查询配额、健康状态和事件，不会触发订阅刷新。
+
+```sh
+hoopa usage by-route --window week
+hoopa quota list
+hoopa health status
+hoopa events list
+```
+
+用 `hoopa events show <event-id> --json` 查看告警详情。v0.2 可运行其中的 `diagnostic_command` 排查问题，`doctor_command` 指向计划在 v0.3 实现的命令。
 
 ### CLI
 
@@ -129,7 +152,7 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
 - **配额**估算分别展示服务商报告的用量和 `raw_local_delta_bytes`。共享状态未知（默认）或显式使用 `hoopa sub add --shared true` 声明多设备共享时，均报告 `local_delta_is_lower_bound: true`。使用 `--shared false` 声明仅单设备使用。
 - **健康**报告分别展示套餐配额、订阅刷新健康和实时节点可用性。缺少有效探测证据时，节点可用性显示 `unknown`，原因为 `no_probe_evidence`。刷新失败时保留最近一次有效的订阅缓存。
 
-## v0.1 架构总览
+## 架构总览
 
 ```text
   [上游代理源]     多份 Mihomo 订阅缓存  +  已有外部本地代理
@@ -144,6 +167,7 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
         │
         ▼
   [Hoopa 控制面]   Go 单二进制：CLI · 用户级守护进程 · 本地 Control API
+                   SQLite 计量 · 健康检查 · 事件历史 · 告警通知
         │
         ▼
   [客户端]         终端 Shell env · 包装命令 · JSON / NDJSON 消费端
@@ -153,7 +177,6 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
 
 | 版本 | 阶段重点 |
 | --- | --- |
-| **[v0.2](docs/ROADMAP.zh-CN.md#v02--精准用量计量订阅健康与主动告警)** | 基于内核累计字节差值的 SQLite 持久化计量、远端快照 + 本机增量配额估算、订阅有效性监控、防误报全灭检测与钉钉/Webhook 通知。 |
 | **[v0.3](docs/ROADMAP.zh-CN.md#v03--hoopa-ringnvim多-agent-接入与深度诊断)** | **`hoopa-ring.nvim`** Neovim 路由控制插件、Cursor CLI / T3 Local ACP / Pi / Codex 规范接入、分层 `doctor` 与跨路由模型/流式 `diff`。 |
 | **[v1.0](docs/ROADMAP.zh-CN.md#v10--跨平台完整体工作站护栏与平滑迁移)** | macOS & Windows 跨平台支持、工作站护栏（大下载审计、定时工作时段启停、安全空闲提醒/护栏）以及从既有 Mihomo 配置/脚本的平滑导入与迁移。 |
 | **[Future](docs/ROADMAP.zh-CN.md#future--按需扩展的可插拔前端)** | 视无 Neovim SSH 场景需求决定是否交付轻量独立 Go TUI；按远程图形看板需求交付复用同一本地 API 的轻量 Web UI。 |
