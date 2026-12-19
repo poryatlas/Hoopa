@@ -1,0 +1,15 @@
+{
+  "events": [
+    {"phase":"opening","diagnostic_command":"hoopa health status --sub feed","doctor_command":"hoopa doctor"},
+    {"phase":"recovery","diagnostic_command":"hoopa health status --sub feed","doctor_command":"hoopa doctor"},
+    {"phase":"rollback","diagnostic_command":"hoopa status","doctor_command":"hoopa doctor"}
+  ],
+  "cases": [
+    {"name":"empty","declare":[],"args":[],"exit":0,"overall":"unknown","rows":[]},
+    {"name":"missing","declare":[],"args":["--offline","--route","absent"],"exit":6,"overall":"fail","rows":["absent:route_not_found"]},
+    {"name":"external","declare":["external"],"args":["--offline","--route","local"],"exit":0,"overall":"unknown","rows":["local:declared"]},
+    {"name":"blocked","declare":["managed"],"args":["--offline"],"exit":1,"overall":"fail","rows":["managed:unpublished"]},
+    {"name":"named","declare":["managed"],"args":["--route","managed"],"exit":6,"overall":"fail","rows":["managed:unpublished"]},
+    {"name":"mixed","declare":["managed","external"],"args":["--offline"],"exit":1,"overall":"fail","rows":["local:declared","managed:unpublished"]}
+  ]
+}

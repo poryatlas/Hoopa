@@ -77,6 +77,12 @@ func (a App) readControlDiscoveryV2(paths store.Paths) (store.DaemonDiscovery, e
 // to disk ONLY on ErrDaemonAbsentOrDead while never masking auth, peer, live
 // refusal, workspace-binding, or corrupt-discovery errors.
 func (a App) openControlClientV2(paths store.Paths) (*controlClient, error) {
+	return a.openReadClient(paths, false)
+}
+
+// Doctor treats a mismatched discovery UID as a local binding error, before
+// inspecting the named process. Existing v2 commands prioritize live identity.
+func (a App) openReadClient(paths store.Paths, requireLocalUID bool) (*controlClient, error) {
 	// Pre-RPC bidirectional config<->state ownership binding check (zero writes,
 	// accepts 0700 or 0500 dirs) matching v0.1 exit 3 semantics.
 	stateRO, err := paths.PrecheckStateOwnerReadOnly()
@@ -92,6 +98,9 @@ func (a App) openControlClientV2(paths store.Paths) (*controlClient, error) {
 		return nil, err
 	}
 
+	if requireLocalUID && discovery.UID != os.Geteuid() {
+		return nil, store.ControlError("validation_failed", "Daemon discovery has a different user identity", map[string]any{"reason": "uid_mismatch"})
+	}
 	identity := discoveryIdentity(discovery)
 	openPidfd := a.OpenDaemonPidfd
 	if openPidfd == nil {

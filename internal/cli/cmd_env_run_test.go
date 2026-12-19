@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1542,3 +1543,76 @@ hoopa env off
 if ($LASTEXITCODE -ne 0 -or (Test-Path Env:HOOPA_ROUTE) -or $env:HTTP_PROXY -cne $env:HOOPA_TEST_A_PROXY -or
     $env:NO_PROXY -cne $env:HOOPA_TEST_A_NO_PROXY) { throw 'Child baseline was not restored' }
 `
+
+func TestV3DoctorRouteReader(t *testing.T) {
+	t.Run("invalid_environment", func(t *testing.T) {
+		f := us3NewCLI(t, filepath.Join(t.TempDir(), "home"))
+		f.declareSubscriptions("sub")
+		f.call(0, "route", "add", "managed", "--type", "pinned", "--port", "10809", "--sub", "sub")
+		f.call(0, "route", "add", "external", "--type", "external", "--url", "http://proxy.invalid:8080", "--no-proxy", "bad\x00value")
+		f.app.LocalCoreLiveness = us3Liveness(func(string, uint16) (bool, error) { return true, nil })
+		active := store.ActiveRouteState{Type: "pinned", Status: "available", ListenHost: "127.0.0.1", ListenPort: 10809, ProxyURL: "http://127.0.0.1:10809", NoProxy: []string{"bad\x00value"}}
+		us3WriteJSON(t, f.stateRoot(), store.RuntimeStateFile, store.RuntimeState{ConfigDir: f.paths.ConfigDir, CoreHealth: "healthy", Routes: map[string]store.ActiveRouteState{"managed": active}})
+		f.app.Exec = func([]string, []string) error { t.Fatal("invalid environment reached exec"); return nil }
+		for _, name := range []string{"managed", "external"} {
+			f.call(ExitValidation, "env", "resolve", name)
+			f.call(ExitValidation, "env", "show", name, "--target", "cursor", "--launch")
+			f.call(ExitValidation, "run", name, "--", "/bin/true")
+		}
+		out, _ := f.call(ExitRouteUnavailable, "doctor", "--route", "external", "--self-check", "--", "/missing-adapter")
+		if !strings.Contains(out, "fail/invalid_environment") || !strings.Contains(out, "skipped/route_unavailable") {
+			t.Fatal(out)
+		}
+	})
+	f := us3NewCLI(t, filepath.Join(t.TempDir(), "home"))
+	f.call(ExitOK, "route", "add", "kept", "--type", "external", "--url", "http://proxy.invalid:8080")
+	f.call(ExitOK, "route", "add", "removed", "--type", "external", "--url", "http://proxy.invalid:8081")
+	f.call(ExitOK, "route", "default", "set", "removed")
+	routes := filepath.Join(f.paths.ConfigDir, store.RoutesFile)
+	before := us3Read(t, routes)
+	intent := filepath.Join(f.paths.ConfigDir, ".config-tx.json")
+	us3Write(t, intent, `{"op":"remove_route_clear_default","route":"removed"}`, 0o600)
+	if err := os.Chmod(f.paths.ConfigDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(f.paths.ConfigDir, 0o700) })
+	lock, cfg, file, err := loadDoctorRouteView(t.Context(), f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lock.Exclusive() || cfg.DefaultRoute != "" || len(file.Routes) != 1 || file.Routes[0].Name != "kept" {
+		t.Fatalf("unexpected pending-intent view: default %q, routes %v", cfg.DefaultRoute, file.Routes)
+	}
+	lock.Close()
+	if err := os.Chmod(f.paths.ConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if us3Read(t, routes) != before || us3Read(t, intent) == "" {
+		t.Fatal("read-only view replayed intent")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if lock, _, _, err := loadDoctorRouteView(ctx, f.paths); !errors.Is(err, context.Canceled) || lock != nil {
+		t.Fatalf("cancelled read: lock %v, err %v", lock, err)
+	}
+	f.app.OpenCoreLiveness = func(state *store.Root) route.LocalCoreLiveness { return platform.LocalCoreLiveness{State: state} }
+	resolver := f.app.routeResolver(ctx, route.DiskRuntime{ConfigDir: f.paths.ConfigDir})
+	if _, err := resolver.Core.OwnsListener("127.0.0.1", 8080); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled liveness: %v", err)
+	}
+	if err := os.Chmod(routes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if lock, _, _, err := loadDoctorRouteView(t.Context(), f.paths); !errors.Is(err, store.ErrValidation) || lock != nil {
+		t.Fatalf("read unsafe routes: %v", err)
+	}
+	if err := os.Remove(routes); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(intent, routes); err != nil {
+		t.Fatal(err)
+	}
+	if lock, _, _, err := loadDoctorRouteView(t.Context(), f.paths); !errors.Is(err, store.ErrValidation) || lock != nil {
+		t.Fatalf("followed symlink: %v", err)
+	}
+}

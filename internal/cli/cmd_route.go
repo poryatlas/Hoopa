@@ -115,7 +115,32 @@ func routeCommand(inv Invocation, args []string) error {
 }
 
 func loadRouteView(paths store.Paths, exclusive bool) (*store.ConfigLock, store.Config, route.File, error) {
-	lock, err := paths.LockConfig(exclusive)
+	return readRouteView(paths.LockConfig(exclusive))
+}
+
+func loadDoctorRouteView(ctx context.Context, paths store.Paths) (*store.ConfigLock, store.Config, route.File, error) {
+	lock, cfg, file, err := readRouteView(paths.LockConfigReadOnly(ctx))
+	if err != nil {
+		return nil, store.Config{}, route.File{}, err
+	}
+	// The overview renders every declaration, including unpublished ones.
+	// A partially edited table must not leak unvalidated identifiers.
+	for _, declared := range file.Routes {
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		if err = declared.Validate(); err != nil {
+			break
+		}
+	}
+	if err != nil {
+		lock.Close()
+		return nil, store.Config{}, route.File{}, err
+	}
+	return lock, cfg, file, nil
+}
+
+func readRouteView(lock *store.ConfigLock, err error) (*store.ConfigLock, store.Config, route.File, error) {
 	if err != nil {
 		return nil, store.Config{}, route.File{}, err
 	}
