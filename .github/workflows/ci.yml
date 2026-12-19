@@ -132,7 +132,7 @@ jobs:
           trap 'rm -f "$json_out"' EXIT
           rc=0
           GOTOOLCHAIN=local GOPROXY=off go test -mod=vendor -count=1 -race -json ./... \
-            -run '^(TestUnitStore|TestUnitRoute|TestUS3EnvAndRun|TestUnitCompiler|TestUnitApplyDryRun|TestUnitSub|TestUnitPolicy|TestUnitOps|TestUnitControlAPISecurity$|TestUnitHomeRedirectionAndPermissions$|TestUnitGeodata|TestContractRegression|TestAppVersionAndUsage$|TestUnitPlatformPidfdAndDeletedExecutable$|TestRunStartupLatencySC005$|TestV2UnitStore|TestV2UnitCoreWS|TestV2UnitPlatformProc|TestV2UnitSub|TestV2UnitMeter|TestV2UnitHealth|TestV2UnitNotify|TestV2ContractRegression)' >"$json_out" || rc=$?
+            -run '^(TestUnitStore|TestUnitRoute|TestUS3EnvAndRun|TestUnitCompiler|TestUnitApplyDryRun|TestUnitSub|TestUnitPolicy|TestUnitOps|TestUnitControlAPISecurity$|TestUnitHomeRedirectionAndPermissions$|TestUnitGeodata|TestContractRegression|TestAppVersionAndUsage$|TestUnitPlatformPidfdAndDeletedExecutable$|TestRunStartupLatencySC005$|TestV2UnitStore|TestV2UnitCoreWS|TestV2UnitPlatformProc|TestV2UnitSub|TestV2UnitMeter|TestV2UnitHealth|TestV2UnitNotify|TestV2ContractRegression|TestV2UnitCLIFallbackCausesMatrix$|TestV3Doctor|TestV3Contract|TestV3Agent|TestV3Startup)' >"$json_out" || rc=$?
           python3 scripts/check-test-evidence.py --mode tier1 --rc "$rc" "$json_out"
 
       - name: Go test (Full Tier 1 + Tier 2 with /bin/mihomo)

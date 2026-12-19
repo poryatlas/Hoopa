@@ -12,7 +12,15 @@ from pathlib import Path
 
 MODULE = "github.com/poryatlas/hoopa"
 
-# A trailing '*' matches a test name prefix. The other names match exactly.
+DOCTOR_REPORT_CASES = (
+    "empty", "unbound_refresh", "one_failed", "named_failed",
+    "offline_external", "tcp_timeout", "health_outage", "probe_only",
+    "region_missing", "no_telemetry", "unique_path", "pinned_conflict",
+    "baseline_failed", "refused", "bypass", "deadline",
+)
+
+# A trailing '*' matches a prefix within a single test name. Other paths
+# must match exactly, so a passing parent and its child never stand in for each other.
 TIER1 = (
     ("internal/store", "TestUnitStore*"),
     ("internal/route", "TestUnitRoute*"),
@@ -41,6 +49,27 @@ TIER1 = (
     ("internal/notify", "TestV2UnitNotify*"),
     ("internal/daemon", "TestV2ContractRegression*"),
     ("internal/cli", "TestV2ContractRegression*"),
+    ("internal/doctor", "TestV3DoctorReport"),
+    *(("internal/doctor", f"TestV3DoctorReport/{case}") for case in DOCTOR_REPORT_CASES),
+    ("internal/cli", "TestV2UnitCLIFallbackCausesMatrix"),
+    ("internal/cli", "TestV3DoctorFixtures"),
+    ("internal/store", "TestV3DoctorLock"),
+    ("internal/cli", "TestV3DoctorRouteReader"),
+    ("internal/cli", "TestV3DoctorRead"),
+    ("internal/doctor", "TestV3DoctorInventory"),
+    ("internal/cli", "TestV3ContractDoctorEntry"),
+    ("internal/cli", "TestV3DoctorGuards"),
+    ("internal/cli", "TestV3StartupProfiles"),
+    ("internal/cli", "TestV3DoctorProfiles"),
+    ("internal/cli", "TestV3AgentLaunch"),
+    ("internal/envfmt", "TestV3AgentAssignments"),
+    ("internal/cli", "TestV3DoctorActions"),
+    ("internal/doctor", "TestV3DoctorSelfCheck"),
+    ("internal/platform", "TestV3DoctorSocket"),
+    ("internal/doctor", "TestV3DoctorObserve"),
+    ("internal/doctor", "TestV3DoctorProbe"),
+    ("internal/daemon", "TestV3ContractControl"),
+    ("internal/cli", "TestV3DoctorSecurity"),
 )
 
 TIER2 = (
@@ -55,6 +84,8 @@ TIER2 = (
     ("internal/daemon", "TestV2US2QuotaLifecycle*"),
     ("internal/daemon", "TestV2US3HealthAndOutageMihomo*"),
     ("internal/daemon", "TestV2US5NotifyDelivery*"),
+    ("internal/daemon", "TestV3US2DoctorMihomo"),
+    ("internal/daemon", "TestV3US1AgentMihomo"),
 )
 
 
@@ -95,8 +126,8 @@ def main():
     required = TIER1 + TIER2 if args.mode == "full" else TIER1
     groups = []
     for package, name in required:
-        end = "" if name.endswith("*") else "$"
-        pattern = re.compile("^" + re.escape(name.rstrip("*")) + end)
+        suffix = "[^/]*" if name.endswith("*") else ""
+        pattern = re.compile(re.escape(name.rstrip("*")) + suffix)
         groups.append((f"{MODULE}/{package}", f"{package}:{name}", pattern))
     passes = Counter()
     skips = Counter()
@@ -162,13 +193,15 @@ def main():
             if action == "skip":
                 all_skips.append(f"{package}:{test}")
 
-            top_level, slash, _ = test.partition("/")
+            top_level = test.partition("/")[0]
             for required_package, label, pattern in groups:
-                if package == required_package and pattern.match(top_level):
-                    if action == "skip":
+                if package != required_package:
+                    continue
+                if action == "skip":
+                    if pattern.fullmatch(test) or pattern.fullmatch(top_level):
                         skips[label] += 1
-                    elif not slash:
-                        passes[label] += 1
+                elif pattern.fullmatch(test):
+                    passes[label] += 1
 
     if invalid_lines:
         errors.append(f"invalid Go test JSON lines: {invalid_lines}")
