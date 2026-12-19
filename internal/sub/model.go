@@ -227,6 +227,9 @@ func loadPayload(cache *store.Root, meta SubscriptionCacheMeta) (Subscription, e
 func readValidPayload(cache *store.Root, meta SubscriptionCacheMeta) ([]byte, error) {
 	name := meta.Name
 	file, err := cache.OpenFile(payloadName(name, meta.LastValidSHA256), os.O_RDONLY)
+	if errors.Is(err, store.ErrUnsafeDiagnosticInput) {
+		return nil, err
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, invalidf("last valid payload for subscription %q is missing", name)
 	}

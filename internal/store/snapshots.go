@@ -110,6 +110,9 @@ func readPrivateFile(root *Root, name string) ([]byte, error) {
 }
 
 func snapshotReadError(err error) error {
+	if errors.Is(err, ErrUnsafeDiagnosticInput) {
+		return err
+	}
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrValidation) {
 		return fmt.Errorf("%w: %v", ErrSnapshotCorrupt, err)
 	}
@@ -235,8 +238,11 @@ func readSnapshotFiles(state *Root, id string) (SnapshotBundle, error) {
 }
 
 func verifySnapshotDir(dir *Root, id string, wantManifest, wantSums []byte) (SnapshotBundle, error) {
-	if err := dir.verifyDirMode(PrivateDirMode); err != nil {
-		return SnapshotBundle{}, snapshotReadError(err)
+	// A diagnostic OpenDir already checked for owner-only 0700 or 0500.
+	if !dir.diagnostic {
+		if err := dir.verifyDirMode(PrivateDirMode); err != nil {
+			return SnapshotBundle{}, snapshotReadError(err)
+		}
 	}
 	config, err := readPrivateFile(dir, "mihomo.yaml")
 	if err != nil {
