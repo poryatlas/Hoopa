@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -18,7 +19,7 @@ const (
 	envUsage        = "hoopa env <init|resolve|show|on|switch|off|status> [args...]"
 	envInitUsage    = "hoopa env init <bash|zsh|fish|pwsh>"
 	envResolveUsage = "hoopa env resolve [route]"
-	envShowUsage    = "hoopa env show <route> --target <target> [--docker-host <host>]"
+	envShowUsage    = "hoopa env show <route> --target <target> [--launch | --docker-host <host>]"
 )
 
 func (a App) envCommand(inv Invocation, args []string) error {
@@ -82,7 +83,15 @@ func (a App) envShow(inv Invocation, args []string) error {
 		return commandUsage("a route is required", envShowUsage)
 	}
 	flags := commandFlags("env show")
-	target := flags.String("target", "", "snippet target")
+	launch := flags.Bool("launch", false, "export a reusable launch command")
+	var target string
+	flags.Func("target", "snippet target", func(value string) error {
+		if target != "" || value == "" {
+			return errors.New("expected one nonempty target")
+		}
+		target = value
+		return nil
+	})
 	var host *string
 	flags.Func("docker-host", "container-reachable proxy host", func(value string) error {
 		host = &value
@@ -91,10 +100,13 @@ func (a App) envShow(inv Invocation, args []string) error {
 	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
 		return commandUsage("invalid env show flags or arguments", envShowUsage)
 	}
-	if !envfmt.ValidTarget(*target) {
-		return commandUsage("--target must be bash, zsh, fish, pwsh, cursor, pi, docker, dotenv, or t3-acp", envShowUsage)
+	if *launch && !envfmt.ValidProfile(target) {
+		return commandUsage("--launch requires a generic, cursor, t3-acp, pi, codex, or claude target", envShowUsage)
 	}
-	if host != nil && *target != "docker" {
+	if !envfmt.ValidTarget(target) {
+		return commandUsage("--target must be bash, zsh, fish, pwsh, docker, dotenv, ide, node, generic, cursor, pi, t3-acp, codex, or claude", envShowUsage)
+	}
+	if host != nil && target != "docker" {
 		return commandUsage("--docker-host requires --target docker", envShowUsage)
 	}
 
@@ -103,13 +115,18 @@ func (a App) envShow(inv Invocation, args []string) error {
 		return err
 	}
 	var pinned envfmt.Invocation
-	if *target == "t3-acp" {
+	if *launch || target == "t3-acp" {
 		pinned, err = pinnedInvocation(inv.Paths)
 		if err != nil {
 			return err
 		}
 	}
-	snippet, err := envfmt.Show(*target, resolved, host, pinned)
+	var snippet string
+	if *launch {
+		snippet, err = envfmt.LaunchSnippet(target, resolved.Route, pinned)
+	} else {
+		snippet, err = envfmt.Show(target, resolved, host, pinned)
+	}
 	if err != nil {
 		return err
 	}
@@ -138,12 +155,30 @@ func writeEnvText(inv Invocation, key, text string) error {
 	return err
 }
 
-// Until the Linux core verifier is wired in, published managed listeners
-// cannot pass local liveness checks. External routes need no such check.
+// Without a verifier, only external routes are eligible.
 type unverifiedCore struct{}
 
 func (unverifiedCore) OwnsListener(string, uint16) (bool, error) {
 	return false, errors.New("managed core liveness is unavailable")
+}
+
+func (a App) routeResolver(ctx context.Context, disk route.DiskRuntime) route.Resolver {
+	core := a.LocalCoreLiveness
+	if core == nil && a.OpenCoreLiveness != nil {
+		core = a.OpenCoreLiveness(disk.State)
+	}
+	if core == nil {
+		core = unverifiedCore{}
+	}
+	if scoped, ok := core.(interface {
+		WithContext(context.Context) route.LocalCoreLiveness
+	}); ok {
+		core = scoped.WithContext(ctx)
+	}
+	return route.Resolver{
+		State: disk, Tx: disk, Core: core,
+		Taint: route.DiskTaintReader{State: disk.State, Alive: a.TaintAlive},
+	}
 }
 
 func (a App) resolveRoute(paths store.Paths, requested *string, listAvailable bool) (route.ResolvedRoute, error) {
@@ -159,17 +194,7 @@ func (a App) resolveRoute(paths store.Paths, requested *string, listAvailable bo
 	if disk.State != nil {
 		defer disk.State.Close()
 	}
-	core := a.LocalCoreLiveness
-	if core == nil && a.OpenCoreLiveness != nil {
-		core = a.OpenCoreLiveness(disk.State)
-	}
-	if core == nil {
-		core = unverifiedCore{}
-	}
-	resolver := route.Resolver{
-		State: disk, Tx: disk, Core: core,
-		Taint: route.DiskTaintReader{State: disk.State, Alive: a.TaintAlive},
-	}
+	resolver := a.routeResolver(context.Background(), disk)
 	name := cfg.DefaultRoute
 	if requested != nil {
 		name = *requested
@@ -185,8 +210,10 @@ func (a App) resolveRoute(paths store.Paths, requested *string, listAvailable bo
 		err = &route.UnavailableError{Route: name, Code: "route_not_found"}
 	default:
 		resolved, err = resolver.Resolve(file.Routes[index], cfg)
-		if err == nil && strings.ContainsRune(resolved.NoProxy, 0) {
-			return route.ResolvedRoute{}, fmt.Errorf("%w: no_proxy cannot contain a NUL byte", store.ErrValidation)
+		if err == nil {
+			if err := resolved.ValidateEnvironment(); err != nil {
+				return route.ResolvedRoute{}, err
+			}
 		}
 	}
 	if err != nil && listAvailable && ExitCode(err) == ExitRouteUnavailable {
@@ -196,7 +223,7 @@ func (a App) resolveRoute(paths store.Paths, requested *string, listAvailable bo
 			if declared.Name == name {
 				continue
 			}
-			if value, err := resolver.Resolve(declared, cfg); err == nil && !strings.ContainsRune(value.NoProxy, 0) {
+			if value, err := resolver.Resolve(declared, cfg); err == nil && value.ValidateEnvironment() == nil {
 				available = append(available, value.Route)
 			}
 		}
