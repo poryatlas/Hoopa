@@ -2527,8 +2527,11 @@ func TestV2UnitHealthOutageDaemonRestoresOpenPartialCoverageOffline(t *testing.T
 	us1Must(t, err)
 	assertOutageTuple(t, partialRound, "manual", "completed", "ok", "completed")
 	occurrence, lastProbe := readOpen(t, db, "indeterminate", "partial_coverage")
-	if occurrence != original || meter.FormatTimestamp(lastProbe) != *partialRound.CompletedAt {
-		t.Fatalf("partial probe changed occurrence %q to %q or did not record probe time %s", original, occurrence, lastProbe)
+	// The wire timestamp may omit trailing zeros present in SQLite.
+	completedAt, err := meter.ParseTimestamp(*partialRound.CompletedAt)
+	us1Must(t, err)
+	if occurrence != original || !lastProbe.Equal(completedAt) {
+		t.Fatalf("partial probe occurrence %q at %s, want %q at %s", occurrence, lastProbe, original, completedAt)
 	}
 	us1Must(t, main.Close())
 
