@@ -395,7 +395,9 @@ func (s *Server) commitConnectionsSample(parentCtx context.Context, reconciler *
 	s.leaveTelemetryBarrier()
 	barrierHeld = false
 	cancel()
-	s.evaluateGuardrailsAfterTick(parentCtx, current, input)
+	gCtx, gCancel := s.guardrailContext()
+	s.evaluateGuardrailsAfterTick(gCtx, current, input)
+	gCancel()
 	return input.PubSeqAfter, nil
 }
 

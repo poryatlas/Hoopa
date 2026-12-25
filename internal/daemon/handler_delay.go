@@ -197,6 +197,9 @@ func (s *Server) prepareDelay(ctx context.Context, plan *delayPlan, active store
 		if r.GroupName == "" {
 			return invalidDelay("Route has no direct selector; probe an outbound pool instead")
 		}
+		if r.BreakerTripped {
+			return routeUnavailable(plan.name, "breaker_tripped")
+		}
 		if r.EmptyRejected || len(r.Candidates) == 0 {
 			return routeUnavailable(plan.name, "empty_rejected")
 		}
@@ -218,7 +221,13 @@ func (s *Server) prepareDelay(ctx context.Context, plan *delayPlan, active store
 		if plan.coreID.PID == 0 {
 			return coreStopped()
 		}
+		if active := s.publishedRuntime.Load(); active != nil && active.CoreHealth != "" && active.CoreHealth != "healthy" {
+			return routeUnavailable(plan.name, active.CoreHealth)
+		}
 		p := bundle.Manifest.Pools[pIdx]
+		if p.BreakerTripped {
+			return routeUnavailable(plan.name, "breaker_tripped")
+		}
 		if p.EmptyRejected || len(p.Members) == 0 {
 			return routeUnavailable(plan.name, "empty_rejected")
 		}

@@ -210,6 +210,7 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 	routes := make(map[string]store.ProvenanceRoute)
 	subs := make(map[string]store.ProvenanceSubscription)
 	pools := make(map[string]store.ProvenancePool)
+	pendingHandoff := false
 	switch {
 	case active == nil || active.ActiveSnapshotID == "":
 	case pub.known && pub.snapshotID == active.ActiveSnapshotID && pub.provenanceID == active.ActiveProvenanceID:
@@ -242,6 +243,7 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 	default:
 		// A recovered publication handoff may still be pending. It cannot
 		// supply evidence for a different runtime snapshot.
+		pendingHandoff = true
 		for i := range entries {
 			if entries[i].Status == "available" {
 				entries[i].Status, entries[i].Reason = "unavailable", "changing"
@@ -292,6 +294,8 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 			status, reason = "unavailable", "core_stopped"
 		case active != nil && active.CoreHealth == "isolated":
 			status, reason = "unavailable", "isolated"
+		case pendingHandoff:
+			status, reason = "unavailable", "changing"
 		case !published:
 			status, reason = "unpublished", "unpublished"
 		case p.EmptyRejected:
