@@ -376,6 +376,23 @@ func (s *Server) fillNodeDelays(coreID route.CoreIdentity, snapshotID string, ge
 	}
 }
 
+func (s *Server) cachedNodeDelay(coreID route.CoreIdentity, snapshotID string, generation uint64, node string) *int {
+	if node == "" {
+		return nil
+	}
+	s.probeBudgetMu.Lock()
+	defer s.probeBudgetMu.Unlock()
+	if coreID != s.currentBudgetCoreID || snapshotID != s.budgetSnapshotID ||
+		generation != s.budgetGen || s.budgetDirty || s.budgetEpoch%2 != 0 {
+		return nil
+	}
+	if sample, measured := s.lastDelays[node]; measured && sample.delayMS != nil {
+		delay := *sample.delayMS
+		return &delay
+	}
+	return nil
+}
+
 func (s *Server) wakeProbeWaiters() {
 	s.probeBudgetMu.Lock()
 	s.probeBudgetCond.Broadcast()

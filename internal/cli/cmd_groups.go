@@ -45,8 +45,11 @@ func (a App) groupsCommand(inv Invocation, args []string) error {
 	var view struct {
 		Groups []struct {
 			Route           string  `json:"route"`
+			AutoGroupName   string  `json:"auto_group_name"`
 			Strategy        string  `json:"strategy"`
 			Now             *string `json:"now"`
+			ResolvedNode    *string `json:"resolved_node"`
+			ResolvedDelayMS *int    `json:"resolved_delay_ms"`
 			DesiredNode     string  `json:"desired_node"`
 			EffectiveNode   string  `json:"effective_node"`
 			SelectionSynced bool    `json:"selection_synced"`
@@ -63,10 +66,29 @@ func (a App) groupsCommand(inv Invocation, args []string) error {
 		if strategy == "" {
 			strategy = "select"
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%t\t%t\n", opsCell(row.Route), opsCell(strategy), liveCell(row.Now), opsCell(row.DesiredNode),
+		live := formatLiveGroupCell(row.Now, row.AutoGroupName, row.ResolvedNode, row.ResolvedDelayMS)
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%t\t%t\n", opsCell(row.Route), opsCell(strategy), live, opsCell(row.DesiredNode),
 			opsCell(row.EffectiveNode), row.SelectionSynced, row.FallbackActive)
 	}
 	return table.Flush()
+}
+
+func formatLiveGroupCell(now *string, autoGroup string, resolved *string, delayMS *int) string {
+	if now == nil {
+		return "-"
+	}
+	if resolved == nil || *resolved == "" || *resolved == *now {
+		return opsCell(*now)
+	}
+	prefix := opsCell(*now)
+	if autoGroup != "" && *now == autoGroup {
+		prefix = "auto"
+	}
+	text := prefix + " -> " + opsCell(*resolved)
+	if delayMS != nil {
+		text += fmt.Sprintf(" (%dms)", *delayMS)
+	}
+	return text
 }
 
 type nodeRow struct {

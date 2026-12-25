@@ -162,6 +162,19 @@ func TestUnitOpsBestCommandAndAutoSelectionCLI(t *testing.T) {
 			t.Fatalf("unexpected groups output: %q", out)
 		}
 
+		// When daemon provides resolved_node (and optional resolved_delay_ms), groups displays "auto -> <leaf> (<ms>ms)".
+		fResolved := newOpsCLI(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/v1/groups" {
+				opsReply(w, `{"generation":9,"groups":[{"route":"main","strategy":"url-test","auto_group_name":"hoopa-auto::main","now":"hoopa-auto::main","resolved_node":"fixture::hk-1","resolved_delay_ms":42,"effective_node":"hoopa-auto::main","selection_synced":true},{"route":"backup","strategy":"fallback","auto_group_name":"hoopa-auto::backup","now":"hoopa-auto::backup","resolved_node":"fixture::us-1","effective_node":"hoopa-auto::backup","selection_synced":true}]}`)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		})
+		out, _ = fResolved.run(0, "", "groups")
+		if !strings.Contains(out, "auto -> fixture::hk-1 (42ms)") || !strings.Contains(out, "auto -> fixture::us-1") {
+			t.Fatalf("expected resolved live node display in groups output: %q", out)
+		}
+
 		// Route add/update/show with strategy flags and persisted hoopa-auto::<route> selection.
 		source := filepath.Join(f.home, "sub.yaml")
 		opsMust(t, os.WriteFile(source, []byte("proxies: [{name: HK-01, type: http, server: 127.0.0.1, port: 8080}]\n"), 0o600))
