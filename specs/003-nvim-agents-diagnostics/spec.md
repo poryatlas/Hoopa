@@ -2,9 +2,9 @@
 
 **Feature Branch**: `feat/003-doctor-agent-routing`
 
-**Created**: 2026-12-02 | **Revised**: 2026-12-19 | **Status**: M1 implemented for review. US3 and US4 remain deferred.
+**Created**: 2026-12-02 | **Revised**: 2026-12-25 | **Status**: M1 implemented; superseded scope updated (profiles generalized to `generic`/`node`/`exec` + `env.profiles`; US4 `diff` removed from Hoopa; US3 UI decoupled to Future).
 
-**Input**: [PRD §4.4](../../docs/PRD.md#44-multi-agent-integration-layered-diagnostics--cross-route-diff), [Roadmap](../../docs/ROADMAP.md#v03--hoopa-ringnvim-multi-agent-integration--deep-diagnostics) and [Constitution v1.0.1](../../.specify/memory/constitution.md). This continues `03f9f102b0436bbf040618817d87af01265966f6` from `feat/v0.3-nvim-agents-diagnostics` on the merged v0.2 baseline `7d1b8b6`. Story, requirement and success criterion numbers are retained.
+**Input**: [PRD §4.4](../../docs/PRD.md#44-layered-diagnostics-doctor), [Roadmap](../../docs/ROADMAP.md#v03--extensible-profiles-layered-diagnostics--userspace-tailscale) and [Constitution v1.1.0](../../.specify/memory/constitution.md). This continues `03f9f102b0436bbf040618817d87af01265966f6` from `feat/v0.3-nvim-agents-diagnostics` on the merged v0.2 baseline `7d1b8b6`. Historical story, requirement and success criterion numbers are retained for traceability.
 
 ## Delivery boundary
 

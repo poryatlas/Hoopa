@@ -1,9 +1,9 @@
 <!--
-Sync Impact Report (Constitution v1.0.1 — 2026-12-01):
-- Version change: 1.0.0 -> 1.0.1 (PATCH: clarification of stricter user-only read-only modes 0500/0400 for immutable staged proxy-core working directories and staged read-only GeoData copies).
-- Modified sections: Technical, Security & Compatibility Constraints ("Complete Path Redirection & Secret Permissions").
-- Consistency verified against: docs/PRD.md, docs/ROADMAP.md, AGENTS.md, and specs/001-core-control-plane/{spec,plan,data-model,quickstart,tasks}.md.
-- Migration impact: None (strictly tighter user-only permissions with zero group/other bits; zero breaking contract change).
+Sync Impact Report (Constitution v1.1.0 — 2026-12-25):
+- Version change: 1.0.1 -> 1.1.0 (MINOR: tightened general-purpose open-source network control-plane boundaries; removed application-layer AI diff, idle-agent guardrails, and vendor-specific profile coupling; added official non-root userspace tailscaled orchestration alongside Mihomo).
+- Modified sections: Core Principles I, III, IV; Technical, Security & Compatibility Constraints; Development Workflow & Quality Gates.
+- Consistency verified against: docs/PRD.md, docs/PRD.zh-CN.md, docs/ROADMAP.md, docs/ROADMAP.zh-CN.md, README.md, README.zh-CN.md, and AGENTS.md.
+- Migration impact: Pre-release profile generalization (generic/node/exec + config.yaml env.profiles) replacing hardcoded tool-specific names.
 -->
 
 # Hoopa Constitution
@@ -13,8 +13,9 @@ Sync Impact Report (Constitution v1.0.1 — 2026-12-01):
 ### I. Official Data Plane, Thin Frontends & Exclusive Runtime Ownership
 
 Hoopa MUST orchestrate official, unmodified Mihomo binaries (installed and upgraded
-independently) alongside pre-existing external proxies. Forking, patching, or embedding a custom
-proxy forwarding core is strictly prohibited.
+independently) alongside pre-existing external proxies and optional official, unmodified
+`tailscaled` binaries in non-root userspace networking mode (`--tun=userspace-networking`).
+Forking, patching, or embedding custom proxy or VPN forwarding cores is strictly prohibited.
 
 The control plane MUST ship as a single self-contained Go binary (`github.com/poryatlas/hoopa`)
 with all domain logic private under `internal/` (no top-level `pkg/`). Hoopa's public stability
@@ -34,12 +35,11 @@ Ownership of runtime state MUST follow a strict writer boundary:
   snapshot (or declared external routes) without requiring the daemon to be running.
 
 Business logic MUST NOT reside in interactive UI layers. Built-in CLI commands (with `--json` on
-all query/control paths), `hoopa-ring.nvim` (`clients/nvim/`), and any future standalone TUI or
-Web UI MUST consume the same local Control API or structured CLI contracts. Built-in terminal
-interactions (`pick`, `watch`) MUST stay non-blocking, preserve terminal copy selection, and allow
-canceling slow probes. Optional notifications and workstation guardrails MUST run asynchronously
-outside core forwarding; idle-agent guard MUST fall back to notify-only whenever concurrent
-same-name sessions cannot be safely disambiguated.
+all query/control paths) MUST remain self-sufficient; optional thin frontends (such as
+`hoopa-ring.nvim`, a standalone TUI, or a Web console) MUST consume the same local Control API
+or structured CLI contracts. Built-in terminal interactions (`pick`, `watch`) MUST stay
+non-blocking, preserve terminal copy selection, and allow canceling slow probes. Optional
+notifications and transfer-threshold alerts MUST run asynchronously outside core forwarding.
 
 ### II. Logical Routes, Fail-Closed Pinned Exits & Atomic Verified Rollback
 
@@ -86,9 +86,12 @@ connections untouched. After any sequence of `on` and `switch` invocations, `env
 each managed variable to its exact pre-activation state — accurately distinguishing previously
 unset variables, empty-string (`""`) values, and original non-empty values.
 
-Hoopa MUST remain the single source of truth for proxy routes and client proxy injection, and MUST
-NOT own AI agent runtimes, plugins, skills, or model credentials. External agent environment
-managers consume Hoopa routes rather than duplicating proxy port mappings.
+Hoopa MUST remain a general-purpose single source of truth for proxy routes, client proxy
+injection, and optional userspace Tailscale egress/gates. Hoopa MUST NOT hardcode personal or
+vendor-specific tool integrations, implement AI provider APIs, or own application runtimes,
+plugins, skills, or credentials. External launchers and environment managers integrate via
+generic profiles, user-configured `env.profiles`, or the local Control API rather than
+duplicating proxy port mappings.
 
 ### IV. Honest Telemetry, Evidence-Tiered Diagnostics & Anti-False-Positive Alerting
 
@@ -105,9 +108,9 @@ Every telemetry and diagnostic boundary MUST be disclosed honestly:
 - Unknown upstream node traffic multipliers MUST NOT be fabricated; raw local transferred bytes
   MUST be reported separately.
 - Missing telemetry (external proxies, unattributed processes/nodes) MUST be labeled `unknown`.
-- Diagnostics (`doctor`, `diff`) MUST separate ingress probe evidence, client path attribution,
-  and real streaming outcomes; clients whose catalogs cannot be enumerated MUST report
-  `not enumerable` rather than an empty model list.
+- Diagnostics (`doctor`) MUST separate ingress probe evidence, client path attribution, and
+  invalid-port anti-leak self-checks, reporting `client path unknown` whenever telemetry cannot
+  prove the path.
 
 Outage alerting MUST prevent false positives: before firing an outage alert, Hoopa MUST rule out
 local host network loss and single probe-target failures, then confirm consecutive failure of all
@@ -133,8 +136,9 @@ entry point, and emit a single recovery notification upon restoration.
   tokens/secrets, private keys, runtime SQLite files, machine-local paths, and temporary
   exploration prototypes MUST NEVER be committed to Git or shipped in releases.
 - **Module & Storage Stack**: Go (`github.com/poryatlas/hoopa`, all-lowercase module path),
-  zero-CGO pure-Go SQLite (`modernc.org/sqlite`), official Mihomo external binary, sanitized
-  offline fixtures under `testdata/`, and thin Neovim plugin under `clients/nvim/`.
+  zero-CGO pure-Go SQLite (`modernc.org/sqlite`), official Mihomo and optional official userspace
+  `tailscaled` external binaries, sanitized offline fixtures under `testdata/`, and optional thin
+  API frontends under `clients/`.
 - **Cross-Platform & Contract Stability**: Linux SSH is Tier-1 (`v0.1`–`v0.3`); macOS and Windows
   achieve native parity in `v1.0` with platform-verified process execution (`exec` on Unix;
   child-process stdio, cancellation, and exit-code passthrough on Windows) and platform IPC
@@ -165,10 +169,10 @@ entry point, and emit a single recovery notification upon restoration.
     on failed activation.
   - `v0.2`: short-connection cumulative metering accuracy; zero false outage alerts under local
     network loss and single probe-target failure; deduplicated outage + single recovery notice.
-  - `v0.3`: `hoopa-ring.nvim` responsiveness under node timeouts with cancelable probes; unified
-    single route table convergence; layered `doctor` and cross-route `diff`.
-  - `v1.0`: native Linux/macOS/Windows process, permission/ACL, and ACP stream verification plus
-    modular workstation guardrails.
+  - `v0.3`: extensible generic and user-defined launch profiles (`env.profiles`), layered `doctor`,
+    and non-root userspace Tailscale egress + TTL-bounded Tailnet Gate via official `tailscaled`.
+  - `v1.0`: native Linux/macOS/Windows process, permission/ACL, and Tailscale verification plus
+    smooth Mihomo configuration migration.
 - **Trunk-Safe Delivery & Documentation Sync**:
   - Never develop directly on `main`; use short-lived branches or isolated `git worktree`
     checkouts, Conventional Commits 1.0 (`<= 100` chars enforced, `<= 72` recommended), valid
@@ -197,4 +201,4 @@ Constitution versioning follows Semantic Versioning:
 
 For day-to-day repository and contributor operations, follow `AGENTS.md` and `CONTRIBUTING.md`.
 
-**Version**: 1.0.1 | **Ratified**: 2026-11-30 | **Last Amended**: 2026-12-01
+**Version**: 1.1.0 | **Ratified**: 2026-11-30 | **Last Amended**: 2026-12-25

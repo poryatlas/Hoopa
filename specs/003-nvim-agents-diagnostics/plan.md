@@ -2,7 +2,7 @@
 
 **Branch**: `feat/003-doctor-agent-routing` | **Date**: 2026-12-19 | **Spec**: [003](spec.md)
 
-**Input**: [US2 and US1](spec.md#delivery-boundary) on `7d1b8b6`. This plan covers the first Linux SSH milestone of [v0.3](../../docs/ROADMAP.md#v03--hoopa-ringnvim-multi-agent-integration--deep-diagnostics).
+**Input**: [US2 and US1](spec.md#delivery-boundary) on `7d1b8b6`. This plan covers the first Linux SSH milestone of [v0.3](../../docs/ROADMAP.md#v03--extensible-profiles-layered-diagnostics--userspace-tailscale).
 
 ## Summary
 

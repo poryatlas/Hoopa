@@ -12,8 +12,8 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 | --- | --- | --- |
 | **v0.1** | Core Control Plane & Daily Terminal Workflow | Linux SSH |
 | **v0.2** | Accurate Metering, Subscription Health & Proactive Alerts | Linux SSH |
-| **v0.3** | `hoopa-ring.nvim`, Multi-Agent Integration & Deep Diagnostics | Linux SSH |
-| **v1.0** | Cross-Platform Support, Workstation Guardrails & Smooth Migration | Linux / macOS / Windows |
+| **v0.3** | Extensible Profiles, Layered Diagnostics & Userspace Tailscale | Linux SSH |
+| **v1.0** | Cross-Platform Support & Smooth Migration | Linux / macOS / Windows |
 | **Future** | Optional Pluggable Frontends & Ecosystem Extensions | Cross-platform |
 
 ---
@@ -35,7 +35,7 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
   - Group/node switching, cancelable latency tests, active connection listing/closing, `--json` output, non-fullscreen `pick`, and copy-friendly `watch`.
 - **Full `env` Module**:
   - Per-terminal session proxy toggling (`on`, `switch`, `off` with prior-state restoration, `status`) for `bash`, `zsh`, `fish`, and `PowerShell`.
-  - `env show <route> --target ...` copyable snippets for shells, Node/Cursor, Pi, Docker, IDEs, and T3 Local ACP.
+  - `env show <route> --target ...` copyable snippets for shells, Node, Docker, dotenv/IDE, and reusable command wrappers (`exec`).
 
 ### Exit Criteria
 - Runs cleanly on independent ports alongside existing proxy setups without disrupting active sessions.
@@ -71,57 +71,58 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 
 ---
 
-## v0.3 — hoopa-ring.nvim, Multi-Agent Integration & Deep Diagnostics
+## v0.3 — Extensible Profiles, Layered Diagnostics & Userspace Tailscale
 
-**Goal**: Deliver a rich, responsive route-control console in Neovim and complete end-to-end routing and verification across AI coding agent workflows.
+**Goal**: Keep the standalone CLI clean, general-purpose, and verifiable for real-world daily Linux SSH use, and add non-root userspace Tailscale egress and time-bounded ingress management.
 
 ### Deliverables
-- **Neovim Route-Control Plugin (`hoopa-ring.nvim`)**:
-  - Thin optional Lua client under `clients/nvim/` (`lazy.nvim` `subdir`-ready) talking to Hoopa's local Control API / `--json`.
-  - Splits/views for routes, groups/nodes (with cancelable latency probes), active connections, usage/quota summaries, and logs.
-  - Native fuzzy search and register yanking for env snippets and diagnostic reports.
-- **Multi-Agent Adapters & Route Convergence**:
-  - Standardized integration for Cursor CLI, T3 Local ACP, Pi, Codex/Claude, and generic `run`.
-  - Converge external agent environment managers (such as Rotom's Pi launchers) onto Hoopa's route table as the single source of truth, eliminating duplicate port definitions.
-- **Layered `doctor` & Cross-Route `diff`**:
-  - Evidence-tiered `doctor`: ingress & probe exit IP/region + active subscription snapshot, client path attribution (explicit *"unknown"* when unproven), and invalid-port anti-leak / background-reuse self-check.
-  - Cross-route `diff`: same-account, same-version model catalog comparison (distinguishing *"not enumerable"* from empty) plus minimal real streaming verification.
+- **Generic Launch Profiles & Config Extensions** *(implemented)*:
+  - Built-in generic profiles (`generic`, `node`) and reusable `exec` / `--launch` command exports that resolve logical routes dynamically on every launch.
+  - User-configurable `env.profiles` in `config.yaml` (`extends`, `extra_env` with safe placeholders, optional `resident_warning`) with zero hardcoded personal or vendor tool names.
+- **Evidence-Tiered `doctor`** *(implemented)*:
+  - Layer 1 ingress reachability, listener ownership, subscription health, and explicit exit-IP probing.
+  - Layer 2 foreground child TCP path attribution (explicit `client path unknown` when unproven).
+  - Layer 3 invalid-port anti-leak / background-reuse self-check with challenge-response adapters.
+- **Userspace Tailscale Egress & On-Demand Gate** *(next milestone)*:
+  - First-class local Tailscale outbound support via official Mihomo `type: tailscale` (isolated `0700` `state-dir`, optional `exit-node`, `accept-routes`, Headscale `control-url`, `ts://` MagicDNS) plus clean coexistence rules (`100.64.0.0/10`, `*.ts.net`) when a host runs native `tailscaled`.
+  - Daemon-managed single-node, multi-port temporary Tailnet ingress (`gate`) orchestrating official unmodified `tailscaled --tun=userspace-networking` + `tailscale serve` in an isolated `0700` directory: private Tailnet only by default (Funnel disabled), loopback-only targets, TTL auto-shutdown (including restart cleanup), ephemeral node lifecycle, and event/notification hooks.
+
+> **Scope decisions**: Cross-route AI model catalog/streaming `diff` is intentionally outside Hoopa's network control-plane boundary. Interactive UI clients (`hoopa-ring.nvim`, standalone TUI) are decoupled from v0.3 so the standalone CLI ships clean and battle-tested first.
 
 ### Exit Criteria
-- `hoopa-ring.nvim` remains responsive during node timeouts and supports canceling latency tests without freezing Neovim.
-- Updating a route port in Hoopa propagates automatically to CLI, T3 ACP, and Pi without editing separate configs.
-- `doctor` accurately attributes verified client paths and catches background-reuse / `NO_PROXY` leaks in invalid-port tests.
-- `diff` cleanly reports model catalog differences and minimal streaming outcomes across routes.
+- Updating a route port or upstream in Hoopa propagates automatically to all saved `exec` / `--launch` invocations (built-in and custom `env.profiles`) with zero edits to external configs.
+- `doctor` accurately attributes verified client paths and catches bypass / `NO_PROXY` leaks in invalid-port trials.
+- Userspace Tailscale outbound connects without root and coexists cleanly with host Tailnet traffic; temporary Tailnet gates expose declared loopback ports over Tailnet, enforce TTL expiry (including across daemon restarts), and never enable public Funnel by default.
+- Live Tier 3 dogfooding validates real subscriptions, real notifications, and daily SSH workflows before cutting a public release.
 
 ---
 
-## v1.0 — Cross-Platform Support, Workstation Guardrails & Smooth Migration
+## v1.0 — Cross-Platform Support & Smooth Migration
 
-**Goal**: Complete cross-platform readiness across Linux, macOS, and Windows, deliver modular workstation guardrails, and provide seamless import and cutover from existing Mihomo setups.
+**Goal**: Deliver native parity across Linux, macOS, and Windows and provide seamless import and cutover from existing Mihomo configurations.
 
 ### Deliverables
 - **macOS & Windows Support**:
   - Native user config directories & secret permissions (Unix `0700`/`0600`, Windows ACLs).
-  - Cross-platform process execution (`exec` on Unix; child-process stdio, cancellation, and exit-code passthrough on Windows) verified end-to-end for CLI and ACP workflows.
-  - Platform-appropriate local control transports (Unix socket / Windows named pipe alongside loopback auth HTTP) and optional service auto-start hooks.
-- **Modular Workstation Guardrails**:
-  - Large-download audit (configurable size threshold + alert channel hook).
-  - Scheduled work-hours auto start/stop (respecting manual overrides).
-  - Idle-agent awareness & optional guard (safe default: notify-only when concurrent same-name sessions cannot be disambiguated).
-- **Migration, Coexistence & Distribution**:
-  - Import workflow from raw Mihomo profiles and single-script CLI setups (subscriptions, local whitelist/blacklist, GFWList, preferences) plus one-step rollback procedure.
-  - Optional automated read-only mirror synchronization of `clients/nvim/` to `poryatlas/hoopa-ring.nvim` once the `v1.0` Control API contract is locked.
+  - Cross-platform process execution (`exec` on Unix; child-process stdio, cancellation, and exit-code passthrough on Windows) verified end-to-end.
+  - Platform-appropriate local control transports (Unix socket / Windows named pipe alongside loopback auth HTTP) and optional OS service integration.
+  - Cross-platform userspace Tailscale egress and Gate support.
+- **Optional Transfer-Threshold Alerts**:
+  - Lightweight configurable high-transfer threshold alerts built directly on existing `meter` and `notify` pipelines (without a heavy application-guardrail subsystem or redundant built-in OS schedulers).
+- **Smooth Mihomo Migration & Coexistence**:
+  - Import workflow from raw Mihomo profiles and legacy shell setups (subscriptions, local whitelist/blacklist, GFWList, preferences) plus one-step rollback procedure.
 
 ### Exit Criteria
-- Core workflows (`env`, route selection, ACP stdio/cancellation, metering, notifications) pass verification across Linux, macOS, and Windows.
-- Imported setups run uninterrupted through a full subscription refresh, outage/rollback recovery cycle, and daily multi-agent workload without regressing to legacy wrapper scripts.
+- Core workflows (`env`, `run`, multi-route switching, metering, health alerts, `doctor`, userspace Tailscale) pass verification across Linux, macOS, and Windows.
+- Imported Mihomo configurations run uninterrupted through subscription refreshes, rollback recovery, and daily multi-route workloads.
 
 ---
 
 ## Future — Optional Pluggable Frontends
 
-Built strictly on top of the existing local Control API without modifying core logic, prioritized by real user demand:
+Built strictly on top of the existing local Control API without modifying core logic, added on demand as real workflows require them:
 
-- **Standalone Lean Go TUI**: Delivered if Neovim-less SSH environments demonstrate strong ongoing need for multi-pane terminal control (keyboard-first, no mouse-selection hijacking, narrow-pane single-column layout, ASCII fallback).
-- **Lightweight Web Console**: Optional embedded static Web UI accessible via SSH port forwarding for remote visual dashboards (Clash-Verge-style graphs, connection explorer, rule inspector).
-- **Additional Notification & Agent Integrations**: Native OS desktop notifications and new coding agent / IDE templates as workflows evolve.
+- **Neovim Route-Control Client (`hoopa-ring.nvim`)**: Thin optional Lua client under `clients/nvim/` (`lazy.nvim` `subdir`-ready) with splits for routes, groups/nodes (cancelable latency probes), active connections, usage/quota summaries, Tailscale gates, logs, fuzzy search, and register yanking.
+- **Standalone Lean Go TUI**: Keyboard-first multi-pane terminal UI for Neovim-less SSH hosts (no mouse-selection hijacking, narrow-pane layout, ASCII fallback).
+- **Lightweight Web Console**: Optional embedded static Web UI accessible via SSH port forwarding or a temporary Tailscale Gate for remote visual dashboards.
+- **Additional Notification Integrations**: Native OS desktop notifications and additional webhook templates as workflows evolve.
