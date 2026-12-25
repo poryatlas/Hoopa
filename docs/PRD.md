@@ -55,7 +55,7 @@ Hoopa explicitly distinguishes **three route semantics** (crucial because Mihomo
 | Route Type | Illustrative Example | Behavior & Guarantee |
 | --- | --- | --- |
 | **External Proxy Route** | `domestic` → `http://127.0.0.1:10802` | Points to a pre-existing external proxy. Hoopa manages route mapping, client env injection, and basic reachability/exit probes, without managing the upstream process. |
-| **Rule-Routed Exit** | `overseas` → Mihomo `10808` | Preserves local whitelist (`DIRECT`), blacklist (proxy group), and optional GFWList; unmatched traffic defaults to `DIRECT`. Covers everyday split-tunnel workstation traffic. |
+| **Rule-Routed Exit** | `overseas` → Mihomo `10808` | Supports `custom` (local whitelist `DIRECT`, blacklist proxy group, and optional GFWList with conservative `@@` direct exceptions), `hybrid` (local whitelist/blacklist ahead of sanitized subscription inline rules), and `subscription` rule modes; unmatched traffic falls back to `DIRECT` unless the subscription rules specify `MATCH`. Covers everyday split-tunnel workstation traffic. |
 | **Pinned / Strict Exit** | `overseas-us`, `sub-backup` → dedicated Mihomo `listener` | Forces all non-loopback traffic entering that listener through a bound subscription/group. Enforces **Fail-Closed**: if a subscription refresh empties the bound group, compilation blocks activation or binds explicitly to `REJECT`. |
 
 ### On-Demand Userspace Tailscale Gate (`Gates` — Ingress, Planned)
@@ -69,14 +69,14 @@ A symmetric, strictly optional control-plane abstraction for **time-bounded inbo
 ## 4. Functional Scope
 
 ### 4.1 Multi-Source Layered Configuration & Core Lifecycle
-- **Multi-Subscription Coexistence**: Cache and validate multiple subscriptions offline, isolate node names via subscription namespaces, and compile them into one official Mihomo runtime configuration so different routes can use different subscriptions concurrently.
+- **Multi-Subscription Coexistence**: Cache and validate multiple subscriptions offline, isolate node names via subscription namespaces, safely skip built-in non-remote pseudo-nodes (`direct`, `reject`, `reject-drop`, `pass`, `compatible`), sanitize supported inline subscription `rules:`, and compile them into one official Mihomo runtime configuration so different routes can use different subscriptions concurrently.
 - **Layered Enhancement Pipeline** (inspired by Clash Verge Rev):
   1. Raw subscription caches + external proxy declarations (+ planned local Tailscale outbound declarations);
-  2. Local routing policy (whitelist, blacklist, optional GFWList) preserved across all refreshes;
-  3. Logical route definitions (rule-routed and pinned listeners);
+  2. Local routing policy (whitelist, blacklist, optional GFWList with conservative domain-level `@@` direct exceptions and opt-in scheduled refresh) preserved across all refreshes;
+  3. Logical route definitions (rule-routed listeners with `custom`/`hybrid`/`subscription` rule modes, pinned Fail-Closed listeners, and optional route-level `select`/`url-test`/`fallback` failover strategies with manual override and `auto` return);
   4. Machine runtime settings (bind addresses, controller API, DNS, GeoData paths) + optional validated override escape hatch.
 - **Safe Activation & Rollback**: All changes run through pre-apply validation (`mihomo -t` + semantic checks for empty groups/missing targets), atomic daemon-owned publication, and automatic rollback to the last runtime-verified snapshot upon activation failure.
-- **Core Operations**: Official Mihomo start/stop/restart/logs, GeoData check & download, group/node listing and switching, cancelable latency tests, and active connection inspection/closing.
+- **Core Operations**: Official Mihomo start/stop/restart/logs, GeoData check & download, group/node listing and switching (including `best` fastest-node selection and `select <route> auto`), cancelable latency tests, and active connection inspection/closing.
 
 ### 4.2 Terminal Session Switching & Extensible Environment Profiles (`env`)
 Two high-frequency terminal workflows share the exact same route table:
