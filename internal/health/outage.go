@@ -36,6 +36,12 @@ func EpochKey(coreID string, pubSeq int64, candidateDigest string, targetsDigest
 // CandidateDigest hashes publication membership independent of inventory or
 // candidate order. Registration IDs are part of the identity of a candidate set.
 func CandidateDigest(routes []store.ProvenanceRoute, subs []store.ProvenanceSubscription) string {
+	return CandidateDigestWithPools(routes, subs, nil)
+}
+
+// CandidateDigestWithPools hashes routes, subscriptions, and optional pools.
+// When pools is empty, the output is identical to CandidateDigest.
+func CandidateDigestWithPools(routes []store.ProvenanceRoute, subs []store.ProvenanceSubscription, pools []store.ProvenancePool) string {
 	normalized := store.PublicationProvenance{
 		Routes:        append([]store.ProvenanceRoute{}, routes...),
 		Subscriptions: append([]store.ProvenanceSubscription{}, subs...),
@@ -55,6 +61,15 @@ func CandidateDigest(routes []store.ProvenanceRoute, subs []store.ProvenanceSubs
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
+	if len(pools) > 0 {
+		normalized.Pools = append([]store.ProvenancePool{}, pools...)
+		for i, p := range normalized.Pools {
+			normalized.Pools[i].EligibleCandidates = sortedSet(p.EligibleCandidates)
+		}
+		slices.SortFunc(normalized.Pools, func(a, b store.ProvenancePool) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+	}
 	raw, _ := json.Marshal(normalized)
 	return store.SHA256Hex(raw)
 }
@@ -100,11 +115,19 @@ type OutageSubscription struct {
 	CurrentCandidateDigest string // Optional membership to compare against the last probe.
 }
 
-// OutageInventory contains all current routes and active subscription
+type OutagePool struct {
+	store.ProvenancePool
+	Status                 string
+	Reason                 string
+	CurrentCandidateDigest string
+}
+
+// OutageInventory contains all current routes, pools, and active subscription
 // registrations. Subscription node membership comes from verified publication.
 type OutageInventory struct {
 	Routes        []OutageRoute
 	Subscriptions []OutageSubscription
+	Pools         []OutagePool
 }
 
 type RoundEvaluationInput struct {
@@ -112,6 +135,7 @@ type RoundEvaluationInput struct {
 	Config                store.EffectiveHealthOutageConfig
 	PreviousRoutes        map[string]OutageTrackState
 	PreviousSubscriptions map[string]OutageTrackState // Keyed by registration ID.
+	PreviousPools         map[string]OutageTrackState
 	RoundID               int64
 	TriggerKind           string
 	StartedAt             time.Time
@@ -135,11 +159,14 @@ const (
 	OpenRouteOutage             OutageTransitionKind = "open_route_outage"
 	ResolveRouteOutage          OutageTransitionKind = "resolve_route_outage"
 	SupersedeRouteOutage        OutageTransitionKind = "supersede_route_outage"
+	OpenPoolOutage              OutageTransitionKind = "open_pool_outage"
+	ResolvePoolOutage           OutageTransitionKind = "resolve_pool_outage"
+	SupersedePoolOutage         OutageTransitionKind = "supersede_pool_outage"
 )
 
 type OutageTransition struct {
 	Kind                      OutageTransitionKind
-	ScopeName                 string // Route name or subscription registration ID.
+	ScopeName                 string // Route name, pool name, or subscription registration ID.
 	Reason                    string
 	ExplainingRegistrationIDs []string
 }
@@ -148,22 +175,38 @@ type RoundEvaluationOutput struct {
 	Qualified         bool
 	Routes            map[string]OutageTrackState
 	Subscriptions     map[string]OutageTrackState // Keyed by registration ID.
-	RouteExplanations map[string][]string         // Route → explaining registration IDs.
+	Pools             map[string]OutageTrackState
+	RouteExplanations map[string][]string // Route → explaining registration IDs.
+	PoolExplanations  map[string][]string // Pool → explaining registration IDs.
 	Transitions       []OutageTransition
 }
 
 // ReconcileOutageInventory handles lifecycle supersession on settled inventory
 // changes, including when the core has stopped and a probe round cannot run.
 func ReconcileOutageInventory(inventory OutageInventory, previousRoutes, previousSubscriptions map[string]OutageTrackState) RoundEvaluationOutput {
+	return ReconcileOutageInventoryWithPools(inventory, previousRoutes, previousSubscriptions, nil)
+}
+
+// ReconcileOutageInventoryWithPools extends ReconcileOutageInventory with pool scopes.
+func ReconcileOutageInventoryWithPools(inventory OutageInventory, previousRoutes, previousSubscriptions, previousPools map[string]OutageTrackState) RoundEvaluationOutput {
 	out := RoundEvaluationOutput{
 		Routes:            make(map[string]OutageTrackState, len(inventory.Routes)),
 		Subscriptions:     make(map[string]OutageTrackState, len(inventory.Subscriptions)),
+		Pools:             make(map[string]OutageTrackState, len(inventory.Pools)),
 		RouteExplanations: make(map[string][]string),
+		PoolExplanations:  make(map[string][]string),
 	}
 	backedCandidates := make(map[string]bool)
 	for _, r := range inventory.Routes {
 		if r.ineligibleReason() == "" {
 			for _, node := range r.EligibleCandidates {
+				backedCandidates[node] = true
+			}
+		}
+	}
+	for _, p := range inventory.Pools {
+		if p.ineligibleReason() == "" {
+			for _, node := range p.EligibleCandidates {
 				backedCandidates[node] = true
 			}
 		}
@@ -185,9 +228,26 @@ func ReconcileOutageInventory(inventory OutageInventory, previousRoutes, previou
 		state := previousRoutes[r.Name]
 		out.Routes[r.Name] = out.reconcileScope(state, r.Name, r.ineligibleReason(), r.CurrentCandidateDigest, SupersedeRouteOutage)
 	}
+	for _, p := range inventory.Pools {
+		state := previousPools[p.Name]
+		out.Pools[p.Name] = out.reconcileScope(state, p.Name, p.ineligibleReason(), p.CurrentCandidateDigest, SupersedePoolOutage)
+	}
 	out.supersedeMissing(previousSubscriptions, out.Subscriptions, SupersedeSubscriptionOutage, "retired")
 	out.supersedeMissing(previousRoutes, out.Routes, SupersedeRouteOutage, "removed")
+	out.supersedeMissing(previousPools, out.Pools, SupersedePoolOutage, "removed")
 	return out
+}
+
+func (p OutagePool) ineligibleReason() string {
+	reason := poolIneligibleReason(p.Status, p.Reason, p.EmptyRejected)
+	switch {
+	case reason != "":
+		return reason
+	case len(p.EligibleCandidates) == 0:
+		return "no_eligible_candidates"
+	default:
+		return ""
+	}
 }
 
 func (r OutageRoute) ineligibleReason() string {
@@ -223,7 +283,7 @@ func (out *RoundEvaluationOutput) reconcileScope(state OutageTrackState, scope, 
 	case "unpublished", "empty_rejected", "core_stopped", "removed":
 		supersede = true
 	case "external_route", "isolated", "no_eligible_candidates":
-		supersede = kind == SupersedeRouteOutage
+		supersede = kind == SupersedeRouteOutage || kind == SupersedePoolOutage
 	}
 	if state.Open && supersede {
 		out.Transitions = append(out.Transitions, OutageTransition{Kind: kind, ScopeName: scope, Reason: reason})
@@ -250,10 +310,11 @@ func EvaluateOutageRound(in RoundEvaluationInput) RoundEvaluationOutput {
 		return RoundEvaluationOutput{
 			Routes:        resetPartialStreaks(in.PreviousRoutes, in.Config.MinConsecutiveRounds, reason),
 			Subscriptions: resetPartialStreaks(in.PreviousSubscriptions, in.Config.MinConsecutiveRounds, reason),
+			Pools:         resetPartialStreaks(in.PreviousPools, in.Config.MinConsecutiveRounds, reason),
 		}
 	}
 
-	out := ReconcileOutageInventory(in.OutageInventory, in.PreviousRoutes, in.PreviousSubscriptions)
+	out := ReconcileOutageInventoryWithPools(in.OutageInventory, in.PreviousRoutes, in.PreviousSubscriptions, in.PreviousPools)
 	out.Qualified = len(reachable) > 0
 	owners := make(map[string]string)
 	for _, s := range in.Subscriptions {
@@ -290,6 +351,7 @@ func EvaluateOutageRound(in RoundEvaluationInput) RoundEvaluationOutput {
 	}
 	if !out.Qualified {
 		out.Routes = resetPartialStreaks(out.Routes, in.Config.MinConsecutiveRounds, "no_tested_candidates")
+		out.Pools = resetPartialStreaks(out.Pools, in.Config.MinConsecutiveRounds, "no_tested_candidates")
 		return out
 	}
 	for _, r := range in.Routes {
@@ -318,6 +380,33 @@ func EvaluateOutageRound(in RoundEvaluationInput) RoundEvaluationOutput {
 			out.markFailed(&state, in, r.Name, OpenRouteOutage)
 		}
 		out.Routes[r.Name] = state
+	}
+	for _, p := range in.Pools {
+		if p.ineligibleReason() != "" {
+			continue
+		}
+		state := out.Pools[p.Name]
+		state.LastProbeAt = &in.CompletedAt
+		state.CandidateDigest = p.CurrentCandidateDigest
+		state.LastRoundID = in.RoundID
+		_, _, passed := candidateEvidence(p.EligibleCandidates, reachable)
+		if passed {
+			out.markHealthy(&state, p.Name, ResolvePoolOutage)
+		} else if ids := explainingSubscriptions(p.EligibleCandidates, owners, out.Subscriptions); len(ids) != 0 {
+			out.PoolExplanations[p.Name] = ids
+			if state.Open {
+				out.Transitions = append(out.Transitions, OutageTransition{
+					Kind: SupersedePoolOutage, ScopeName: p.Name, Reason: "subscription_outage",
+					ExplainingRegistrationIDs: ids,
+				})
+				state.Open = false
+			}
+			state.clearStreak()
+			state.State, state.Reason = "outage", "subscription_outage"
+		} else {
+			out.markFailed(&state, in, p.Name, OpenPoolOutage)
+		}
+		out.Pools[p.Name] = state
 	}
 	return out
 }
@@ -349,25 +438,41 @@ func (in RoundEvaluationInput) candidateResults() (map[string]bool, string) {
 		return nil, ""
 	}
 	reachable := make(map[string]bool)
+	evaluateNode := func(node string) bool {
+		if _, seen := reachable[node]; seen {
+			return true
+		}
+		passed := false
+		for _, target := range in.QualifyingTargets {
+			switch in.Probes[node][target] {
+			case CandidateReachable:
+				passed = true
+			case CandidateTargetFailed:
+			default: // Missing result or controller failure invalidates the round.
+				return false
+			}
+		}
+		reachable[node] = passed
+		return true
+	}
 	for _, r := range in.Routes {
 		if r.ineligibleReason() != "" {
 			continue
 		}
 		for _, node := range r.EligibleCandidates {
-			if _, seen := reachable[node]; seen {
-				continue
+			if !evaluateNode(node) {
+				return nil, "interrupted"
 			}
-			passed := false
-			for _, target := range in.QualifyingTargets {
-				switch in.Probes[node][target] {
-				case CandidateReachable:
-					passed = true
-				case CandidateTargetFailed:
-				default: // Missing result or controller failure invalidates the round.
-					return nil, "interrupted"
-				}
+		}
+	}
+	for _, p := range in.Pools {
+		if p.ineligibleReason() != "" {
+			continue
+		}
+		for _, node := range p.EligibleCandidates {
+			if !evaluateNode(node) {
+				return nil, "interrupted"
 			}
-			reachable[node] = passed
 		}
 	}
 	return reachable, ""

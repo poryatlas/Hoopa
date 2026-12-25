@@ -49,6 +49,7 @@ type delayResult struct {
 type delayPlan struct {
 	request          delayRequest
 	name, snapshotID string
+	isPool           bool
 	generation       uint64
 	epoch            uint64
 	dirtySeq         uint64
@@ -171,29 +172,60 @@ func (s *Server) prepareDelay(ctx context.Context, plan *delayPlan, active store
 	if err != nil {
 		return err
 	}
-	if !published {
-		if slices.ContainsFunc(inputs.routes, func(r route.Route) bool { return r.Name == plan.name }) {
+	var bundle store.SnapshotBundle
+	var bundleErr error
+	if plan.snapshotID != "" {
+		bundle, bundleErr = s.managedBundle(plan.snapshotID)
+	}
+	var groupName string
+	var probeDefault, probeAllowed []string
+	if published {
+		if plan.coreID.PID == 0 {
+			return coreStopped()
+		}
+		if active.Status != "available" {
+			return routeUnavailable(plan.name, active.Reason)
+		}
+		if bundleErr != nil {
+			return routeUnavailable(plan.name, "snapshot_corrupt")
+		}
+		index := slices.IndexFunc(bundle.Manifest.Routes, func(r store.SnapshotRoute) bool { return r.Name == plan.name })
+		if index < 0 {
 			return routeUnavailable(plan.name, "unpublished")
 		}
-		return store.ControlError("route_not_found", "Route does not exist", map[string]any{"route": store.Redact(plan.name)})
-	}
-	if plan.coreID.PID == 0 {
-		return coreStopped()
-	}
-	if active.Status != "available" {
-		return routeUnavailable(plan.name, active.Reason)
-	}
-	bundle, err := s.managedBundle(plan.snapshotID)
-	if err != nil {
-		return routeUnavailable(plan.name, "snapshot_corrupt")
-	}
-	index := slices.IndexFunc(bundle.Manifest.Routes, func(r store.SnapshotRoute) bool { return r.Name == plan.name })
-	if index < 0 {
-		return routeUnavailable(plan.name, "unpublished")
-	}
-	r := bundle.Manifest.Routes[index]
-	if r.EmptyRejected || len(r.Candidates) == 0 {
-		return routeUnavailable(plan.name, "empty_rejected")
+		r := bundle.Manifest.Routes[index]
+		if r.GroupName == "" {
+			return invalidDelay("Route has no direct selector; probe an outbound pool instead")
+		}
+		if r.EmptyRejected || len(r.Candidates) == 0 {
+			return routeUnavailable(plan.name, "empty_rejected")
+		}
+		groupName = r.GroupName
+		probeDefault = r.Candidates
+		probeAllowed = r.Candidates
+	} else {
+		pIdx := -1
+		if plan.snapshotID != "" && bundleErr == nil {
+			pIdx = slices.IndexFunc(bundle.Manifest.Pools, func(p store.SnapshotPool) bool { return p.Name == plan.name })
+		}
+		if pIdx < 0 {
+			if slices.ContainsFunc(inputs.routes, func(r route.Route) bool { return r.Name == plan.name }) ||
+				slices.ContainsFunc(inputs.pools, func(p route.Pool) bool { return p.Name == plan.name }) {
+				return routeUnavailable(plan.name, "unpublished")
+			}
+			return store.ControlError("route_not_found", "Route does not exist", map[string]any{"route": store.Redact(plan.name)})
+		}
+		if plan.coreID.PID == 0 {
+			return coreStopped()
+		}
+		p := bundle.Manifest.Pools[pIdx]
+		if p.EmptyRejected || len(p.Members) == 0 {
+			return routeUnavailable(plan.name, "empty_rejected")
+		}
+		plan.isPool = true
+		groupName = p.GroupName
+		probeDefault = p.Members
+		probeAllowed = append(slices.Clone(p.Members), p.Candidates...)
 	}
 	runtime, err := core.ReadRuntime(s.state)
 	if err != nil {
@@ -217,14 +249,18 @@ func (s *Server) prepareDelay(ctx context.Context, plan *delayPlan, active store
 		}
 		return coreStopped()
 	}
-	plan.groupName = r.GroupName
+	plan.groupName = groupName
 	if err := s.checkProbeTaint(plan); err != nil {
 		return err
 	}
 	if plan.request.stale(plan.generation, plan.snapshotID) {
 		return delayConflict()
 	}
-	plan.nodes, err = effectiveProbeNodes(plan.request.Nodes, r.Candidates)
+	reqNodes := plan.request.Nodes
+	if len(reqNodes) == 0 {
+		reqNodes = probeDefault
+	}
+	plan.nodes, err = effectiveProbeNodes(reqNodes, probeAllowed)
 	if err != nil {
 		return err
 	}
@@ -309,10 +345,12 @@ func (s *Server) delayPreflightLimit(plan *delayPlan, published bool, ceiling ti
 			}
 		}
 		nodeCount = len(seen)
-	} else if published && plan.snapshotID != "" {
+	} else if plan.snapshotID != "" {
 		if bundle, err := s.managedBundle(plan.snapshotID); err == nil {
 			if idx := slices.IndexFunc(bundle.Manifest.Routes, func(r store.SnapshotRoute) bool { return r.Name == plan.name }); idx >= 0 {
 				nodeCount = len(bundle.Manifest.Routes[idx].Candidates)
+			} else if pIdx := slices.IndexFunc(bundle.Manifest.Pools, func(p store.SnapshotPool) bool { return p.Name == plan.name }); pIdx >= 0 {
+				nodeCount = len(bundle.Manifest.Pools[pIdx].Members)
 			}
 		}
 	}

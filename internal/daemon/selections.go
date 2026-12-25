@@ -24,6 +24,7 @@ const (
 type ManualSelections struct {
 	SchemaVersion string                    `json:"schema_version"`
 	Routes        map[string]RouteSelection `json:"routes"`
+	Pools         map[string]RouteSelection `json:"pools,omitempty"`
 }
 
 type RouteSelection struct {
@@ -62,7 +63,7 @@ func readSelections(state *store.Root) (ManualSelections, error) {
 // order and optional route auto group. The persisted effective value is a cache
 // of this calculation.
 func ExpectedSelection(desiredNode string, r store.SnapshotRoute) (string, bool) {
-	if r.EmptyRejected || len(r.Candidates) == 0 {
+	if r.GroupName == "" || r.EmptyRejected || len(r.Candidates) == 0 {
 		return "", false
 	}
 	defaultChoice := r.Candidates[0]
@@ -81,10 +82,38 @@ func ExpectedSelection(desiredNode string, r store.SnapshotRoute) (string, bool)
 	return defaultChoice, true
 }
 
+// ExpectedPoolSelection derives the active selection for a published pool.
+func ExpectedPoolSelection(desiredNode string, p store.SnapshotPool) (string, bool) {
+	if p.GroupName == "" || p.EmptyRejected || len(p.Members) == 0 {
+		return "", false
+	}
+	defaultChoice := p.Members[0]
+	if p.AutoGroupName != "" {
+		defaultChoice = p.AutoGroupName
+	}
+	if desiredNode == "" {
+		return defaultChoice, false
+	}
+	if p.AutoGroupName != "" && desiredNode == p.AutoGroupName {
+		return p.AutoGroupName, false
+	}
+	if slices.Contains(p.Members, desiredNode) {
+		return desiredNode, false
+	}
+	return defaultChoice, true
+}
+
 func (m ManualSelections) expected(r store.SnapshotRoute) RouteSelection {
 	s := m.Routes[r.Name]
 	s.DesiredNode = sanitizeSelectionNode(s.DesiredNode)
 	s.EffectiveNode, s.FallbackActive = ExpectedSelection(s.DesiredNode, r)
+	return s
+}
+
+func (m ManualSelections) expectedPool(p store.SnapshotPool) RouteSelection {
+	s := m.Pools[p.Name]
+	s.DesiredNode = sanitizeSelectionNode(s.DesiredNode)
+	s.EffectiveNode, s.FallbackActive = ExpectedPoolSelection(s.DesiredNode, p)
 	return s
 }
 
@@ -103,9 +132,12 @@ func sanitizeSelectionNode(node string) string {
 	return subName + "::" + safe + "~" + store.SHA256Hex([]byte(raw))[:8]
 }
 
-func (s *Server) reconcileSelections(selections ManualSelections, routes []store.SnapshotRoute) error {
+func (s *Server) reconcileSelections(selections ManualSelections, routes []store.SnapshotRoute, pools ...[]store.SnapshotPool) error {
 	changed := false
 	for _, r := range routes {
+		if r.GroupName == "" {
+			continue
+		}
 		before, persisted := selections.Routes[r.Name]
 		if !persisted {
 			continue
@@ -117,16 +149,33 @@ func (s *Server) reconcileSelections(selections ManualSelections, routes []store
 			changed = true
 		}
 	}
+	if len(pools) > 0 && len(selections.Pools) > 0 {
+		for _, p := range pools[0] {
+			before, persisted := selections.Pools[p.Name]
+			if !persisted {
+				continue
+			}
+			after := selections.expectedPool(p)
+			if before != after {
+				after.UpdatedAt = time.Now().UTC()
+				selections.Pools[p.Name] = after
+				changed = true
+			}
+		}
+	}
 	if !changed {
 		return nil
 	}
 	return s.writeStateJSON(selectionsFile, selections)
 }
 
-func selectionSummary(selections ManualSelections, routes []store.SnapshotRoute) ([]selectionResult, []store.FallbackNotice) {
+func selectionSummary(selections ManualSelections, routes []store.SnapshotRoute, pools ...[]store.SnapshotPool) ([]selectionResult, []store.FallbackNotice) {
 	results := make([]selectionResult, 0, len(routes))
 	notices := make([]store.FallbackNotice, 0)
 	for _, r := range routes {
+		if r.GroupName == "" {
+			continue
+		}
 		expected := selections.expected(r)
 		results = append(results, selectionResult{
 			Route: r.Name, GroupName: r.GroupName, DesiredNode: expected.DesiredNode,
@@ -138,6 +187,22 @@ func selectionSummary(selections ManualSelections, routes []store.SnapshotRoute)
 				Route: r.Name, DesiredNode: expected.DesiredNode, EffectiveNode: expected.EffectiveNode,
 				Reason: "desired_node_missing",
 			})
+		}
+	}
+	if len(pools) > 0 {
+		for _, p := range pools[0] {
+			expected := selections.expectedPool(p)
+			results = append(results, selectionResult{
+				Route: p.Name, GroupName: p.GroupName, DesiredNode: expected.DesiredNode,
+				EffectiveNode: expected.EffectiveNode, LiveNode: expected.EffectiveNode,
+				SelectionSynced: true, FallbackActive: expected.FallbackActive,
+			})
+			if expected.FallbackActive {
+				notices = append(notices, store.FallbackNotice{
+					Route: p.Name, DesiredNode: expected.DesiredNode, EffectiveNode: expected.EffectiveNode,
+					Reason: "desired_node_missing",
+				})
+			}
 		}
 	}
 	slices.SortFunc(results, func(a, b selectionResult) int { return strings.Compare(a.Route, b.Route) })
@@ -165,16 +230,20 @@ func routeUnavailable(name, reason string) *store.ErrorInfo {
 
 // putSelector uses PID-bound WAL for every selector PUT, including replay.
 func (s *Server) putSelector(ctx context.Context, runtime *core.CoreRuntimeState, client *core.Client, r store.SnapshotRoute, node string) error {
+	return s.putSelectorGroup(ctx, runtime, client, r.Name, r.GroupName, node)
+}
+
+func (s *Server) putSelectorGroup(ctx context.Context, runtime *core.CoreRuntimeState, client *core.Client, name, groupName, node string) error {
 	groups, err := s.taintedGroups(runtime)
 	if err != nil {
 		return err
 	}
-	if slices.Contains(groups, r.GroupName) {
-		return routeUnavailable(r.Name, "selector_write_unconfirmed")
+	if slices.Contains(groups, groupName) {
+		return routeUnavailable(name, "selector_write_unconfirmed")
 	}
 	taint := route.SelectorTaint{
 		CoreIdentity:  runtime.CoreIdentity,
-		TaintedGroups: sortedUnion(groups, []string{r.GroupName}),
+		TaintedGroups: sortedUnion(groups, []string{groupName}),
 	}
 	if err := s.writeStateJSON(taintFile, taint); err != nil {
 		s.noteUnsynced(err)
@@ -187,12 +256,12 @@ func (s *Server) putSelector(ctx context.Context, runtime *core.CoreRuntimeState
 	var result core.MutationResult
 	var putErr error
 	if s.opts.putSelector != nil {
-		result, putErr = s.opts.putSelector(rpc, client, r.GroupName, node)
+		result, putErr = s.opts.putSelector(rpc, client, groupName, node)
 	} else {
-		result, putErr = client.PutGroup(rpc, r.GroupName, node)
+		result, putErr = client.PutGroup(rpc, groupName, node)
 	}
 	if putErr != nil && result.WroteAnyByte && !result.ResponseReceived {
-		info := routeUnavailable(r.Name, "selector_write_unconfirmed")
+		info := routeUnavailable(name, "selector_write_unconfirmed")
 		info.Details["disk_replaced"] = false
 		info.Details["selection_synced"] = false
 		return info
@@ -224,7 +293,7 @@ func (s *Server) readGroup(ctx context.Context, client *core.Client, group strin
 	return client.GetGroup(rpc, group)
 }
 
-func (s *Server) replaySelections(ctx context.Context, work *activation, routes []store.SnapshotRoute, names []string, selections ManualSelections) error {
+func (s *Server) replaySelections(ctx context.Context, work *activation, routes []store.SnapshotRoute, names []string, selections ManualSelections, pools ...[]store.SnapshotPool) error {
 	if work.runtime == nil {
 		return errors.New("managed core disappeared during selector replay")
 	}
@@ -237,7 +306,7 @@ func (s *Server) replaySelections(ctx context.Context, work *activation, routes 
 	}
 	defer client.CloseIdleConnections()
 	for _, r := range routes {
-		if r.EmptyRejected || !slices.Contains(names, r.Name) {
+		if r.GroupName == "" || r.EmptyRejected || !slices.Contains(names, r.Name) {
 			continue
 		}
 		expected := selections.expected(r).EffectiveNode
@@ -253,30 +322,70 @@ func (s *Server) replaySelections(ctx context.Context, work *activation, routes 
 			return fmt.Errorf("selector %q did not read back the expected node", r.GroupName)
 		}
 	}
+	if len(pools) > 0 {
+		for _, p := range pools[0] {
+			if p.GroupName == "" || p.EmptyRejected || !slices.Contains(names, p.Name) {
+				continue
+			}
+			expected := selections.expectedPool(p).EffectiveNode
+			group, err := s.readGroup(ctx, client, p.GroupName)
+			if err == nil && group.Now == expected {
+				continue
+			}
+			if err := s.putSelectorGroup(ctx, work.runtime, client, p.Name, p.GroupName, expected); err != nil {
+				return err
+			}
+			group, err = s.readGroup(ctx, client, p.GroupName)
+			if err != nil || group.Now != expected {
+				return fmt.Errorf("selector %q did not read back the expected node", p.GroupName)
+			}
+		}
+	}
 	return nil
 }
 
-func replayableNames(routes []store.SnapshotRoute) []string {
+func replayableNames(routes []store.SnapshotRoute, pools ...[]store.SnapshotPool) []string {
 	names := make([]string, 0, len(routes))
 	for _, r := range routes {
-		if !r.EmptyRejected {
+		if r.GroupName != "" && !r.EmptyRejected {
 			names = append(names, r.Name)
+		}
+	}
+	if len(pools) > 0 {
+		for _, p := range pools[0] {
+			if p.GroupName != "" && !p.EmptyRejected {
+				names = append(names, p.Name)
+			}
 		}
 	}
 	return names
 }
 
-func (s *Server) divergedSelections(ctx context.Context, client *core.Client, routes []store.SnapshotRoute, selections ManualSelections) (names []string, uncertain bool) {
+func (s *Server) divergedSelections(ctx context.Context, client *core.Client, routes []store.SnapshotRoute, selections ManualSelections, pools ...[]store.SnapshotPool) (names []string, uncertain bool) {
 	for _, r := range routes {
-		if r.EmptyRejected {
+		if r.GroupName == "" || r.EmptyRejected {
 			continue
 		}
 		group, err := s.readGroup(ctx, client, r.GroupName)
 		switch {
 		case err != nil:
-			return replayableNames(routes), true
+			return replayableNames(routes, pools...), true
 		case group.Now != selections.expected(r).EffectiveNode:
 			names = append(names, r.Name)
+		}
+	}
+	if len(pools) > 0 {
+		for _, p := range pools[0] {
+			if p.GroupName == "" || p.EmptyRejected {
+				continue
+			}
+			group, err := s.readGroup(ctx, client, p.GroupName)
+			switch {
+			case err != nil:
+				return replayableNames(routes, pools...), true
+			case group.Now != selections.expectedPool(p).EffectiveNode:
+				names = append(names, p.Name)
+			}
 		}
 	}
 	return names, false

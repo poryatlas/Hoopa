@@ -21,6 +21,7 @@ import (
 type statusInputs struct {
 	config        store.Config
 	routes        []route.Route
+	pools         []route.Pool
 	subscriptions []subscriptionSummary
 }
 
@@ -51,6 +52,11 @@ func loadStatusInputs(ctx context.Context, paths store.Paths, listen string, sum
 		return inputs, err
 	}
 	inputs.routes = file.Routes
+	poolsFile, err := route.LoadPools(lock)
+	if err != nil {
+		return inputs, err
+	}
+	inputs.pools = poolsFile.Pools
 	if summaries {
 		inputs.subscriptions, err = readSubscriptionSummaries(paths, lock.Root())
 	}

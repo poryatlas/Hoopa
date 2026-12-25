@@ -46,6 +46,14 @@ CREATE TABLE IF NOT EXISTS route_inventory_snapshot (
 	updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS pool_inventory_snapshot (
+	pool_name TEXT PRIMARY KEY,
+	pool_kind TEXT NOT NULL CHECK (pool_kind IN ('leaf', 'composite')),
+	status TEXT NOT NULL,
+	reason TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS subscription_health_state (
 	registration_id TEXT PRIMARY KEY,
 	subscription_name TEXT NOT NULL,
@@ -100,6 +108,7 @@ CREATE TABLE IF NOT EXISTS conn_checkpoints (
 	process_name TEXT NOT NULL,
 	domain TEXT NOT NULL,
 	node_name TEXT NOT NULL,
+	pool_name TEXT NOT NULL DEFAULT '',
 	traffic_class TEXT NOT NULL CHECK (traffic_class IN ('proxied', 'direct', 'unattributed')),
 	PRIMARY KEY (segment_id, conn_id, conn_start)
 );
@@ -182,6 +191,31 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 	PRIMARY KEY (utc_day, dimension, dim_key, traffic_class, registration_id)
 );
 
+CREATE TABLE IF NOT EXISTS usage_pool_hourly (
+	bucket_hour TEXT NOT NULL,
+	dim_key TEXT NOT NULL,
+	traffic_class TEXT NOT NULL CHECK (traffic_class IN ('proxied', 'direct', 'unattributed', 'overflow')),
+	registration_id TEXT NOT NULL,
+	upload_bytes INTEGER NOT NULL,
+	download_bytes INTEGER NOT NULL,
+	conn_count INTEGER NOT NULL DEFAULT 0,
+	sampling_ambiguous INTEGER NOT NULL DEFAULT 0 CHECK (sampling_ambiguous IN (0, 1)),
+	PRIMARY KEY (bucket_hour, dim_key, traffic_class, registration_id)
+);
+
+CREATE TABLE IF NOT EXISTS usage_pool_daily (
+	utc_day TEXT NOT NULL,
+	dim_key TEXT NOT NULL,
+	traffic_class TEXT NOT NULL CHECK (traffic_class IN ('proxied', 'direct', 'unattributed', 'overflow')),
+	registration_id TEXT NOT NULL,
+	upload_bytes INTEGER NOT NULL,
+	download_bytes INTEGER NOT NULL,
+	conn_count INTEGER NOT NULL DEFAULT 0,
+	sampling_ambiguous INTEGER NOT NULL DEFAULT 0 CHECK (sampling_ambiguous IN (0, 1)),
+	overflow_truncated INTEGER NOT NULL DEFAULT 0 CHECK (overflow_truncated IN (0, 1)),
+	PRIMARY KEY (utc_day, dim_key, traffic_class, registration_id)
+);
+
 CREATE TABLE IF NOT EXISTS publication_provenance (
 	publication_seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	tx_id TEXT NOT NULL UNIQUE,
@@ -191,7 +225,8 @@ CREATE TABLE IF NOT EXISTS publication_provenance (
 	published_at TEXT NOT NULL,
 	provenance_known INTEGER NOT NULL CHECK (provenance_known IN (0, 1)),
 	subscriptions_json TEXT NOT NULL,
-	routes_json TEXT NOT NULL
+	routes_json TEXT NOT NULL,
+	pools_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS quota_ingest_cursors (
@@ -242,7 +277,7 @@ CREATE TABLE IF NOT EXISTS outage_rounds (
 );
 
 CREATE TABLE IF NOT EXISTS outage_state (
-	scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription')),
+	scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool')),
 	scope_name TEXT NOT NULL,
 	availability_state TEXT NOT NULL CHECK (availability_state IN ('healthy', 'degraded', 'outage', 'indeterminate', 'unknown', 'ineligible')),
 	reason TEXT NOT NULL DEFAULT '',
@@ -264,7 +299,7 @@ CREATE TABLE IF NOT EXISTS incidents (
 	incident_key TEXT NOT NULL,
 	event_type TEXT NOT NULL,
 	severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
-	scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'core')),
+	scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool', 'core')),
 	scope_name TEXT NOT NULL,
 	affected_routes_json TEXT NOT NULL,
 	state TEXT NOT NULL CHECK (state IN ('open', 'resolved', 'superseded', 'completed')),
@@ -293,7 +328,7 @@ CREATE TABLE IF NOT EXISTS events (
 	transition TEXT NOT NULL CHECK (transition IN ('opened', 'escalated', 'recovered', 'superseded', 'completed', 'test')),
 	event_type TEXT NOT NULL,
 	severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
-	scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'core')),
+	scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool', 'core')),
 	scope_name TEXT NOT NULL,
 	summary TEXT NOT NULL,
 	context_json TEXT NOT NULL,
@@ -348,6 +383,8 @@ var telemetryColumns = [...]struct{ table, name, definition, backfill string }{
 		WHERE last_probe_at IS NOT NULL AND availability_state IN ('healthy', 'outage', 'indeterminate')`},
 	{"usage_hourly", "conn_count", "INTEGER NOT NULL DEFAULT 0", ""},
 	{"usage_daily", "conn_count", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"conn_checkpoints", "pool_name", "TEXT NOT NULL DEFAULT ''", ""},
+	{"publication_provenance", "pools_json", "TEXT NOT NULL DEFAULT '[]'", ""},
 }
 
 const repairOpenedExpiry = `
@@ -451,5 +488,11 @@ func retainedQuotaTickUncertainty(ctx context.Context, tx *sql.Tx) (string, erro
 func hasTelemetryColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
 	var exists bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name = ?)`, table, column).Scan(&exists)
+	return exists, err
+}
+
+func hasTelemetryTable(ctx context.Context, tx *sql.Tx, table string) (bool, error) {
+	var exists bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)`, table).Scan(&exists)
 	return exists, err
 }

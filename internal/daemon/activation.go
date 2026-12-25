@@ -339,18 +339,18 @@ func (s *Server) verifyActivation(ctx context.Context, tx store.ApplyTransaction
 	if err != nil {
 		return err
 	}
-	if err := s.replaySelections(ctx, work, bundle.Manifest.Routes, replayableNames(bundle.Manifest.Routes), selections); err != nil {
+	if err := s.replaySelections(ctx, work, bundle.Manifest.Routes, replayableNames(bundle.Manifest.Routes, bundle.Manifest.Pools), selections, bundle.Manifest.Pools); err != nil {
 		return err
 	}
-	return s.finishSelections(work, selections, bundle.Manifest.Routes)
+	return s.finishSelections(work, selections, bundle.Manifest.Routes, bundle.Manifest.Pools)
 }
 
-func (s *Server) finishSelections(work *activation, selections ManualSelections, routes []store.SnapshotRoute) error {
-	if err := s.reconcileSelections(selections, routes); err != nil {
+func (s *Server) finishSelections(work *activation, selections ManualSelections, routes []store.SnapshotRoute, pools ...[]store.SnapshotPool) error {
+	if err := s.reconcileSelections(selections, routes, pools...); err != nil {
 		s.noteUnsynced(err)
 		return err
 	}
-	work.selections, work.notices = selectionSummary(selections, routes)
+	work.selections, work.notices = selectionSummary(selections, routes, pools...)
 	return nil
 }
 

@@ -185,7 +185,7 @@ func (s *Server) planApply(ctx context.Context, work *activation, secret string,
 			return applyPlan{}, err
 		}
 		defer client.CloseIdleConnections()
-		plan.replay, _ = s.divergedSelections(ctx, client, manifest.Routes, plan.selections)
+		plan.replay, _ = s.divergedSelections(ctx, client, manifest.Routes, plan.selections, manifest.Pools)
 		plan.affected = sortedUnion(metadataChanges(prior.Manifest.Routes, manifest.Routes), plan.replay)
 		if manifest.SnapshotID == s.current.ActiveSnapshotID &&
 			plan.candidate.ProvenanceID == s.current.ActiveProvenanceID &&
@@ -222,7 +222,7 @@ func (s *Server) publishApply(ctx context.Context, plan applyPlan, secret string
 	}
 	bundle, work := plan.candidate.SnapshotBundle, plan.work
 	if plan.mode == "noop" {
-		work.selections, work.notices = selectionSummary(plan.selections, bundle.Manifest.Routes)
+		work.selections, work.notices = selectionSummary(plan.selections, bundle.Manifest.Routes, bundle.Manifest.Pools)
 		result, err := s.noChangeRecord(work, plan.operation, "noop", nil)
 		return result, false, err
 	}
@@ -248,10 +248,10 @@ func (s *Server) publishApply(ctx context.Context, plan applyPlan, secret string
 	case "metadata_only":
 		err = s.verifyEndpoints(settlement, work, bundle.Manifest, allEndpoints(tx), false)
 		if err == nil {
-			err = s.replaySelections(settlement, work, bundle.Manifest.Routes, plan.replay, plan.selections)
+			err = s.replaySelections(settlement, work, bundle.Manifest.Routes, plan.replay, plan.selections, bundle.Manifest.Pools)
 		}
 		if err == nil {
-			err = s.finishSelections(work, plan.selections, bundle.Manifest.Routes)
+			err = s.finishSelections(work, plan.selections, bundle.Manifest.Routes, bundle.Manifest.Pools)
 		}
 	case "reload":
 		err = s.reload(settlement, tx.TxID, work, bundle.Manifest.SnapshotID, bundle.YAML)

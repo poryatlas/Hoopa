@@ -51,8 +51,10 @@ func (s *Server) checkDelayLocked(ctx context.Context, plan *delayPlan) error {
 	if s.currentBudgetCoreID != plan.coreID {
 		return delayConflict()
 	}
-	if active := s.budgetRoutes[plan.name]; active.Status != "available" {
-		return routeUnavailable(plan.name, active.Reason)
+	if !plan.isPool {
+		if active := s.budgetRoutes[plan.name]; active.Status != "available" {
+			return routeUnavailable(plan.name, active.Reason)
+		}
 	}
 	return nil
 }

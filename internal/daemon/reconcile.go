@@ -238,7 +238,7 @@ func (s *Server) recoverMetadata(ctx context.Context, tx *store.ApplyTransaction
 		return false, nil
 	}
 	defer client.CloseIdleConnections()
-	diverged, uncertain := s.divergedSelections(ctx, client, bundle.Manifest.Routes, selections)
+	diverged, uncertain := s.divergedSelections(ctx, client, bundle.Manifest.Routes, selections, bundle.Manifest.Pools)
 	if uncertain {
 		return false, nil
 	}
@@ -249,13 +249,13 @@ func (s *Server) recoverMetadata(ctx context.Context, tx *store.ApplyTransaction
 			return false, err
 		}
 	}
-	if err := s.replaySelections(ctx, work, bundle.Manifest.Routes, diverged, selections); err != nil {
+	if err := s.replaySelections(ctx, work, bundle.Manifest.Routes, diverged, selections, bundle.Manifest.Pools); err != nil {
 		if blocked := s.settlementBlocked(err); blocked != nil {
 			return false, blocked
 		}
 		return false, s.widenTransaction(ctx, tx, "restart", bundle.Manifest, platform.FileIdentity{})
 	}
-	if err := s.finishSelections(work, selections, bundle.Manifest.Routes); err != nil {
+	if err := s.finishSelections(work, selections, bundle.Manifest.Routes, bundle.Manifest.Pools); err != nil {
 		return false, s.settlementBlocked(err)
 	}
 	now := time.Now().UTC()
@@ -693,9 +693,9 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 		return s.passiveUpdate(next)
 	}
 	defer s.advanceEpoch()
-	err = s.replaySelections(ctx, work, routes, divergedUntaintedRoutes, selections)
+	err = s.replaySelections(ctx, work, routes, divergedUntaintedRoutes, selections, bundle.Manifest.Pools)
 	if err == nil {
-		err = s.finishSelections(work, selections, routes)
+		err = s.finishSelections(work, selections, routes, bundle.Manifest.Pools)
 	}
 	if err != nil {
 		if widenErr := s.widenTransaction(ctx, &tx, "restart", bundle.Manifest, platform.FileIdentity{}); widenErr != nil {
