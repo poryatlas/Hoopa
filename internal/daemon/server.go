@@ -89,6 +89,7 @@ type Server struct {
 	budgetSealing       bool
 	budgetSealed        bool
 	budgetRoutes        map[string]store.ActiveRouteState
+	budgetCoreHealth    string
 	currentBudgetCoreID route.CoreIdentity
 	probeWindow         *probeWindow
 	probeWindowDirty    bool
@@ -607,6 +608,7 @@ func (s *Server) publishMemory(state store.RuntimeState) {
 	}
 	s.budgetSnapshotID = state.ActiveSnapshotID
 	s.budgetRoutes = maps.Clone(state.Routes)
+	s.budgetCoreHealth = state.CoreHealth
 	s.budgetDirty = false
 	s.unreconciledCoreDrift.Store(false)
 	s.probeBudgetCond.Broadcast()

@@ -646,7 +646,7 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 			continue
 		case tainted:
 			markRouteUnavailable(&next, r.Name, "selection_replay_failed")
-		case !r.EmptyRejected:
+		case r.GroupName != "" && !r.EmptyRejected && !r.BreakerTripped:
 			group, err := s.readGroup(ctx, client, r.GroupName)
 			if err != nil || group.Now == "" {
 				unreadableUntaintedRoutes = append(unreadableUntaintedRoutes, r.Name)
@@ -654,6 +654,21 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 			} else if group.Now != selections.expected(r).EffectiveNode {
 				divergedUntaintedRoutes = append(divergedUntaintedRoutes, r.Name)
 			}
+		}
+	}
+	for _, p := range bundle.Manifest.Pools {
+		if p.GroupName == "" || p.EmptyRejected || p.BreakerTripped {
+			continue
+		}
+		if slices.Contains(taints, p.GroupName) {
+			next.CoreHealth = "degraded"
+			continue
+		}
+		group, err := s.readGroup(ctx, client, p.GroupName)
+		if err != nil || group.Now == "" {
+			next.CoreHealth = "degraded"
+		} else if group.Now != selections.expectedPool(p).EffectiveNode {
+			divergedUntaintedRoutes = append(divergedUntaintedRoutes, p.Name)
 		}
 	}
 	if len(taints) > 0 {
@@ -664,7 +679,7 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 		next.VerifiedAt = &now
 	}
 	if len(divergedUntaintedRoutes) == 0 {
-		if err := s.finishSelections(work, selections, routes); err != nil {
+		if err := s.finishSelections(work, selections, routes, bundle.Manifest.Pools); err != nil {
 			return err
 		}
 		return s.passiveUpdate(next)

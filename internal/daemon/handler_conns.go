@@ -220,8 +220,12 @@ func (s *Server) closeMatchingConnections(ctx context.Context, filter connection
 	if err != nil {
 		return closeConnectionsResult{}, err
 	}
+	var activeRoutes map[string]store.ActiveRouteState
+	if active := s.publishedRuntime.Load(); active != nil {
+		activeRoutes = active.Routes
+	}
 	matches := map[string]bool{}
-	for _, conn := range projectConnections(before, s.current.Routes, filter).Connections {
+	for _, conn := range projectConnections(before, activeRoutes, filter).Connections {
 		if conn.ID != "" {
 			matches[conn.ID] = true
 		}

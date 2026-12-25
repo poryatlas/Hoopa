@@ -306,7 +306,7 @@ func (s *Server) replaySelections(ctx context.Context, work *activation, routes 
 	}
 	defer client.CloseIdleConnections()
 	for _, r := range routes {
-		if r.GroupName == "" || r.EmptyRejected || !slices.Contains(names, r.Name) {
+		if r.GroupName == "" || r.EmptyRejected || r.BreakerTripped || !slices.Contains(names, r.Name) {
 			continue
 		}
 		expected := selections.expected(r).EffectiveNode
@@ -324,7 +324,7 @@ func (s *Server) replaySelections(ctx context.Context, work *activation, routes 
 	}
 	if len(pools) > 0 {
 		for _, p := range pools[0] {
-			if p.GroupName == "" || p.EmptyRejected || !slices.Contains(names, p.Name) {
+			if p.GroupName == "" || p.EmptyRejected || p.BreakerTripped || !slices.Contains(names, p.Name) {
 				continue
 			}
 			expected := selections.expectedPool(p).EffectiveNode
@@ -347,13 +347,13 @@ func (s *Server) replaySelections(ctx context.Context, work *activation, routes 
 func replayableNames(routes []store.SnapshotRoute, pools ...[]store.SnapshotPool) []string {
 	names := make([]string, 0, len(routes))
 	for _, r := range routes {
-		if r.GroupName != "" && !r.EmptyRejected {
+		if r.GroupName != "" && !r.EmptyRejected && !r.BreakerTripped {
 			names = append(names, r.Name)
 		}
 	}
 	if len(pools) > 0 {
 		for _, p := range pools[0] {
-			if p.GroupName != "" && !p.EmptyRejected {
+			if p.GroupName != "" && !p.EmptyRejected && !p.BreakerTripped {
 				names = append(names, p.Name)
 			}
 		}
@@ -363,7 +363,7 @@ func replayableNames(routes []store.SnapshotRoute, pools ...[]store.SnapshotPool
 
 func (s *Server) divergedSelections(ctx context.Context, client *core.Client, routes []store.SnapshotRoute, selections ManualSelections, pools ...[]store.SnapshotPool) (names []string, uncertain bool) {
 	for _, r := range routes {
-		if r.GroupName == "" || r.EmptyRejected {
+		if r.GroupName == "" || r.EmptyRejected || r.BreakerTripped {
 			continue
 		}
 		group, err := s.readGroup(ctx, client, r.GroupName)
@@ -376,7 +376,7 @@ func (s *Server) divergedSelections(ctx context.Context, client *core.Client, ro
 	}
 	if len(pools) > 0 {
 		for _, p := range pools[0] {
-			if p.GroupName == "" || p.EmptyRejected {
+			if p.GroupName == "" || p.EmptyRejected || p.BreakerTripped {
 				continue
 			}
 			group, err := s.readGroup(ctx, client, p.GroupName)

@@ -31,13 +31,30 @@ type ActiveBreaker struct {
 	TopProcesses []BreakerEvidence `json:"top_processes,omitempty"`
 }
 
+// BreakerBaseline records the traffic watermark at the moment a circuit breaker
+// was manually reset or expired so historical bytes in the same window/month do
+// not immediately re-trip the breaker on the next tick.
+type BreakerBaseline struct {
+	WindowBucket      string    `json:"window_bucket,omitempty"`
+	WindowTotalBytes  int64     `json:"window_total_bytes,omitempty"`
+	WindowUploadBytes int64     `json:"window_upload_bytes,omitempty"`
+	MonthKey          string    `json:"month_key,omitempty"`
+	MonthTotalBytes   int64     `json:"month_total_bytes,omitempty"`
+	ResetAt           time.Time `json:"reset_at"`
+}
+
 type BreakerState struct {
-	SchemaVersion string                   `json:"schema_version"`
-	Breakers      map[string]ActiveBreaker `json:"breakers"`
+	SchemaVersion string                     `json:"schema_version"`
+	Breakers      map[string]ActiveBreaker   `json:"breakers"`
+	Baselines     map[string]BreakerBaseline `json:"baselines,omitempty"`
 }
 
 func ReadBreakers(state *Root) (BreakerState, error) {
-	out := BreakerState{SchemaVersion: SchemaVersion, Breakers: map[string]ActiveBreaker{}}
+	out := BreakerState{
+		SchemaVersion: SchemaVersion,
+		Breakers:      map[string]ActiveBreaker{},
+		Baselines:     map[string]BreakerBaseline{},
+	}
 	if state == nil {
 		return out, nil
 	}
@@ -54,6 +71,9 @@ func ReadBreakers(state *Root) (BreakerState, error) {
 	if out.Breakers == nil {
 		out.Breakers = map[string]ActiveBreaker{}
 	}
+	if out.Baselines == nil {
+		out.Baselines = map[string]BreakerBaseline{}
+	}
 	return out, nil
 }
 
@@ -65,7 +85,18 @@ func WriteBreakers(state *Root, st BreakerState) error {
 	if st.Breakers == nil {
 		st.Breakers = map[string]ActiveBreaker{}
 	}
-	if len(st.Breakers) == 0 {
+	if len(st.Baselines) > 0 {
+		cutoff := time.Now().UTC().Add(-32 * 24 * time.Hour)
+		for k, b := range st.Baselines {
+			if !b.ResetAt.IsZero() && b.ResetAt.Before(cutoff) {
+				delete(st.Baselines, k)
+			}
+		}
+	}
+	if len(st.Baselines) == 0 {
+		st.Baselines = nil
+	}
+	if len(st.Breakers) == 0 && len(st.Baselines) == 0 {
 		err := state.RemoveFile(BreakersFile)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil

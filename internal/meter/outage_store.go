@@ -1046,8 +1046,11 @@ func applyOutageTransitions(ctx context.Context, tx *sql.Tx, sink IncidentSink, 
 		switch transition.Kind {
 		case health.OpenRouteOutage, health.OpenSubscriptionOutage, health.OpenPoolOutage:
 			affected := []string{scope}
-			if kind == "subscription" {
+			switch kind {
+			case "subscription":
 				affected = outageAffectedRoutes(inv, scope)
+			case "pool":
+				affected = []string{}
 			}
 			summary := "All tested candidates failed against every verified target"
 			if data["route_type"] == "rule-routed" {

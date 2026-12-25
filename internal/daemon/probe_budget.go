@@ -55,6 +55,8 @@ func (s *Server) checkDelayLocked(ctx context.Context, plan *delayPlan) error {
 		if active := s.budgetRoutes[plan.name]; active.Status != "available" {
 			return routeUnavailable(plan.name, active.Reason)
 		}
+	} else if s.budgetCoreHealth != "" && s.budgetCoreHealth != "healthy" {
+		return routeUnavailable(plan.name, s.budgetCoreHealth)
 	}
 	return nil
 }

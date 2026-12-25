@@ -2,9 +2,12 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -130,7 +133,7 @@ func (s *Server) runScheduledGFWListRefresh(ctx context.Context) (gfwlistRefresh
 func (s *Server) autoApplyManaged(ctx context.Context) (bool, error) {
 	applied := false
 	var applyErr error
-	s.mutationResponse(ctx, func(ctx context.Context) (any, error) {
+	res := s.mutationResponse(ctx, func(ctx context.Context) (any, error) {
 		if s.current.ActiveSnapshotID == "" || s.current.CoreHealth == "stopped" || s.current.CoreHealth == "isolated" {
 			return nil, nil
 		}
@@ -142,7 +145,17 @@ func (s *Server) autoApplyManaged(ctx context.Context) (bool, error) {
 		applied = true
 		return result, nil
 	})
-	return applied, applyErr
+	if applyErr != nil {
+		return false, applyErr
+	}
+	if res.status >= http.StatusBadRequest {
+		var env response
+		if json.Unmarshal(res.body, &env) == nil && env.Error != nil {
+			return false, env.Error
+		}
+		return false, fmt.Errorf("managed auto-apply rejected with HTTP %d", res.status)
+	}
+	return applied, nil
 }
 
 // geodataRefreshLoop runs opt-in periodic GeoData cache refreshes when

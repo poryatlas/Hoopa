@@ -27,6 +27,7 @@ type routeView struct {
 	ListenPort      uint16   `json:"listen_port"`
 	EmptyPolicy     string   `json:"empty_policy"`
 	EmptyRejected   bool     `json:"empty_rejected"`
+	BreakerTripped  bool     `json:"breaker_tripped,omitempty"`
 	GroupName       string   `json:"group_name"`
 	AutoGroupName   string   `json:"auto_group_name,omitempty"`
 	Strategy        string   `json:"strategy,omitempty"`
@@ -59,6 +60,7 @@ type groupView struct {
 	SelectionSynced bool     `json:"selection_synced"`
 	FallbackActive  bool     `json:"fallback_active"`
 	EmptyRejected   bool     `json:"empty_rejected"`
+	BreakerTripped  bool     `json:"breaker_tripped,omitempty"`
 	All             []string `json:"all"`
 }
 
@@ -180,10 +182,10 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 		entry.ListenHost, entry.ListenPort = r.ListenHost, r.ListenPort
 		if committed, ok := view.active[name]; ok {
 			expected := selections.expected(committed)
-			entry.EmptyPolicy, entry.EmptyRejected, entry.GroupName = committed.EmptyPolicy, committed.EmptyRejected, committed.GroupName
+			entry.EmptyPolicy, entry.EmptyRejected, entry.BreakerTripped, entry.GroupName = committed.EmptyPolicy, committed.EmptyRejected, committed.BreakerTripped, committed.GroupName
 			entry.AutoGroupName, entry.Strategy, entry.RuleMode = committed.AutoGroupName, committed.Strategy, committed.RuleMode
 			entry.DesiredNode, entry.EffectiveNode, entry.FallbackActive = expected.DesiredNode, expected.EffectiveNode, expected.FallbackActive
-			if committed.EmptyRejected {
+			if committed.EmptyRejected || committed.BreakerTripped {
 				empty := ""
 				entry.LiveNode, entry.SelectionSynced = &empty, true
 			}
@@ -207,7 +209,7 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 				Generation: view.state.Generation, SnapshotID: view.state.ActiveSnapshotID, Type: r.Type,
 				Now: entry.LiveNode, DesiredNode: entry.DesiredNode, EffectiveNode: entry.EffectiveNode,
 				SelectionSynced: entry.SelectionSynced, FallbackActive: entry.FallbackActive,
-				EmptyRejected: entry.EmptyRejected, All: append([]string{}, r.Candidates...),
+				EmptyRejected: entry.EmptyRejected, BreakerTripped: entry.BreakerTripped, All: append([]string{}, r.Candidates...),
 			})
 		}
 	}
@@ -222,7 +224,7 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 			expected := selections.expectedPool(p)
 			var now *string
 			synced := false
-			if p.EmptyRejected {
+			if p.EmptyRejected || p.BreakerTripped {
 				empty := ""
 				now, synced = &empty, true
 			}
@@ -231,7 +233,7 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 				Generation: view.state.Generation, SnapshotID: view.state.ActiveSnapshotID, Type: p.Kind,
 				Now: now, DesiredNode: expected.DesiredNode, EffectiveNode: expected.EffectiveNode,
 				SelectionSynced: synced, FallbackActive: expected.FallbackActive,
-				EmptyRejected: p.EmptyRejected, All: append([]string{}, p.Members...),
+				EmptyRejected: p.EmptyRejected, BreakerTripped: p.BreakerTripped, All: append([]string{}, p.Members...),
 			})
 		}
 	}
@@ -240,20 +242,20 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 
 func (view *routeViews) clearLive() {
 	for i := range view.groups {
-		if !view.groups[i].EmptyRejected {
+		if !view.groups[i].EmptyRejected && !view.groups[i].BreakerTripped {
 			view.groups[i].Now, view.groups[i].SelectionSynced = nil, false
 			view.groups[i].ResolvedNode, view.groups[i].ResolvedChain, view.groups[i].ResolvedDelayMS = nil, nil, nil
 		}
 	}
 	for i := range view.routes {
-		if !view.routes[i].EmptyRejected {
+		if !view.routes[i].EmptyRejected && !view.routes[i].BreakerTripped {
 			view.routes[i].LiveNode, view.routes[i].SelectionSynced = nil, false
 			view.routes[i].ResolvedNode, view.routes[i].ResolvedChain, view.routes[i].ResolvedDelayMS = nil, nil, nil
 		}
 	}
 }
 
-const maxGroupResolutionDepth = 4
+const maxGroupResolutionDepth = 2*route.MaxPoolDepth + 2
 
 func isNestedManagedGroup(name string) bool {
 	return strings.HasPrefix(name, "hoopa-auto::") ||
@@ -302,7 +304,7 @@ func (s *Server) readLiveSelections(ctx context.Context, view *routeViews, onlyR
 	defer client.CloseIdleConnections()
 	for i := range view.groups {
 		group := &view.groups[i]
-		if group.EmptyRejected || (onlyRoute != "" && group.Route != onlyRoute) {
+		if group.EmptyRejected || group.BreakerTripped || (onlyRoute != "" && group.Route != onlyRoute) {
 			continue
 		}
 		reply, err := s.readGroup(ctx, client, group.GroupName)
@@ -521,9 +523,15 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 		if targetRoute.GroupName == "" {
 			return nil, store.ControlError("invalid_request", "Route has no direct selector; select an outbound pool instead", map[string]any{"route": name})
 		}
+		if targetRoute.BreakerTripped {
+			return nil, routeUnavailable(name, "breaker_tripped")
+		}
 		if targetRoute.EmptyRejected {
 			return nil, routeUnavailable(name, "empty_rejected")
 		}
+	}
+	if isPool && targetPool.BreakerTripped {
+		return nil, routeUnavailable(name, "breaker_tripped")
 	}
 	if isPool && targetPool.EmptyRejected {
 		return nil, routeUnavailable(name, "empty_rejected")
