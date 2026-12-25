@@ -545,13 +545,18 @@ func (s *Server) settleCoreStop(ctx context.Context, tx store.ApplyTransaction, 
 }
 
 func (s *Server) handleCoreLogs(w http.ResponseWriter, r *http.Request) {
-	lines, follow, filter, err := parseLogQuery(r.URL.RawQuery)
+	q, err := parseLogQuery(r.URL.RawQuery)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if !follow {
-		logs, err := core.ReadLogsFiltered(s.state, lines, filter)
+	if q.mode == "direct_errors" {
+		summaries, err := core.ReadDirectDialErrors(s.state, q.lines, q.top)
+		prepareResponse(map[string]any{"direct_errors": summaries, "lines_scanned": q.lines}, err).write(w)
+		return
+	}
+	if !q.follow {
+		logs, err := core.ReadLogsFiltered(s.state, q.lines, q.filter)
 		prepareResponse(map[string]any{"lines": logs}, err).write(w)
 		return
 	}
@@ -563,7 +568,7 @@ func (s *Server) handleCoreLogs(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(s.shutdown.streamCtx, cancel)
 	defer stop()
-	follower, err := core.OpenLogFollowerFiltered(ctx, s.state, lines, filter)
+	follower, err := core.OpenLogFollowerFiltered(ctx, s.state, q.lines, q.filter)
 	if err != nil {
 		prepareResponse(nil, err).write(w)
 		return
@@ -595,46 +600,73 @@ func (s *Server) handleCoreLogs(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func parseLogQuery(raw string) (int, bool, core.LogFilter, error) {
+type logQuery struct {
+	lines  int
+	follow bool
+	mode   string
+	top    int
+	filter core.LogFilter
+}
+
+func parseLogQuery(raw string) (logQuery, error) {
 	query, err := url.ParseQuery(raw)
-	invalid := store.ControlError("invalid_request", "Expected lines=1..5000, follow=true|false, optional level=debug|info|warning|error, optional match", nil)
+	invalid := store.ControlError("invalid_request", "Expected lines=1..5000, follow=true|false, optional level=debug|info|warning|error, match, mode=direct_errors, top=1..200", nil)
 	if err != nil {
-		return 0, false, core.LogFilter{}, invalid
+		return logQuery{}, invalid
 	}
-	lines, follow := core.DefaultLogLines, false
-	var filter core.LogFilter
+	out := logQuery{lines: core.DefaultLogLines, top: core.DefaultDirectErrorTop}
+	linesSet := false
 	for key, values := range query {
 		if len(values) != 1 {
-			return 0, false, core.LogFilter{}, invalid
+			return logQuery{}, invalid
 		}
 		switch key {
 		case "lines":
-			lines, err = strconv.Atoi(values[0])
-			if err != nil || lines < 1 || lines > core.MaxLogLines {
-				return 0, false, core.LogFilter{}, invalid
+			out.lines, err = strconv.Atoi(values[0])
+			if err != nil || out.lines < 1 || out.lines > core.MaxLogLines {
+				return logQuery{}, invalid
 			}
+			linesSet = true
 		case "follow":
 			switch values[0] {
 			case "true":
-				follow = true
+				out.follow = true
 			case "false":
 			default:
-				return 0, false, core.LogFilter{}, invalid
+				return logQuery{}, invalid
 			}
 		case "level":
 			level, err := core.ParseLogLevel(values[0])
 			if err != nil {
-				return 0, false, core.LogFilter{}, invalid
+				return logQuery{}, invalid
 			}
-			filter.MinLevel = level
+			out.filter.MinLevel = level
 		case "match":
 			if len(values[0]) > 256 {
-				return 0, false, core.LogFilter{}, invalid
+				return logQuery{}, invalid
 			}
-			filter.Match = values[0]
+			out.filter.Match = values[0]
+		case "mode":
+			if values[0] != "direct_errors" {
+				return logQuery{}, invalid
+			}
+			out.mode = values[0]
+		case "top":
+			out.top, err = strconv.Atoi(values[0])
+			if err != nil || out.top < 1 || out.top > core.MaxDirectErrorTop {
+				return logQuery{}, invalid
+			}
 		default:
-			return 0, false, core.LogFilter{}, invalid
+			return logQuery{}, invalid
 		}
 	}
-	return lines, follow, filter, nil
+	if out.mode == "direct_errors" {
+		if out.follow {
+			return logQuery{}, invalid
+		}
+		if !linesSet {
+			out.lines = core.DefaultDirectErrorLines
+		}
+	}
+	return out, nil
 }

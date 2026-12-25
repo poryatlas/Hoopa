@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/doctor"
 	"github.com/poryatlas/hoopa/internal/envfmt"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -216,7 +217,28 @@ func (a App) diagnose(ctx context.Context, paths store.Paths, o doctorOptions) (
 		if o.mode != "inspect" {
 			err = runDoctorAction(ctx, o, profile, &r, inv, reader, check)
 		}
+		if err == nil {
+			attachDirectDialErrors(paths, &r)
+		}
 		return r, err
+	}
+}
+
+func attachDirectDialErrors(paths store.Paths, r *doctor.Report) {
+	state, err := store.OpenRootReadOnly(paths.StateDir)
+	if err != nil {
+		return
+	}
+	defer state.Close()
+	summaries, err := core.ReadDirectDialErrors(state, 1000, 10)
+	if err != nil || len(summaries) == 0 {
+		return
+	}
+	r.DirectErrors = make([]doctor.DirectErrorSummary, 0, len(summaries))
+	for _, s := range summaries {
+		r.DirectErrors = append(r.DirectErrors, doctor.DirectErrorSummary{
+			Host: s.Host, Count: s.Count, LastError: s.LastError, LastSeen: s.LastSeen,
+		})
 	}
 }
 
