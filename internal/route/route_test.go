@@ -741,3 +741,58 @@ func TestUnitRouteStrategyValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestUnitRouteRuleModeValidation(t *testing.T) {
+	cfg := store.DefaultConfig()
+	subs := map[string]struct{}{"sub-a": {}, "sub-b": {}}
+
+	single := route.Route{Name: "split", Type: route.RuleRouted, ListenPort: 10808, Subscriptions: []string{"sub-a"}}
+	multi := route.Route{Name: "split", Type: route.RuleRouted, ListenPort: 10808, Subscriptions: []string{"sub-a", "sub-b"}}
+
+	// Valid rule modes.
+	for _, tc := range []struct {
+		name       string
+		r          route.Route
+		wantMode   string
+		wantSource string
+	}{
+		{"default custom", single, "custom", ""},
+		{"explicit custom", func() route.Route { r := single; r.RuleMode = "custom"; return r }(), "custom", ""},
+		{"single-sub hybrid implicit source", func() route.Route { r := single; r.RuleMode = "hybrid"; return r }(), "hybrid", "sub-a"},
+		{"single-sub subscription implicit source", func() route.Route { r := single; r.RuleMode = "subscription"; return r }(), "subscription", "sub-a"},
+		{"multi-sub hybrid explicit source", func() route.Route { r := multi; r.RuleMode = "hybrid"; r.RuleSource = "sub-b"; return r }(), "hybrid", "sub-b"},
+		{"multi-sub subscription explicit source", func() route.Route { r := multi; r.RuleMode = "subscription"; r.RuleSource = "sub-a"; return r }(), "subscription", "sub-a"},
+	} {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			if err := route.ValidateRoutes([]route.Route{tc.r}, cfg, "", subs); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.r.EffectiveRuleMode() != tc.wantMode || tc.r.EffectiveRuleSource() != tc.wantSource {
+				t.Fatalf("effective=(%q,%q), want (%q,%q)", tc.r.EffectiveRuleMode(), tc.r.EffectiveRuleSource(), tc.wantMode, tc.wantSource)
+			}
+		})
+	}
+
+	// Invalid rule modes.
+	for _, tc := range []struct {
+		name string
+		r    route.Route
+	}{
+		{"unknown rule_mode", func() route.Route { r := single; r.RuleMode = "auto"; return r }()},
+		{"custom with rule_source", func() route.Route { r := single; r.RuleMode = "custom"; r.RuleSource = "sub-a"; return r }()},
+		{"default custom with rule_source", func() route.Route { r := single; r.RuleSource = "sub-a"; return r }()},
+		{"multi-sub hybrid missing rule_source", func() route.Route { r := multi; r.RuleMode = "hybrid"; return r }()},
+		{"multi-sub subscription missing rule_source", func() route.Route { r := multi; r.RuleMode = "subscription"; return r }()},
+		{"rule_source not bound to route", func() route.Route { r := single; r.RuleMode = "hybrid"; r.RuleSource = "sub-b"; return r }()},
+		{"pinned with rule_mode", route.Route{Name: "pin", Type: route.Pinned, ListenPort: 10808, Subscriptions: []string{"sub-a"}, RuleMode: "hybrid"}},
+		{"pinned with rule_source", route.Route{Name: "pin", Type: route.Pinned, ListenPort: 10808, Subscriptions: []string{"sub-a"}, RuleSource: "sub-a"}},
+		{"external with rule_mode", route.Route{Name: "ext", Type: route.External, ProxyURL: "http://127.0.0.1:8080", RuleMode: "custom"}},
+		{"external with rule_source", route.Route{Name: "ext", Type: route.External, ProxyURL: "http://127.0.0.1:8080", RuleSource: "sub-a"}},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if err := route.ValidateRoutes([]route.Route{tc.r}, cfg, "", subs); cli.ExitCode(err) != 3 {
+				t.Fatalf("expected exit 3 validation error, got %v", err)
+			}
+		})
+	}
+}

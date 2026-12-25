@@ -83,6 +83,26 @@ func (r Route) EffectiveStrategy() string {
 	return r.Strategy
 }
 
+func (r Route) EffectiveRuleMode() string {
+	if r.RuleMode == "" {
+		return "custom"
+	}
+	return r.RuleMode
+}
+
+func (r Route) EffectiveRuleSource() string {
+	if r.Type != RuleRouted || r.EffectiveRuleMode() == "custom" {
+		return ""
+	}
+	if r.RuleSource != "" {
+		return r.RuleSource
+	}
+	if len(r.Subscriptions) == 1 {
+		return r.Subscriptions[0]
+	}
+	return ""
+}
+
 func (r Route) EffectiveStrategyOptions(cfg store.Config) EffectiveStrategyOptions {
 	eff := EffectiveStrategyOptions{
 		URL:       cfg.Probe.URL,

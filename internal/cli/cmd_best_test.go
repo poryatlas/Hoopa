@@ -209,5 +209,11 @@ func TestUnitOpsBestCommandAndAutoSelectionCLI(t *testing.T) {
 		f.run(0, "", "route", "update", "overseas", "--strategy", "select")
 		f.run(ExitValidation, "", "route", "update", "overseas", "--strategy", "select", "--strategy-interval", "60")
 
+		// Rule-mode CLI flags for rule-routed vs pinned routes.
+		f.run(0, "", "route", "update", "overseas", "--rule-mode", "hybrid")
+		f.run(0, "", "route", "update", "overseas", "--rule-mode", "subscription", "--rule-source", "sub-a")
+		f.run(ExitUsage, "", "route", "update", "overseas", "--clear-rule-source", "--rule-source", "sub-a")
+		f.run(0, "", "route", "update", "overseas", "--rule-mode", "custom")
+		f.run(ExitValidation, "", "route", "add", "bad-pin", "--type", "pinned", "--port", "28202", "--sub", "sub-a", "--rule-mode", "hybrid")
 	})
 }

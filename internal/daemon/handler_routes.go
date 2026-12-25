@@ -149,6 +149,11 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 			if s := r.EffectiveStrategy(); s != "select" {
 				entry.Strategy = s
 			}
+			if r.Type == route.RuleRouted {
+				if rm := r.EffectiveRuleMode(); rm != "custom" {
+					entry.RuleMode = rm
+				}
+			}
 		}
 		entries[r.Name] = entry
 	}
