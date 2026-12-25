@@ -15,6 +15,13 @@ const (
 	RouteUnavailable Outcome = "route_unavailable"
 )
 
+type DirectErrorSummary struct {
+	Host      string `json:"host"`
+	Count     int    `json:"count"`
+	LastError string `json:"last_error"`
+	LastSeen  string `json:"last_seen,omitempty"`
+}
+
 type Report struct {
 	ObservedAt    time.Time            `json:"observed_at"`
 	Scope         string               `json:"scope"`
@@ -26,6 +33,7 @@ type Report struct {
 	Target        *string              `json:"target"`
 	Advisories    []string             `json:"advisories"`
 	Routes        []RouteReport        `json:"routes"`
+	DirectErrors  []DirectErrorSummary `json:"direct_errors,omitempty"`
 	Overall       string               `json:"overall"`
 }
 type Check struct {

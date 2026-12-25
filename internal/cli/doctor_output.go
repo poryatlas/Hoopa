@@ -219,4 +219,11 @@ func printDoctor(out *bytes.Buffer, r doctor.Report) {
 			fmt.Fprintf(out, "  %s\n", *h.Hint)
 		}
 	}
+	if len(r.DirectErrors) > 0 {
+		fmt.Fprintf(out, "Recent DIRECT dial errors (%d)\n", len(r.DirectErrors))
+		for _, item := range r.DirectErrors {
+			fmt.Fprintf(out, "  %s  count=%d  %s\n", opsCell(item.Host), item.Count, opsCell(item.LastError))
+		}
+		fmt.Fprintln(out, "  Hint: inspect with 'hoopa policy test <host>' or add to blacklist / ordered rules.")
+	}
 }

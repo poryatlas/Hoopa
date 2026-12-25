@@ -17,7 +17,7 @@ import (
 
 const (
 	coreUsage          = "hoopa core <start|stop|restart|status|logs|geodata>"
-	coreLogUsage       = "hoopa core logs [--lines N] [--level debug|info|warning|error] [--match <substr>] [--follow] [--json]"
+	coreLogUsage       = "hoopa core logs [--lines N] [--level debug|info|warning|error] [--match <substr>] [--follow] [--direct-errors [--top N]] [--json]"
 	geoDataFlags       = " [--direct | --route <name>] [--json]"
 	geoDataRefreshHelp = "hoopa core geodata refresh [--enable | --disable] [--interval <sec>] [--auto-apply <true|false>] [--geoip-url <url>] [--geosite-url <url>] [--direct | --route <name>] [--json]"
 )
@@ -115,12 +115,31 @@ func printCoreResult(w io.Writer, op string, data json.RawMessage) error {
 
 func (a App) coreLogs(inv Invocation, args []string) error {
 	flags := commandFlags("core logs")
-	lines := flags.Int("lines", core.DefaultLogLines, "number of recent lines")
+	lines := flags.Int("lines", 0, "number of recent lines")
 	follow := flags.Bool("follow", false, "follow new log lines")
 	level := flags.String("level", "", "minimum log level (debug|info|warning|error)")
 	match := flags.String("match", "", "case-insensitive substring filter")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *lines < 1 || *lines > core.MaxLogLines {
+	directErrors := flags.Bool("direct-errors", false, "aggregate recent DIRECT dial error hosts")
+	top := flags.Int("top", core.DefaultDirectErrorTop, "limit aggregated DIRECT error hosts")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		return commandUsage("Invalid core logs arguments", coreLogUsage)
+	}
+	if *directErrors && *follow {
+		return commandUsage("Cannot combine --direct-errors with --follow", coreLogUsage)
+	}
+	lineCount := *lines
+	if lineCount == 0 {
+		if *directErrors {
+			lineCount = core.DefaultDirectErrorLines
+		} else {
+			lineCount = core.DefaultLogLines
+		}
+	}
+	if lineCount < 1 || lineCount > core.MaxLogLines {
 		return commandUsage("Expected --lines between 1 and 5000", coreLogUsage)
+	}
+	if *top < 1 || *top > core.MaxDirectErrorTop {
+		return commandUsage("Expected --top between 1 and 200", coreLogUsage)
 	}
 	normalizedLevel, err := core.ParseLogLevel(*level)
 	if err != nil {
@@ -134,14 +153,19 @@ func (a App) coreLogs(inv Invocation, args []string) error {
 		return err
 	}
 	query := url.Values{
-		"lines":  {strconv.Itoa(*lines)},
-		"follow": {strconv.FormatBool(*follow)},
+		"lines": {strconv.Itoa(lineCount)},
 	}
-	if normalizedLevel != "" {
-		query.Set("level", normalizedLevel)
-	}
-	if *match != "" {
-		query.Set("match", *match)
+	if *directErrors {
+		query.Set("mode", "direct_errors")
+		query.Set("top", strconv.Itoa(*top))
+	} else {
+		query.Set("follow", strconv.FormatBool(*follow))
+		if normalizedLevel != "" {
+			query.Set("level", normalizedLevel)
+		}
+		if *match != "" {
+			query.Set("match", *match)
+		}
 	}
 	path := withQuery("/v1/core/logs", query)
 	if *follow {
@@ -161,6 +185,29 @@ func (a App) coreLogs(inv Invocation, args []string) error {
 	}
 	if inv.JSON {
 		return WriteSuccess(inv.Stdout, data)
+	}
+	if *directErrors {
+		var reply struct {
+			DirectErrors []core.DirectDialErrorSummary `json:"direct_errors"`
+			LinesScanned int                           `json:"lines_scanned"`
+		}
+		if err := json.Unmarshal(data, &reply); err != nil {
+			return err
+		}
+		if len(reply.DirectErrors) == 0 {
+			_, err = fmt.Fprintf(inv.Stdout, "No recent DIRECT dial errors found (scanned up to %d warning/error lines)\n", reply.LinesScanned)
+			return err
+		}
+		tw := opsTable(inv.Stdout)
+		fmt.Fprintln(tw, "HOST\tCOUNT\tLAST SEEN\tLAST ERROR")
+		for _, item := range reply.DirectErrors {
+			seen := item.LastSeen
+			if seen == "" {
+				seen = "-"
+			}
+			fmt.Fprintf(tw, "%s\t%d\t%s\t%s\n", opsCell(item.Host), item.Count, opsCell(seen), opsCell(item.LastError))
+		}
+		return tw.Flush()
 	}
 	var recent struct {
 		Lines []string `json:"lines"`
