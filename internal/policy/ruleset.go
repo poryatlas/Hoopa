@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io/fs"
 	"net/netip"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -69,15 +68,15 @@ type RuleSetRefreshResult struct {
 }
 
 func ruleSetMetaPath(name string) string {
-	return path.Join(ruleSetsDir, name+".meta.json")
+	return ruleSetsDir + "/" + name + ".meta.json"
 }
 
 func ruleSetRulesPath(name, digest string) string {
-	return path.Join(ruleSetsDir, name+"."+digest+".rules.json")
+	return ruleSetsDir + "/" + name + "." + digest + ".rules.json"
 }
 
 func ruleSetMRSPath(name, digest string) string {
-	return path.Join(ruleSetsDir, name+"."+digest+".mrs")
+	return ruleSetsDir + "/" + name + "." + digest + ".mrs"
 }
 
 // ParseRuleSetTextOrYAML validates and sanitizes a Phase A text or YAML
@@ -254,6 +253,9 @@ func ValidateMRSBlob(data []byte) error {
 
 // LoadCachedRuleSet loads a verified Phase A text/yaml ruleset from cache.
 func LoadCachedRuleSet(cache *store.Root, name string) (RuleSetCacheMeta, []Rule, error) {
+	if err := store.ValidateRouteName(name); err != nil {
+		return RuleSetCacheMeta{}, nil, invalidf("invalid ruleset name %q", name)
+	}
 	if cache == nil {
 		return RuleSetCacheMeta{}, nil, invalidf("ruleset %q has no valid cached rules", name)
 	}
@@ -297,6 +299,9 @@ func LoadCachedRuleSet(cache *store.Root, name string) (RuleSetCacheMeta, []Rule
 
 // LoadCachedRuleSetBlob loads a verified Phase B .mrs binary blob from cache.
 func LoadCachedRuleSetBlob(cache *store.Root, name string) (RuleSetCacheMeta, []byte, error) {
+	if err := store.ValidateRouteName(name); err != nil {
+		return RuleSetCacheMeta{}, nil, invalidf("invalid ruleset name %q", name)
+	}
 	if cache == nil {
 		return RuleSetCacheMeta{}, nil, invalidf("ruleset %q has no valid cached .mrs blob", name)
 	}
@@ -612,7 +617,7 @@ func (m Manager) RefreshRuleSet(ctx context.Context, name string, fetchOverride 
 		mode = fetchOverride
 	}
 
-	raw, fetchErr := m.fetchRuleSetBytes(ctx, cfg, mode)
+	raw, resolvedURL, fetchErr := m.fetchRuleSetBytes(ctx, cfg, mode)
 	var payload []byte
 	var ruleCount, skipped int
 	if fetchErr == nil {
@@ -674,11 +679,13 @@ func (m Manager) RefreshRuleSet(ctx context.Context, name string, fetchOverride 
 	now := time.Now().UTC()
 	if fetchErr != nil {
 		prevMeta.Name = curCfg.Name
-		prevMeta.Behavior = curCfg.Behavior
-		prevMeta.Format = curCfg.Format
+		if !prevMeta.HasValidCache {
+			prevMeta.Behavior = curCfg.Behavior
+			prevMeta.Format = curCfg.Format
+		}
 		prevMeta.LastAttemptAt = &now
 		prevMeta.LastStatus = "refresh_failed"
-		prevMeta.LastError = store.Redact(fetchErr.Error(), curCfg.SourceURL)
+		prevMeta.LastError = store.RedactPrivateURLs(store.Redact(fetchErr.Error(), curCfg.SourceURL, resolvedURL))
 		_ = cache.WriteJSONAtomic(ruleSetMetaPath(name), prevMeta)
 		return RuleSetRefreshResult{
 			Name: name, Changed: false, Status: "refresh_failed", Cache: prevMeta, Error: prevMeta.LastError,
@@ -686,7 +693,7 @@ func (m Manager) RefreshRuleSet(ctx context.Context, name string, fetchOverride 
 	}
 
 	digest := store.SHA256Hex(payload)
-	changed := !prevMeta.HasValidCache || prevMeta.LastValidSHA256 != digest || prevMeta.Format != curCfg.Format
+	changed := !prevMeta.HasValidCache || prevMeta.LastValidSHA256 != digest || prevMeta.Format != curCfg.Format || prevMeta.Behavior != curCfg.Behavior
 	var payloadPath, suffix string
 	if curCfg.Format == "mrs" {
 		payloadPath = ruleSetMRSPath(name, digest)
@@ -723,27 +730,33 @@ func (m Manager) RefreshRuleSet(ctx context.Context, name string, fetchOverride 
 	return RuleSetRefreshResult{Name: name, Changed: changed, Status: "ok", Cache: meta}, nil
 }
 
-func (m Manager) fetchRuleSetBytes(ctx context.Context, cfg RuleSetConfig, mode store.FetchConfig) ([]byte, error) {
+func (m Manager) fetchRuleSetBytes(ctx context.Context, cfg RuleSetConfig, mode store.FetchConfig) ([]byte, string, error) {
 	switch {
 	case cfg.SourceFile != "":
-		f, err := m.Fetcher.Paths.OpenInputFile(cfg.SourceFile)
+		abs, err := resolvePolicyPath(cfg.SourceFile)
 		if err != nil {
-			return nil, err
+			return nil, "", err
+		}
+		f, err := m.Fetcher.Paths.OpenInputFile(abs)
+		if err != nil {
+			return nil, "", err
 		}
 		defer f.Close()
 		data, err := store.ReadBounded(f, maxRuleSetBytes)
 		if errors.Is(err, store.ErrInputTooLarge) {
-			return nil, invalidf("ruleset %q source_file exceeds %d bytes", cfg.Name, maxRuleSetBytes)
+			return nil, "", invalidf("ruleset %q source_file exceeds %d bytes", cfg.Name, maxRuleSetBytes)
 		}
-		return data, err
+		return data, "", err
 	case cfg.URLFile != "":
 		targetURL, err := m.readURLFile(cfg.URLFile)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		return m.Fetcher.Get(ctx, targetURL, mode, maxRuleSetBytes)
+		data, err := m.Fetcher.Get(ctx, targetURL, mode, maxRuleSetBytes)
+		return data, targetURL, err
 	default:
-		return m.Fetcher.Get(ctx, cfg.SourceURL, mode, maxRuleSetBytes)
+		data, err := m.Fetcher.Get(ctx, cfg.SourceURL, mode, maxRuleSetBytes)
+		return data, cfg.SourceURL, err
 	}
 }
 
