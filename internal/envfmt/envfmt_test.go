@@ -125,7 +125,7 @@ func TestUS3PowerShellQuoteDelimiters(t *testing.T) {
 	}
 	resolved := envResolveFixture(t)
 	resolved.NoProxy = "a‘b’c‚d‛e'f"
-	snippet, err := Show("pwsh", resolved, nil, pin)
+	snippet, err := Show("pwsh", resolved, nil, pin, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,19 +139,24 @@ func TestUS3PowerShellQuoteDelimiters(t *testing.T) {
 func TestUS3EnvAndRunShowSnippets(t *testing.T) {
 	resolved := envResolveFixture(t)
 	pin := Invocation{Executable: "/absolute/hoopa's bin", Home: "/absolute/work space"}
+	custom := map[string]store.EnvProfile{
+		"custom-app": {
+			ExtraEnv: map[string]string{"CUSTOM_PROXY": "{{proxy_url}}"},
+		},
+	}
 	outputs := make(map[string]string)
-	for _, target := range []string{"bash", "zsh", "fish", "pwsh", "cursor", "node", "pi", "docker", "dotenv", "ide", "t3-acp"} {
+	for _, target := range []string{"bash", "zsh", "fish", "pwsh", "generic", "node", "custom-app", "docker", "dotenv", "ide", "exec"} {
 		value := resolved
 		switch target {
-		case "cursor", "node", "pi", "dotenv", "ide":
+		case "generic", "node", "custom-app", "dotenv", "ide":
 			value.NoProxy = `localhost,.example.test,tag x#y,O'Brien,\path`
 		}
-		snippet, err := Show(target, value, nil, pin)
+		snippet, err := Show(target, value, nil, pin, custom)
 		if err != nil {
 			t.Fatalf("show %s: %v", target, err)
 		}
 		outputs[target] = snippet
-		if target == "t3-acp" {
+		if target == "exec" {
 			continue
 		}
 		if !strings.Contains(snippet, "http://[::1]:28080") {
@@ -164,14 +169,14 @@ func TestUS3EnvAndRunShowSnippets(t *testing.T) {
 		}
 	}
 	checks := map[string][]string{
-		"bash":   {`export HTTP_PROXY='http://[::1]:28080'`, `'\''$(printf injected >&2)'\''`},
-		"zsh":    {`export HTTP_PROXY='http://[::1]:28080'`, `'\''$(printf injected >&2)'\''`},
-		"fish":   {`set -gx HTTP_PROXY 'http://[::1]:28080'`, `\'$(printf injected >&2)\'`, `\\path`},
-		"pwsh":   {`$env:HTTP_PROXY = 'http://[::1]:28080'`, `''$(printf injected >&2)''`},
-		"cursor": {"NODE_USE_ENV_PROXY=1\n", "GLOBAL_AGENT_HTTP_PROXY=", "GLOBAL_AGENT_HTTPS_PROXY=", "GLOBAL_AGENT_NO_PROXY="},
-		"pi":     {"PI_PROXY_CURSOR=http://[::1]:28080\n"},
-		"dotenv": {`NO_PROXY="localhost,.example.test,tag x#y,O'Brien,\path"`},
-		"docker": {"docker run --network=host ", "--docker-host <host>", "--add-host=host.docker.internal:host-gateway"},
+		"bash":       {`export HTTP_PROXY='http://[::1]:28080'`, `'\''$(printf injected >&2)'\''`},
+		"zsh":        {`export HTTP_PROXY='http://[::1]:28080'`, `'\''$(printf injected >&2)'\''`},
+		"fish":       {`set -gx HTTP_PROXY 'http://[::1]:28080'`, `\'$(printf injected >&2)\'`, `\\path`},
+		"pwsh":       {`$env:HTTP_PROXY = 'http://[::1]:28080'`, `''$(printf injected >&2)''`},
+		"node":       {"NODE_USE_ENV_PROXY=1\n", "GLOBAL_AGENT_HTTP_PROXY=", "GLOBAL_AGENT_HTTPS_PROXY=", "GLOBAL_AGENT_NO_PROXY="},
+		"custom-app": {"CUSTOM_PROXY=http://[::1]:28080\n"},
+		"dotenv":     {`NO_PROXY="localhost,.example.test,tag x#y,O'Brien,\path"`},
+		"docker":     {"docker run --network=host ", "--docker-host <host>", "--add-host=host.docker.internal:host-gateway"},
 	}
 	for target, parts := range checks {
 		for _, part := range parts {
@@ -180,13 +185,13 @@ func TestUS3EnvAndRunShowSnippets(t *testing.T) {
 			}
 		}
 	}
-	if outputs["node"] != outputs["cursor"] || outputs["ide"] != outputs["dotenv"] || strings.Contains(outputs["dotenv"], "export ") {
+	if outputs["generic"] != outputs["dotenv"] || outputs["ide"] != outputs["dotenv"] || strings.Contains(outputs["dotenv"], "export ") {
 		t.Error("show aliases or dotenv output differ from the contract")
 	}
 
 	for _, home := range []string{pin.Home, ""} {
 		pin.Home = home
-		snippet, err := Show("t3-acp", resolved, nil, pin)
+		snippet, err := Show("exec", resolved, nil, pin, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -194,18 +199,18 @@ func TestUS3EnvAndRunShowSnippets(t *testing.T) {
 			Command string
 			Args    []string
 		}
-		want := []string{"run", "a", "--", "<agent-cmd>"}
+		want := []string{"run", "a", "--", "<command>"}
 		if home != "" {
 			want = append([]string{"--home", home}, want...)
 		}
 		if err := json.Unmarshal([]byte(snippet), &config); err != nil || config.Command != pin.Executable || !slices.Equal(config.Args, want) {
-			t.Errorf("ACP snippet = %s, error = %v", snippet, err)
+			t.Errorf("exec snippet = %s, error = %v", snippet, err)
 		}
 	}
 
 	for _, endpoint := range []string{"http://localhost:28080", "http://LOCALHOST.:28080"} {
 		resolved.ProxyURL = endpoint
-		snippet, err := Show("docker", resolved, nil, pin)
+		snippet, err := Show("docker", resolved, nil, pin, nil)
 		if err != nil || !strings.Contains(snippet, "docker run --network=host") ||
 			!strings.Contains(snippet, "# On Linux, loopback listeners require --network=host.") ||
 			!strings.Contains(snippet, endpoint) {
@@ -213,37 +218,40 @@ func TestUS3EnvAndRunShowSnippets(t *testing.T) {
 		}
 	}
 	resolved.ProxyURL = "https://proxy.example.test:0443"
-	bridge, err := Show("docker", resolved, nil, pin)
+	bridge, err := Show("docker", resolved, nil, pin, nil)
 	if err != nil || !strings.Contains(bridge, "docker run ") || !strings.Contains(bridge, "https://proxy.example.test:0443") ||
 		strings.Contains(bridge, "--network=host") || strings.Contains(bridge, "--add-host") {
 		t.Errorf("non-loopback docker snippet = %q, error = %v", bridge, err)
 	}
 	resolved.ProxyURL = "socks5h://[::1]:1080"
 	host := "host.docker.internal"
-	replaced, err := Show("docker", resolved, &host, pin)
+	replaced, err := Show("docker", resolved, &host, pin, nil)
 	if err != nil || !strings.Contains(replaced, "socks5h://host.docker.internal:1080") ||
 		!strings.Contains(replaced, "--add-host=host.docker.internal:host-gateway") || strings.Contains(replaced, "--network=host") {
 		t.Errorf("explicit docker host snippet = %q, error = %v", replaced, err)
 	}
 	host = "[2001:db8::2]"
-	replaced, err = Show("docker", resolved, &host, pin)
+	replaced, err = Show("docker", resolved, &host, pin, nil)
 	if err != nil || !strings.Contains(replaced, "socks5h://[2001:db8::2]:1080") {
 		t.Errorf("explicit IPv6 docker host snippet = %q, error = %v", replaced, err)
 	}
 	host = "proxy.example.test:99"
-	if _, err := Show("docker", resolved, &host, pin); err == nil {
+	if _, err := Show("docker", resolved, &host, pin, nil); err == nil {
 		t.Error("accepted an explicit Docker host with a port")
 	}
 }
 
 func TestUS3DotenvRoundTrip(t *testing.T) {
 	resolved := envResolveFixture(t)
+	custom := map[string]store.EnvProfile{
+		"custom-app": {ExtraEnv: map[string]string{"CUSTOM_NO_PROXY": "{{no_proxy}}"}},
+	}
 	type sample struct {
 		Snippet string
 		NoProxy string
 	}
 	var samples []sample
-	for _, target := range []string{"dotenv", "ide", "cursor", "node", "pi"} {
+	for _, target := range []string{"dotenv", "ide", "generic", "node", "custom-app"} {
 		for _, tc := range []struct{ value, encoded string }{
 			{"", ""},
 			{"localhost,::1", "localhost,::1"},
@@ -254,7 +262,7 @@ func TestUS3DotenvRoundTrip(t *testing.T) {
 			{"`tag", "\"`tag\""},
 		} {
 			resolved.NoProxy = tc.value
-			snippet, err := Show(target, resolved, nil, Invocation{})
+			snippet, err := Show(target, resolved, nil, Invocation{}, custom)
 			if err != nil || !strings.Contains(snippet, "\nNO_PROXY="+tc.encoded+"\n") {
 				t.Fatalf("%s encoded %q as %q, err = %v", target, tc.value, snippet, err)
 			}
@@ -262,7 +270,7 @@ func TestUS3DotenvRoundTrip(t *testing.T) {
 		}
 		for _, invalid := range []string{"nul\x00value", "cr\rvalue", "lf\nvalue", `both'"`, `'literal\n`} {
 			resolved.NoProxy = invalid
-			if snippet, err := Show(target, resolved, nil, Invocation{}); !errors.Is(err, store.ErrValidation) || snippet != "" {
+			if snippet, err := Show(target, resolved, nil, Invocation{}, custom); !errors.Is(err, store.ErrValidation) || snippet != "" {
 				t.Fatalf("%s accepted unrepresentable %q: %q, %v", target, invalid, snippet, err)
 			}
 		}

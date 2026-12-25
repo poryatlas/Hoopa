@@ -10,6 +10,7 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/doctor"
+	"github.com/poryatlas/hoopa/internal/envfmt"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -20,6 +21,7 @@ import (
 type doctorGuard struct {
 	runtime  store.RuntimeState
 	declared []route.Route
+	profile  *envfmt.Profile
 
 	core                    *platform.ProcessIdentity
 	tx                      *store.ApplyTransaction
@@ -27,13 +29,18 @@ type doctorGuard struct {
 	invalidTx, invalidTaint bool
 }
 
-func (a App) doctorView(ctx context.Context, paths store.Paths, name string, inventory *doctor.Inventory) (doctorGuard, error) {
+func (a App) doctorView(ctx context.Context, paths store.Paths, name, target string, inventory *doctor.Inventory) (doctorGuard, error) {
 	var g doctorGuard
 	lock, cfg, file, err := loadDoctorRouteView(ctx, paths)
 	if err != nil {
 		return g, err
 	}
 	defer lock.Close()
+	if target != "" {
+		if resolved, ok := envfmt.ResolveProfile(target, cfg.Env.Profiles); ok {
+			g.profile = &resolved
+		}
+	}
 	state, err := store.OpenDiagnosticRoot(paths.StateDir)
 	if err != nil {
 		return g, err
@@ -92,7 +99,7 @@ func (a App) doctorView(ctx context.Context, paths store.Paths, name string, inv
 // Compare effective inputs. An unrelated pending apply or a desired edit to
 // a managed port has no effect on a named route until it is published.
 func (g doctorGuard) matches(after doctorGuard, name string) bool {
-	if !reflect.DeepEqual(g.declared, after.declared) || g.invalidTx != after.invalidTx {
+	if !reflect.DeepEqual(g.declared, after.declared) || !reflect.DeepEqual(g.profile, after.profile) || g.invalidTx != after.invalidTx {
 		return false
 	}
 	if name == "" {
@@ -124,12 +131,12 @@ func (g doctorGuard) matches(after doctorGuard, name string) bool {
 		reflect.DeepEqual(g.core, after.core) && g.invalidTaint == after.invalidTaint && taint(g.taint) == taint(after.taint)
 }
 
-func (a App) doctorGuardCheck(paths store.Paths, name string, before doctorGuard) func(context.Context) (bool, error) {
+func (a App) doctorGuardCheck(paths store.Paths, name, target string, before doctorGuard) func(context.Context) (bool, error) {
 	return func(ctx context.Context) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		after, err := a.doctorView(ctx, paths, name, nil)
+		after, err := a.doctorView(ctx, paths, name, target, nil)
 		if err != nil {
 			return false, err
 		}

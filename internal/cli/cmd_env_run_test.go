@@ -948,8 +948,8 @@ func us3NativeShell(t *testing.T, binary, shell, executable, mode string) {
 		Args    []string
 	}
 	if snippet := us3Read(t, filepath.Join(cwd, "acp.json")); json.Unmarshal([]byte(snippet), &acp) != nil ||
-		acp.Command != binary || !slices.Equal(acp.Args, []string{"--home", f.home, "run", "a", "--", "<agent-cmd>"}) {
-		t.Errorf("unpinned ACP snippet: %s", snippet)
+		acp.Command != binary || !slices.Equal(acp.Args, []string{"--home", f.home, "run", "a", "--", "<command>"}) {
+		t.Errorf("unpinned exec snippet: %s", snippet)
 	}
 	t.Logf("native %s passed (%s)", shell, mode)
 }
@@ -1116,7 +1116,7 @@ before=$(declare_baseline)
 cd "$HOOPA_TEST_AFTER"
 export PATH="$HOOPA_TEST_AFTER" HOOPA_HOME="wrong after cd"
 
-hoopa env show a --target t3-acp > "$HOOPA_TEST_DIR/acp.json"
+hoopa env show a --target exec > "$HOOPA_TEST_DIR/acp.json"
 hoopa env status --help >/dev/null
 hoopa env on --help >/dev/null
 hoopa env off --help >/dev/null
@@ -1422,7 +1422,7 @@ cd "$HOOPA_TEST_AFTER"; or exit 81
 set -gx PATH "$HOOPA_TEST_AFTER"
 set -gx HOOPA_HOME 'wrong after cd'
 
-hoopa env show a --target t3-acp > "$HOOPA_TEST_DIR/acp.json"; or exit 82
+hoopa env show a --target exec > "$HOOPA_TEST_DIR/acp.json"; or exit 82
 hoopa --json env status > "$HOOPA_TEST_DIR/inactive"; or exit 83
 hoopa env on 2> "$HOOPA_TEST_DIR/no-default"
 test $status -eq 6; or exit 84
@@ -1486,7 +1486,7 @@ foreach ($name in $names) {
 Set-Location -LiteralPath $env:HOOPA_TEST_AFTER
 $env:PATH = $env:HOOPA_TEST_AFTER
 $env:HOOPA_HOME = 'wrong after cd'
-hoopa env show a --target t3-acp > "$env:HOOPA_TEST_DIR/acp.json"
+hoopa env show a --target exec > "$env:HOOPA_TEST_DIR/acp.json"
 if ($LASTEXITCODE -ne 0) { throw 'ACP snippet failed' }
 hoopa --json env status > "$env:HOOPA_TEST_DIR/inactive"
 hoopa env on 2> "$env:HOOPA_TEST_DIR/no-default"
@@ -1556,7 +1556,7 @@ func TestV3DoctorRouteReader(t *testing.T) {
 		f.app.Exec = func([]string, []string) error { t.Fatal("invalid environment reached exec"); return nil }
 		for _, name := range []string{"managed", "external"} {
 			f.call(ExitValidation, "env", "resolve", name)
-			f.call(ExitValidation, "env", "show", name, "--target", "cursor", "--launch")
+			f.call(ExitValidation, "env", "show", name, "--target", "node", "--launch")
 			f.call(ExitValidation, "run", name, "--", "/bin/true")
 		}
 		out, _ := f.call(ExitRouteUnavailable, "doctor", "--route", "external", "--self-check", "--", "/missing-adapter")

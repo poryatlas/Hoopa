@@ -15,10 +15,43 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/poryatlas/hoopa/internal/store"
 )
 
 func v3LaunchProfiles() []string {
-	return []string{"generic", "cursor", "t3-acp", "pi", "codex", "claude"}
+	return []string{"generic", "node", "custom-env", "custom-node"}
+}
+
+func v3WriteCustomProfiles(t *testing.T, configDir string) {
+	t.Helper()
+	root, err := store.OpenRoot(configDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	cfg, err := store.LoadConfig(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Env.Profiles = map[string]store.EnvProfile{
+		"custom-env": {
+			ResidentWarning: true,
+			ExtraEnv: map[string]string{
+				"CUSTOM_PROXY": "{{proxy_url}}",
+			},
+		},
+		"custom-node": {
+			Extends:         "node",
+			ResidentWarning: true,
+			ExtraEnv: map[string]string{
+				"CUSTOM_PROXY": "{{proxy_url}}",
+			},
+		},
+	}
+	if err := store.WriteConfig(root, cfg); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestV3AgentLaunch(t *testing.T) {
@@ -31,7 +64,7 @@ func TestV3AgentLaunch(t *testing.T) {
 	for _, profile := range v3LaunchProfiles() {
 		t.Run("duplex_"+profile, func(t *testing.T) { v3AgentDuplex(t, binary, profile, false) })
 	}
-	t.Run("cancel", func(t *testing.T) { v3AgentDuplex(t, binary, "cursor", true) })
+	t.Run("cancel", func(t *testing.T) { v3AgentDuplex(t, binary, "custom-node", true) })
 	for _, mode := range []string{"flag", "env", "xdg"} {
 		t.Run(mode, func(t *testing.T) { v3AgentReplay(t, binary, mode) })
 	}
@@ -41,10 +74,12 @@ func v3AgentReplay(t *testing.T, binary, mode string) {
 	cwd := t.TempDir()
 	replay := t.TempDir()
 	home := filepath.Join(cwd, "user home")
+	configDir := filepath.Join(home, "config")
 	if mode == "xdg" {
 		if err := os.Mkdir(filepath.Join(cwd, "xdg-runtime"), 0700); err != nil {
 			t.Fatal(err)
 		}
+		configDir = filepath.Join(cwd, "xdg-config", "hoopa", "config")
 	}
 	var prefix []string
 	if mode == "flag" {
@@ -72,6 +107,7 @@ func v3AgentReplay(t *testing.T, binary, mode string) {
 	}
 	first, second := proxy("first"), proxy("second")
 	us3RunProcess(t, invoke("route", "add", "work", "--type", "external", "--url", first.URL), 0)
+	v3WriteCustomProfiles(t, configDir)
 	child, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +122,7 @@ func v3AgentReplay(t *testing.T, binary, mode string) {
 		out, stderr := us3RunProcess(t, invoke("env", "show", "work", "--target", target, "--launch", "--json"), 0)
 		snippet := us3JSON[struct{ Snippet string }](t, out).Snippet
 		var def launch
-		want := []string{"run", "work", "--target", target, "--", "<agent-cmd>"}
+		want := []string{"run", "work", "--target", target, "--", "<command>"}
 		if mode != "xdg" {
 			want = append([]string{"--home", home}, want...)
 		}
@@ -135,9 +171,9 @@ func v3AgentReplay(t *testing.T, binary, mode string) {
 
 func v3AgentAdvisory(t *testing.T, target, stderr string) {
 	t.Helper()
-	if target == "generic" {
+	if target == "generic" || target == "node" {
 		if stderr != "" {
-			t.Fatalf("generic stderr %q", stderr)
+			t.Fatalf("%s stderr %q", target, stderr)
 		}
 	} else if strings.Count(stderr, "\n") != 1 || !strings.Contains(stderr, "doctor --self-check") || !strings.Contains(stderr, "fresh") {
 		t.Fatalf("missing or repeated %s advisory %q", target, stderr)
@@ -159,19 +195,21 @@ func v3AgentChild(t *testing.T, profile string) {
 			t.Fatalf("wrong value for %s", key)
 		}
 	}
-	global, pi, node, bypass := "unowned", "unowned", "unowned", "unowned"
+	global, custom, node, bypass := "unowned", "unowned", "unowned", "unowned"
 	switch profile {
-	case "cursor":
+	case "node":
 		global, node, bypass = v3AgentURL, "1", os.Getenv("NO_PROXY")
-	case "pi":
-		pi = v3AgentURL
+	case "custom-env":
+		custom = v3AgentURL
+	case "custom-node":
+		global, node, bypass, custom = v3AgentURL, "1", os.Getenv("NO_PROXY"), v3AgentURL
 	}
-	if os.Getenv("GLOBAL_AGENT_HTTP_PROXY") != global || os.Getenv("GLOBAL_AGENT_HTTPS_PROXY") != global || os.Getenv("NODE_USE_ENV_PROXY") != node || os.Getenv("GLOBAL_AGENT_NO_PROXY") != bypass || os.Getenv("PI_PROXY_CURSOR") != pi || os.Getenv("NO_PROXY") != os.Getenv("no_proxy") {
+	if os.Getenv("GLOBAL_AGENT_HTTP_PROXY") != global || os.Getenv("GLOBAL_AGENT_HTTPS_PROXY") != global || os.Getenv("NODE_USE_ENV_PROXY") != node || os.Getenv("GLOBAL_AGENT_NO_PROXY") != bypass || os.Getenv("CUSTOM_PROXY") != custom || os.Getenv("NO_PROXY") != os.Getenv("no_proxy") {
 		t.Fatal("wrong profile variables")
 	}
 	signalCh := make(chan os.Signal, 1)
 	signal.Notify(signalCh, os.Interrupt)
-	fmt.Fprintln(os.Stderr, "agent diagnostics")
+	fmt.Fprintln(os.Stderr, "child diagnostics")
 	input := bufio.NewReader(os.Stdin)
 	for id := 1; id <= 2; id++ {
 		line, err := input.ReadString('\n')
@@ -190,7 +228,7 @@ func v3AgentChild(t *testing.T, profile string) {
 const v3AgentURL = "http://127.0.0.1:28119"
 
 func v3AgentLiteral() []string {
-	return []string{"", "two words", "$HOME; ' * | &&", "--home", "elsewhere", "--json", "--help", "--target", "pi", "--"}
+	return []string{"", "two words", "$HOME; ' * | &&", "--home", "elsewhere", "--json", "--help", "--target", "custom-env", "--"}
 }
 func v3AgentFrame(id int) string {
 	return fmt.Sprintf("{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"fixture\"}\n", id)
@@ -200,13 +238,14 @@ func v3AgentDuplex(t *testing.T, binary, profile string, cancel bool) {
 	cwd := t.TempDir()
 	f := us3NewCLI(t, filepath.Join(cwd, "home"))
 	f.call(0, "route", "add", "work", "--type", "external", "--url", v3AgentURL)
+	v3WriteCustomProfiles(t, f.paths.ConfigDir)
 	child, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	args := []string{"--home", f.home, "--json", "run", "work", "--target", profile, "--", child, "-test.run=^TestV3AgentLaunch$", "--"}
 	cmd := us3Process(t, cwd, binary, append(args, v3AgentLiteral()...)...)
-	cmd.Env = append(cmd.Env, "GORACE=atexit_sleep_ms=0", "HOOPA_V3_TEST_ACP="+profile, "APP_KEY=unowned", "GLOBAL_AGENT_HTTP_PROXY=unowned", "GLOBAL_AGENT_HTTPS_PROXY=unowned", "NODE_USE_ENV_PROXY=unowned", "GLOBAL_AGENT_NO_PROXY=unowned", "PI_PROXY_CURSOR=unowned")
+	cmd.Env = append(cmd.Env, "GORACE=atexit_sleep_ms=0", "HOOPA_V3_TEST_ACP="+profile, "APP_KEY=unowned", "GLOBAL_AGENT_HTTP_PROXY=unowned", "GLOBAL_AGENT_HTTPS_PROXY=unowned", "NODE_USE_ENV_PROXY=unowned", "GLOBAL_AGENT_NO_PROXY=unowned", "CUSTOM_PROXY=unowned")
 	if cancel {
 		cmd.Env = append(cmd.Env, "HOOPA_TEST_CANCEL=yes")
 	}
@@ -255,7 +294,7 @@ func v3AgentDuplex(t *testing.T, binary, profile string, cancel bool) {
 	if err := cmd.Wait(); cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != code {
 		t.Fatalf("want exit %d, got %v %q", code, err, &stderr)
 	}
-	diagnostic, ok := strings.CutSuffix(stderr.String(), "agent diagnostics\n")
+	diagnostic, ok := strings.CutSuffix(stderr.String(), "child diagnostics\n")
 	if !ok {
 		t.Fatalf("child stderr %q", &stderr)
 	}
@@ -266,24 +305,32 @@ func v3AgentErrors(t *testing.T, binary string) {
 	cwd := t.TempDir()
 	f := us3NewCLI(t, filepath.Join(cwd, "home"))
 	f.call(0, "route", "add", "work", "--type", "external", "--url", v3AgentURL)
+	v3WriteCustomProfiles(t, f.paths.ConfigDir)
 	denied := filepath.Join(cwd, "not executable")
 	us3Write(t, denied, "fixture", 0600)
 	for _, tc := range []struct {
 		exit int
 		args []string
 	}{
-		{2, []string{"run", "work", "--target", "node", "--", "/bin/true"}},
-		{2, []string{"run", "work", "--target", "pi", "--target", "codex", "--", "/bin/true"}},
-		{2, []string{"run", "work", "--target", "pi", "--"}},
-		{2, []string{"env", "show", "work", "--launch", "--target", "node"}},
+		{2, []string{"run", "work", "--target", "docker", "--", "/bin/true"}},
+		{2, []string{"run", "work", "--target", "exec", "--", "/bin/true"}},
+		{2, []string{"run", "work", "--target", "cursor", "--", "/bin/true"}},
+		{2, []string{"run", "work", "--target", "pi", "--", "/bin/true"}},
+		{2, []string{"run", "work", "--target", "t3-acp", "--", "/bin/true"}},
+		{2, []string{"run", "work", "--target", "codex", "--", "/bin/true"}},
+		{2, []string{"run", "work", "--target", "claude", "--", "/bin/true"}},
+		{2, []string{"run", "work", "--target", "node", "--target", "generic", "--", "/bin/true"}},
+		{2, []string{"run", "work", "--target", "node", "--"}},
 		{2, []string{"env", "show", "work", "--launch", "--target", "docker"}},
+		{2, []string{"env", "show", "work", "--launch", "--target", "exec"}},
+		{2, []string{"env", "show", "work", "--launch", "--target", "cursor"}},
 		{2, []string{"env", "show", "work", "--launch"}},
-		{6, []string{"env", "show", "missing", "--target", "cursor", "--launch"}},
-		{6, []string{"run", "missing", "--target", "pi", "--", "/bin/true"}},
-		{126, []string{"run", "work", "--target", "codex", "--", denied}},
-		{127, []string{"run", "work", "--target", "claude", "--", filepath.Join(cwd, "missing")}},
-		{3, []string{"run", "work", "--target", "pi", "--", "/bin/true"}},
-		{3, []string{"env", "show", "work", "--target", "cursor", "--launch"}},
+		{6, []string{"env", "show", "missing", "--target", "node", "--launch"}},
+		{6, []string{"run", "missing", "--target", "custom-env", "--", "/bin/true"}},
+		{126, []string{"run", "work", "--target", "node", "--", denied}},
+		{127, []string{"run", "work", "--target", "custom-node", "--", filepath.Join(cwd, "missing")}},
+		{3, []string{"run", "work", "--target", "node", "--", "/bin/true"}},
+		{3, []string{"env", "show", "work", "--target", "node", "--launch"}},
 	} {
 		mode := os.FileMode(0o700)
 		if tc.exit == 3 {
@@ -301,7 +348,7 @@ func v3AgentErrors(t *testing.T, binary string) {
 			}
 		}
 		if json.Unmarshal([]byte(out), &wire) != nil || wire.OK || wire.Error.Exit != tc.exit {
-			t.Fatalf("want exit %d in one error envelope: %s", tc.exit, out)
+			t.Fatalf("args %v: want exit %d in one error envelope: %s", tc.args, tc.exit, out)
 		}
 	}
 }

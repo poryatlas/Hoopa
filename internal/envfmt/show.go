@@ -14,22 +14,22 @@ import (
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
-func ValidTarget(target string) bool {
-	switch target {
-	case "bash", "zsh", "fish", "pwsh", "node", "docker", "dotenv", "ide":
+func ValidTarget(target string, custom map[string]store.EnvProfile) bool {
+	if IsStaticOnlyTarget(target) {
 		return true
-	default:
-		return ValidProfile(target)
 	}
+	_, ok := ResolveProfile(target, custom)
+	return ok
 }
 
 // LaunchSnippet captures the logical route and invocation only. The caller
 // replaces the final placeholder with one or more literal argv elements.
-func LaunchSnippet(target, routeName string, inv Invocation) (string, error) {
-	if !ValidProfile(target) {
+func LaunchSnippet(target, routeName string, inv Invocation, custom map[string]store.EnvProfile) (string, error) {
+	profile, ok := ResolveProfile(target, custom)
+	if !ok {
 		return "", fmt.Errorf("unsupported launch profile")
 	}
-	return launchJSON(inv, append(inv.homeArgs(), "run", routeName, "--target", target, "--", "<agent-cmd>"))
+	return launchJSON(inv, append(inv.homeArgs(), "run", routeName, "--target", profile.Name, "--", "<command>"))
 }
 
 func launchJSON(inv Invocation, args []string) (string, error) {
@@ -49,22 +49,22 @@ func launchJSON(inv Invocation, args []string) (string, error) {
 	return snippet.String(), err
 }
 
-func Show(target string, resolved route.ResolvedRoute, dockerHost *string, inv Invocation) (string, error) {
-	if !ValidTarget(target) {
+func Show(target string, resolved route.ResolvedRoute, dockerHost *string, inv Invocation, custom map[string]store.EnvProfile) (string, error) {
+	if !ValidTarget(target, custom) {
 		return "", fmt.Errorf("unsupported env show target")
 	}
-	if target == "t3-acp" {
-		// Keep the original unprofiled ACP command for static exports.
-		return launchJSON(inv, append(inv.homeArgs(), "run", resolved.Route, "--", "<agent-cmd>"))
+	if target == "exec" {
+		return launchJSON(inv, append(inv.homeArgs(), "run", resolved.Route, "--", "<command>"))
 	}
 	if target == "docker" {
 		return dockerSnippet(resolved, dockerHost)
 	}
 
-	if target == "node" {
-		target = "cursor"
+	profile := Profile{Name: "generic", Extends: "generic"}
+	if resolvedProfile, ok := ResolveProfile(target, custom); ok {
+		profile = resolvedProfile
 	}
-	items := profileAssignments(resolved, target)
+	items := profileAssignments(resolved, profile)
 	var snippet strings.Builder
 	if target == "bash" || target == "zsh" {
 		snippet.WriteString("export")
@@ -139,7 +139,7 @@ func dockerSnippet(resolved route.ResolvedRoute, override *string) (string, erro
 		snippet.WriteString("# and --add-host=host.docker.internal:host-gateway when using the host gateway.\n")
 	}
 	fmt.Fprintf(&snippet, "docker run%s \\\n", option)
-	for _, item := range profileAssignments(resolved, "generic") {
+	for _, item := range profileAssignments(resolved, Profile{Name: "generic", Extends: "generic"}) {
 		fmt.Fprintf(&snippet, "  -e %s \\\n", shellQuote("bash", item.name+"="+item.value))
 	}
 	snippet.WriteString("  IMAGE [COMMAND...]\n")

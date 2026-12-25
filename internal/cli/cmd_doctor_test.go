@@ -94,7 +94,8 @@ func TestV3DoctorActions(t *testing.T) {
 		}
 	})
 	t.Run("external_no_launch", func(t *testing.T) {
-		out, _ := f.call(1, "doctor", "--route", "local", "--target", "cursor", "--observe", "[::1]:80", "--json", "--", "ABSENT_PRIVATE_ARG")
+		v3WriteCustomProfiles(t, f.paths.ConfigDir)
+		out, _ := f.call(1, "doctor", "--route", "local", "--target", "custom-node", "--observe", "[::1]:80", "--json", "--", "ABSENT_PRIVATE_ARG")
 		r := us3JSON[doctor.Report](t, out)
 		if r.Routes[0].ClientPath.Check.Reason != "external_route" || !strings.Contains(out, "resident_reuse_possible") || strings.Contains(out, "ABSENT_PRIVATE_ARG") {
 			t.Fatal(out)

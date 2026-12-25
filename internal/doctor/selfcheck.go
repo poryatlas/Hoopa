@@ -28,11 +28,11 @@ type trialPort interface {
 
 // RunSelfCheck is a bounded negative control for one trusted adapter. It
 // cannot establish which path a successful application request followed.
-func RunSelfCheck(ctx context.Context, b Binding, target string, argv, baseEnv []string, guard func(context.Context) bool) (SelfCheck, error) {
-	return runSelfCheck(ctx, b, target, argv, baseEnv, guard, func() (trialPort, error) { return platform.ReserveTrialPort() })
+func RunSelfCheck(ctx context.Context, b Binding, profile envfmt.Profile, argv, baseEnv []string, guard func(context.Context) bool) (SelfCheck, error) {
+	return runSelfCheck(ctx, b, profile, argv, baseEnv, guard, func() (trialPort, error) { return platform.ReserveTrialPort() })
 }
 
-func runSelfCheck(ctx context.Context, b Binding, target string, argv, baseEnv []string, guard func(context.Context) bool, reserve func() (trialPort, error)) (SelfCheck, error) {
+func runSelfCheck(ctx context.Context, b Binding, profile envfmt.Profile, argv, baseEnv []string, guard func(context.Context) bool, reserve func() (trialPort, error)) (SelfCheck, error) {
 	s := SelfCheck{Baseline: "not_run", Trial: "not_run"}
 	unknown := func(reason string) (SelfCheck, error) {
 		if ctx.Err() == context.Canceled {
@@ -59,7 +59,7 @@ func runSelfCheck(ctx context.Context, b Binding, target string, argv, baseEnv [
 	}
 	defer adapter.file.Close()
 	execTrial := func(r route.ResolvedRoute, challenge string) (platform.TrialResult, error) {
-		env := envfmt.ProfileEnvironment(baseEnv, r, target)
+		env := envfmt.ProfileEnvironment(baseEnv, r, profile)
 		filtered := env[:0]
 		for _, item := range env {
 			if !strings.HasPrefix(item, "HOOPA_DOCTOR_CHALLENGE=") {

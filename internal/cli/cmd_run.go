@@ -35,11 +35,19 @@ func (a App) runCommand(inv Invocation, args []string) error {
 	default:
 		return commandUsage("Invalid run arguments", runUsage)
 	}
-	if !envfmt.ValidProfile(target) {
+	if store.ValidateProfileName(target) != nil || envfmt.IsStaticOnlyTarget(target) {
 		return commandUsage("Unknown launch profile", runUsage)
 	}
 	argv := args[boundary+1:]
-	resolved, err := a.resolveRoute(inv.Paths, &args[0], false)
+	var profile envfmt.Profile
+	resolved, _, err := a.resolveRouteWithCheck(inv.Paths, &args[0], false, func(cfg store.Config) error {
+		var ok bool
+		profile, ok = envfmt.ResolveProfile(target, cfg.Env.Profiles)
+		if !ok {
+			return commandUsage("Unknown launch profile", runUsage)
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
@@ -47,10 +55,10 @@ func (a App) runCommand(inv Invocation, args []string) error {
 	if run == nil {
 		run = platform.Exec
 	}
-	if advisory := envfmt.ReuseAdvisory(target); advisory != "" {
+	if advisory := envfmt.ReuseAdvisory(profile); advisory != "" {
 		fmt.Fprintln(inv.Stderr, advisory)
 	}
-	err = run(argv, envfmt.ProfileEnvironment(os.Environ(), resolved, target))
+	err = run(argv, envfmt.ProfileEnvironment(os.Environ(), resolved, profile))
 	if err == nil {
 		return nil // Tests can inject an exec implementation that returns.
 	}

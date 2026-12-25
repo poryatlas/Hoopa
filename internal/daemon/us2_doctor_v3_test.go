@@ -155,7 +155,7 @@ func TestV3US2DoctorMihomo(t *testing.T) {
 		{rule.Name, origin.Listener.Addr().String(), "direct", 0},
 	} {
 		prior, count := tunnels.Load(), streams.Load()
-		r := report(0, "--route", tc.route, "--target", "cursor", "--observe", tc.host, "--", "/usr/bin/python3", "-c", doctorV3Client, "stream", "http://"+tc.host+"/stream")
+		r := report(0, "--route", tc.route, "--target", "node", "--observe", tc.host, "--", "/usr/bin/python3", "-c", doctorV3Client, "stream", "http://"+tc.host+"/stream")
 		path := r.Routes[0].ClientPath
 		if path.Verdict != "verified" || path.Disposition == nil || *path.Disposition != tc.disposition || streams.Load() != count+1 || tunnels.Load() != prior+tc.tunnels {
 			t.Fatalf("unexpected %s client path %+v streams=%d tunnels=%d", tc.route, path, streams.Load(), tunnels.Load())
@@ -209,7 +209,7 @@ func TestV3US2DoctorMihomo(t *testing.T) {
 		calls        int32
 	}{{"check", "proxy_refused", 0, 1}, {"bypass", "bypass_detected", 1, 2}} {
 		n, c := tunnels.Load(), checks.Load()
-		row := report(tc.code, "--route", pin.Name, "--target", "cursor", "--self-check", "--", "/usr/bin/python3", "-c", doctorV3Client, tc.mode, origin.URL+"/check").Routes[0]
+		row := report(tc.code, "--route", pin.Name, "--target", "node", "--self-check", "--", "/usr/bin/python3", "-c", doctorV3Client, tc.mode, origin.URL+"/check").Routes[0]
 		if row.SelfCheck.Check.Reason != tc.reason || row.ClientPath.Verdict != "unknown" || checks.Load() != c+tc.calls || tunnels.Load()-n != int64(2-tc.calls) {
 			t.Fatalf("trial %+v requests=%d tunnels=%d", row.SelfCheck, checks.Load()-c, tunnels.Load()-n)
 		}

@@ -99,7 +99,8 @@ func TestV3StartupProfiles(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), binary, "--home", home, "route", "add", "local", "--type", "external", "--url", "http://127.0.0.1:28080").CombinedOutput(); err != nil {
 		t.Fatalf("setup: %v %s", err, out)
 	}
-	for _, target := range []string{"generic", "cursor", "t3-acp", "pi", "codex", "claude", "resolve"} {
+	v3WriteCustomProfiles(t, filepath.Join(home, "config"))
+	for _, target := range []string{"generic", "node", "custom-env", "custom-node", "resolve"} {
 		t.Run(target, func(t *testing.T) {
 			args := []string{"--home", home, "run", "local", "--target", target, "--", "/bin/true"}
 			if target == "resolve" {

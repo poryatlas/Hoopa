@@ -20,7 +20,7 @@ const doctorUsage = `hoopa doctor [--route <name>] [--offline] [--target <profil
        hoopa doctor --route <name> [--target <profile>] --self-check -- <adapter> [args...]
 
 All forms accept --timeout (1s to 60s, default 10s), --home and --json before --.
-Profiles are generic, cursor, t3-acp, pi, codex and claude.
+Profiles are generic, node, or any custom profile defined under env.profiles in config.yaml.
 Inspection adds no external request. Use --offline to skip all network access.
 Only --probe sends an echo request. It cannot verify a client path.
 Observation requires a foreground client and a live managed route.
@@ -78,7 +78,7 @@ func parseDoctor(args []string) (doctorOptions, error) {
 			}
 			o.route = value
 		case "--target":
-			if !envfmt.ValidProfile(value) {
+			if store.ValidateProfileName(value) != nil || envfmt.IsStaticOnlyTarget(value) {
 				return o, invalid
 			}
 			o.target = value
@@ -146,17 +146,11 @@ func (a App) diagnose(ctx context.Context, paths store.Paths, o doctorOptions) (
 	var previous *doctor.Report
 	for attempt := 0; ; attempt++ {
 		r := doctor.Report{Scope: "overview", Mode: o.mode}
-		if o.target != "" {
-			r.Target = doctor.Ptr(o.target)
-			if envfmt.ReuseAdvisory(o.target) != "" {
-				r.Advisories = append(r.Advisories, "resident_reuse_possible")
-			}
-		}
 		if o.route != "" {
 			r.Scope = "route"
 		}
 		var inv doctor.Inventory
-		guard, err := a.doctorView(ctx, paths, o.route, &inv)
+		guard, err := a.doctorView(ctx, paths, o.route, o.target, &inv)
 		if err != nil {
 			if ctx.Err() != nil {
 				if previous != nil && ctx.Err() == context.DeadlineExceeded {
@@ -165,6 +159,17 @@ func (a App) diagnose(ctx context.Context, paths store.Paths, o doctorOptions) (
 				return r, ctx.Err()
 			}
 			return r, doctorValidationError()
+		}
+		var profile envfmt.Profile
+		if o.target != "" {
+			if guard.profile == nil {
+				return r, commandUsage("Unknown launch profile", "hoopa doctor --help")
+			}
+			profile = *guard.profile
+			r.Target = doctor.Ptr(o.target)
+			if envfmt.ReuseAdvisory(profile) != "" {
+				r.Advisories = append(r.Advisories, "resident_reuse_possible")
+			}
 		}
 		r.Routes = inv.Rows
 		if reader == nil {
@@ -180,7 +185,7 @@ func (a App) diagnose(ctx context.Context, paths store.Paths, o doctorOptions) (
 			}
 			return r, err
 		}
-		check := a.doctorGuardCheck(paths, o.route, guard)
+		check := a.doctorGuardCheck(paths, o.route, o.target, guard)
 		for step := 0; step < 2 && !drift; step++ {
 			ok, err := check(ctx)
 			if err != nil && ctx.Err() == nil {
@@ -209,7 +214,7 @@ func (a App) diagnose(ctx context.Context, paths store.Paths, o doctorOptions) (
 			}
 		}
 		if o.mode != "inspect" {
-			err = runDoctorAction(ctx, o, &r, inv, reader, check)
+			err = runDoctorAction(ctx, o, profile, &r, inv, reader, check)
 		}
 		return r, err
 	}
@@ -261,7 +266,7 @@ func blockDoctorAction(row *doctor.RouteReport, mode string, unfinished bool) bo
 	return true
 }
 
-func runDoctorAction(ctx context.Context, o doctorOptions, r *doctor.Report, inv doctor.Inventory, reader *doctorReader, check func(context.Context) (bool, error)) error {
+func runDoctorAction(ctx context.Context, o doctorOptions, profile envfmt.Profile, r *doctor.Report, inv doctor.Inventory, reader *doctorReader, check func(context.Context) (bool, error)) error {
 	row := &r.Routes[0]
 	if blockDoctorAction(row, o.mode, false) {
 		return nil
@@ -307,11 +312,11 @@ func runDoctorAction(ctx context.Context, o doctorOptions, r *doctor.Report, inv
 			row.ClientPath.Check = doctor.Result("unknown", "no_telemetry", "Start the daemon to observe client connections.")
 		default:
 			sampler := doctorSampler{reader: reader, remaining: doctorConnectionBudget}
-			env := envfmt.ProfileEnvironment(os.Environ(), binding.Resolved, o.target)
+			env := envfmt.ProfileEnvironment(os.Environ(), binding.Resolved, profile)
 			row.ClientPath, err = doctor.Observe(ctx, binding, o.endpoint, o.argv, env, guard, sampler.read)
 		}
 	case "self_check":
-		row.SelfCheck, err = doctor.RunSelfCheck(ctx, binding, o.target, o.argv, os.Environ(), guard)
+		row.SelfCheck, err = doctor.RunSelfCheck(ctx, binding, profile, o.argv, os.Environ(), guard)
 	}
 	if guardErr != nil {
 		return guardErr
