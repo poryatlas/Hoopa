@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/envfmt"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/route"
 	"golang.org/x/sys/unix"
@@ -146,7 +147,8 @@ func TestV3DoctorSelfCheck(t *testing.T) {
 			calls := 0
 			guard := func(context.Context) bool { calls++; return tc.drift == 0 || tc.drift > calls }
 			start := time.Now()
-			got, err := RunSelfCheck(ctx, bind, "cursor", []string{bin, log, tc.mode, " --home $1; "}, env, guard)
+			nodeProfile := envfmt.Profile{Name: "node", Extends: "node"}
+			got, err := RunSelfCheck(ctx, bind, nodeProfile, []string{bin, log, tc.mode, " --home $1; "}, env, guard)
 			if err != nil || got.Check.Reason != tc.reason || time.Since(start) > timeout {
 				t.Fatalf("got %+v err=%v after %s", got, err, time.Since(start))
 			}
@@ -222,7 +224,7 @@ func TestV3DoctorSelfCheck(t *testing.T) {
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 				defer cancel()
-				result, err := runSelfCheck(ctx, bind, "cursor", []string{bin, log, mode, " --home $1; "}, env, func(context.Context) bool { return true }, reserve)
+				result, err := runSelfCheck(ctx, bind, envfmt.Profile{Name: "node", Extends: "node"}, []string{bin, log, mode, " --home $1; "}, env, func(context.Context) bool { return true }, reserve)
 				if err != nil || result.Check.Reason != "port_unverified" || result.Check.Status != "unknown" || result.Baseline != "reply" {
 					t.Fatalf("bad port result %+v: %v", result, err)
 				}
@@ -240,7 +242,7 @@ func TestV3DoctorSelfCheck(t *testing.T) {
 		dir := t.TempDir()
 		bin := filepath.Join(dir, "adapter")
 		run := func(ctx context.Context) (SelfCheck, error) {
-			return RunSelfCheck(ctx, bind, "cursor", []string{bin}, env, func(context.Context) bool { return true })
+			return RunSelfCheck(ctx, bind, envfmt.Profile{Name: "node", Extends: "node"}, []string{bin}, env, func(context.Context) bool { return true })
 		}
 		if _, err := run(t.Context()); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)
@@ -281,7 +283,7 @@ func TestV3DoctorSelfCheck(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				_, err := RunSelfCheck(ctx, bind, "cursor", []string{bin, log, stage, " --home $1; "}, env, func(context.Context) bool { return true })
+				_, err := RunSelfCheck(ctx, bind, envfmt.Profile{Name: "node", Extends: "node"}, []string{bin, log, stage, " --home $1; "}, env, func(context.Context) bool { return true })
 				done <- err
 			}()
 			count := 3

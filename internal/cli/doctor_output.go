@@ -163,8 +163,8 @@ func printDoctor(out *bytes.Buffer, r doctor.Report) {
 		fmt.Fprintln(out, "Target", *r.Target)
 	}
 	for _, code := range r.Advisories {
-		if code == "resident_reuse_possible" && r.Target != nil {
-			fmt.Fprintln(out, envfmt.ReuseAdvisory(*r.Target))
+		if code == "resident_reuse_possible" {
+			fmt.Fprintln(out, envfmt.ResidentReuseAdvisory)
 			continue
 		}
 		fmt.Fprintln(out, code)

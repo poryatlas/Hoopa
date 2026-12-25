@@ -100,22 +100,33 @@ func (a App) envShow(inv Invocation, args []string) error {
 	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
 		return commandUsage("invalid env show flags or arguments", envShowUsage)
 	}
-	if *launch && !envfmt.ValidProfile(target) {
-		return commandUsage("--launch requires a generic, cursor, t3-acp, pi, codex, or claude target", envShowUsage)
+	if target == "" || store.ValidateProfileName(target) != nil {
+		return commandUsage("--target must be bash, zsh, fish, pwsh, docker, dotenv, ide, exec, generic, node, or a configured env.profiles name", envShowUsage)
 	}
-	if !envfmt.ValidTarget(target) {
-		return commandUsage("--target must be bash, zsh, fish, pwsh, docker, dotenv, ide, node, generic, cursor, pi, t3-acp, codex, or claude", envShowUsage)
+	if *launch && envfmt.IsStaticOnlyTarget(target) {
+		return commandUsage("--launch requires generic, node, or a configured env.profiles profile", envShowUsage)
 	}
 	if host != nil && target != "docker" {
 		return commandUsage("--docker-host requires --target docker", envShowUsage)
 	}
 
-	resolved, err := a.resolveRoute(inv.Paths, &args[0], true)
+	resolved, cfg, err := a.resolveRouteWithCheck(inv.Paths, &args[0], true, func(cfg store.Config) error {
+		if *launch {
+			if _, ok := envfmt.ResolveProfile(target, cfg.Env.Profiles); !ok {
+				return commandUsage("--launch requires generic, node, or a configured env.profiles profile", envShowUsage)
+			}
+			return nil
+		}
+		if !envfmt.ValidTarget(target, cfg.Env.Profiles) {
+			return commandUsage("--target must be bash, zsh, fish, pwsh, docker, dotenv, ide, exec, generic, node, or a configured env.profiles name", envShowUsage)
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
 	var pinned envfmt.Invocation
-	if *launch || target == "t3-acp" {
+	if *launch || target == "exec" {
 		pinned, err = pinnedInvocation(inv.Paths)
 		if err != nil {
 			return err
@@ -123,9 +134,9 @@ func (a App) envShow(inv Invocation, args []string) error {
 	}
 	var snippet string
 	if *launch {
-		snippet, err = envfmt.LaunchSnippet(target, resolved.Route, pinned)
+		snippet, err = envfmt.LaunchSnippet(target, resolved.Route, pinned, cfg.Env.Profiles)
 	} else {
-		snippet, err = envfmt.Show(target, resolved, host, pinned)
+		snippet, err = envfmt.Show(target, resolved, host, pinned, cfg.Env.Profiles)
 	}
 	if err != nil {
 		return err
@@ -182,14 +193,24 @@ func (a App) routeResolver(ctx context.Context, disk route.DiskRuntime) route.Re
 }
 
 func (a App) resolveRoute(paths store.Paths, requested *string, listAvailable bool) (route.ResolvedRoute, error) {
+	resolved, _, err := a.resolveRouteWithCheck(paths, requested, listAvailable, nil)
+	return resolved, err
+}
+
+func (a App) resolveRouteWithCheck(paths store.Paths, requested *string, listAvailable bool, validate func(store.Config) error) (route.ResolvedRoute, store.Config, error) {
 	lock, cfg, file, err := loadRouteView(paths, false)
 	if err != nil {
-		return route.ResolvedRoute{}, err
+		return route.ResolvedRoute{}, store.Config{}, err
 	}
 	defer lock.Close()
+	if validate != nil {
+		if err := validate(cfg); err != nil {
+			return route.ResolvedRoute{}, store.Config{}, err
+		}
+	}
 	disk, err := openDiskRuntime(paths)
 	if err != nil {
-		return route.ResolvedRoute{}, err
+		return route.ResolvedRoute{}, store.Config{}, err
 	}
 	if disk.State != nil {
 		defer disk.State.Close()
@@ -212,7 +233,7 @@ func (a App) resolveRoute(paths store.Paths, requested *string, listAvailable bo
 		resolved, err = resolver.Resolve(file.Routes[index], cfg)
 		if err == nil {
 			if err := resolved.ValidateEnvironment(); err != nil {
-				return route.ResolvedRoute{}, err
+				return route.ResolvedRoute{}, store.Config{}, err
 			}
 		}
 	}
@@ -236,5 +257,5 @@ func (a App) resolveRoute(paths store.Paths, requested *string, listAvailable bo
 		info.Message += ". Available routes: " + message
 		err = &info
 	}
-	return resolved, err
+	return resolved, cfg, err
 }

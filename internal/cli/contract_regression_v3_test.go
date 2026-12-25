@@ -94,7 +94,7 @@ func TestV3ContractDoctorEntry(t *testing.T) {
 				t.Error(out)
 			}
 		}
-		for _, args := range [][]string{{"feed"}, {"--"}, {"--route="}, {"--route", "bad/name"}, {"--offline", "--offline"}, {"--timeout", "1s", "--timeout=10s"}, {"--timeout", "999ms"}, {"--timeout=61s"}, {"--route=a", "--route", "b"}, {"--target", "cursor"}, {"--probe", "https://invalid.example"}, {"--self-check"}, {"--observe", "localhost:80"}, {"--offline", "--probe", "a"}} {
+		for _, args := range [][]string{{"feed"}, {"--"}, {"--route="}, {"--route", "bad/name"}, {"--offline", "--offline"}, {"--timeout", "1s", "--timeout=10s"}, {"--timeout", "999ms"}, {"--timeout=61s"}, {"--route=a", "--route", "b"}, {"--target", "node"}, {"--probe", "https://invalid.example"}, {"--self-check"}, {"--observe", "localhost:80"}, {"--offline", "--probe", "a"}} {
 			out, stderr := f.call(2, append([]string{"--json", "doctor"}, args...)...)
 			doctorError(t, out, 2)
 			if stderr != "" {
@@ -203,11 +203,12 @@ func TestV3DoctorGuards(t *testing.T) {
 
 	f := us3NewCLI(t, filepath.Join(t.TempDir(), "home"))
 	f.call(0, "route", "add", "local", "--type", "external", "--url", "http://127.0.0.1:28080")
-	g, err := f.app.doctorView(t.Context(), f.paths, "local", nil)
+	v3WriteCustomProfiles(t, f.paths.ConfigDir)
+	g, err := f.app.doctorView(t.Context(), f.paths, "local", "custom-env", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	guard := f.app.doctorGuardCheck(f.paths, "local", g)
+	guard := f.app.doctorGuardCheck(f.paths, "local", "custom-env", g)
 	f.call(0, "route", "add", "other", "--type", "external", "--url", "http://127.0.0.1:28081")
 	us3WriteJSON(t, f.stateRoot(), store.ApplyTxFile, store.ApplyTransaction{TxID: "elsewhere", AffectedRoutes: []string{"other"}, CandidateRouteNames: []string{"other"}})
 	if ok, err := guard(t.Context()); err != nil || !ok {
@@ -222,14 +223,15 @@ func TestV3DoctorGuards(t *testing.T) {
 func TestV3DoctorProfiles(t *testing.T) {
 	f := us3NewCLI(t, filepath.Join(t.TempDir(), "home"))
 	f.call(0, "route", "add", "local", "--type", "external", "--url", "http://127.0.0.1:28080")
-	for _, target := range []string{"generic", "cursor", "pi", "codex", "claude", "t3-acp"} {
+	v3WriteCustomProfiles(t, f.paths.ConfigDir)
+	for _, target := range []string{"generic", "node", "custom-env", "custom-node"} {
 		args := []string{"doctor", "--offline", "--route=local", "--target", target}
 		out, stderr := f.call(0, append(args, "--json")...)
 		r := us3JSON[doctor.Report](t, out)
 		if stderr != "" || r.Target == nil || *r.Target != target || r.Overall != "unknown" || r.Routes[0].ClientPath.Verdict != "unknown" {
 			t.Fatal(out, stderr)
 		}
-		advice := target != "generic"
+		advice := target == "custom-env" || target == "custom-node"
 		if (advice && !slices.Equal(r.Advisories, []string{"resident_reuse_possible"})) || (!advice && len(r.Advisories) != 0) {
 			t.Fatal(out)
 		}
@@ -238,7 +240,7 @@ func TestV3DoctorProfiles(t *testing.T) {
 			t.Fatal(plain, stderr)
 		}
 	}
-	for _, target := range []string{"", "node", "unrecognized"} {
+	for _, target := range []string{"", "docker", "exec", "cursor", "pi", "t3-acp", "codex", "claude", "unrecognized"} {
 		out, _ := f.call(2, "doctor", "--json", "--route=local", "--target", target)
 		doctorError(t, out, 2)
 	}

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -233,7 +234,14 @@ type FetchConfig struct {
 }
 
 type EnvConfig struct {
-	DefaultNoProxy []string `yaml:"default_no_proxy"`
+	DefaultNoProxy []string              `yaml:"default_no_proxy"`
+	Profiles       map[string]EnvProfile `yaml:"profiles,omitempty"`
+}
+
+type EnvProfile struct {
+	Extends         string            `yaml:"extends,omitempty"`
+	ResidentWarning bool              `yaml:"resident_warning,omitempty"`
+	ExtraEnv        map[string]string `yaml:"extra_env,omitempty"`
 }
 
 type ProbeConfig struct {
@@ -345,6 +353,9 @@ func (c Config) ValidateWithDaemonListen(daemonOverride string) error {
 	}
 	if c.Probe.Concurrency < 1 || c.Probe.Concurrency > 32 {
 		return invalidf("probe.concurrency must be between 1 and 32")
+	}
+	if err := c.validateEnvProfiles(); err != nil {
+		return err
 	}
 	if err := c.validateV2(); err != nil {
 		return err
@@ -493,7 +504,10 @@ func WriteConfig(root *Root, cfg Config) error {
 	return root.WriteFileAtomic(ConfigFile, data, PrivateFileMode)
 }
 
-var logicalName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+var (
+	logicalName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+	envVarName  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
 
 func ValidateRouteName(name string) error {
 	if !logicalName.MatchString(name) {
@@ -504,6 +518,85 @@ func ValidateRouteName(name string) error {
 		return invalidf("route name %q is reserved", name)
 	}
 	return nil
+}
+
+func ValidateProfileName(name string) error {
+	if !logicalName.MatchString(name) {
+		return invalidf("profile name must match %s", logicalName)
+	}
+	return nil
+}
+
+func (c Config) validateEnvProfiles() error {
+	for name, profile := range c.Env.Profiles {
+		if err := ValidateProfileName(name); err != nil {
+			return invalidf("env.profiles.%s: %v", name, err)
+		}
+		switch name {
+		case "bash", "zsh", "fish", "pwsh", "docker", "dotenv", "ide", "exec", "generic", "node":
+			return invalidf("env.profiles.%s conflicts with a built-in target", name)
+		}
+		switch profile.Extends {
+		case "", "generic", "node":
+		default:
+			return invalidf("env.profiles.%s.extends must be generic or node", name)
+		}
+		for key, value := range profile.ExtraEnv {
+			if !envVarName.MatchString(key) {
+				return invalidf("env.profiles.%s.extra_env.%s is not a valid environment variable name", name, key)
+			}
+			if reservedProfileEnvKey(key, profile.Extends) {
+				return invalidf("env.profiles.%s.extra_env.%s overrides a reserved environment variable", name, key)
+			}
+			if err := validateProfileTemplate(value); err != nil {
+				return invalidf("env.profiles.%s.extra_env.%s: %v", name, key, err)
+			}
+		}
+	}
+	return nil
+}
+
+func reservedProfileEnvKey(key, extends string) bool {
+	switch key {
+	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+		"HOOPA_HOME", "HOOPA_ROUTE", "HOOPA_DOCTOR_CHALLENGE",
+		"PATH", "LD_PRELOAD", "LD_LIBRARY_PATH":
+		return true
+	case "NODE_USE_ENV_PROXY", "GLOBAL_AGENT_HTTP_PROXY", "GLOBAL_AGENT_HTTPS_PROXY", "GLOBAL_AGENT_NO_PROXY":
+		return extends == "node"
+	default:
+		return false
+	}
+}
+
+func validateProfileTemplate(value string) error {
+	if !utf8.ValidString(value) || strings.ContainsAny(value, "\x00\r\n") {
+		return invalidf("value must be valid single-line UTF-8")
+	}
+	rest := value
+	for {
+		open := strings.Index(rest, "{{")
+		closeIdx := strings.Index(rest, "}}")
+		if closeIdx >= 0 && (open < 0 || closeIdx < open) {
+			return invalidf("unmatched }} placeholder delimiter")
+		}
+		if open < 0 {
+			return nil
+		}
+		after := rest[open+2:]
+		end := strings.Index(after, "}}")
+		if end < 0 {
+			return invalidf("unclosed {{ placeholder delimiter")
+		}
+		token := after[:end]
+		switch token {
+		case "proxy_url", "no_proxy", "route":
+		default:
+			return invalidf("unsupported placeholder {{%s}}", token)
+		}
+		rest = after[end+2:]
+	}
 }
 
 func ParseLoopbackAddr(host string) (netip.Addr, error) {
