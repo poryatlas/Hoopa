@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,9 +14,10 @@ import (
 )
 
 const (
-	policyUsage       = "hoopa policy <whitelist|blacklist|gfwlist|override> <operation> [args...]"
-	policyTypes       = "domain|domain_suffix|domain_keyword|ip_cidr|ip_cidr6|geoip|geosite"
-	gfwListUpdateHelp = "hoopa policy gfwlist update [--file <path> | --url <url>] [--direct | --route <name>]"
+	policyUsage        = "hoopa policy <whitelist|blacklist|gfwlist|override> <operation> [args...]"
+	policyTypes        = "domain|domain_suffix|domain_keyword|ip_cidr|ip_cidr6|geoip|geosite"
+	gfwListUpdateHelp  = "hoopa policy gfwlist update [--file <path> | --url <url> | --url-file <path>] [--direct | --route <name>]"
+	gfwListRefreshHelp = "hoopa policy gfwlist refresh [--enable | --disable] [--interval <sec>] [--auto-apply <true|false>] [--url-file <path> | --url <url> | --file <path>] [--direct | --route <name>]"
 )
 
 func policySynopsis(group, op string) string {
@@ -34,10 +36,12 @@ func policySynopsis(group, op string) string {
 		switch op {
 		case "update":
 			return gfwListUpdateHelp
+		case "refresh":
+			return gfwListRefreshHelp
 		case "enable", "disable", "status":
 			return prefix + op
 		default:
-			return prefix + "<enable|disable|status|update> [args...]"
+			return prefix + "<enable|disable|status|update|refresh> [args...]"
 		}
 	case "override":
 		switch op {
@@ -117,7 +121,7 @@ func policyRules(inv Invocation, mgr policy.Manager, group, op string, args []st
 
 func policyGFWList(inv Invocation, mgr policy.Manager, op string, args []string) error {
 	synopsis := policySynopsis("gfwlist", op)
-	if op != "update" && len(args) != 0 {
+	if op != "update" && op != "refresh" && len(args) != 0 {
 		return commandUsage("unexpected GFWList arguments", synopsis)
 	}
 	switch op {
@@ -138,26 +142,144 @@ func policyGFWList(inv Invocation, mgr policy.Manager, op string, args []string)
 		flags := commandFlags("policy gfwlist update")
 		file := flags.String("file", "", "local GFWList text")
 		url := flags.String("url", "", "remote GFWList URL")
+		urlFile := flags.String("url-file", "", "private 0600 file containing a GFWList URL")
 		fetch := addFetchFlags(flags)
 		if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 			return commandUsage("invalid GFWList update flags or arguments", synopsis)
 		}
-		hasFile, hasURL := flagPresent(flags, "file"), flagPresent(flags, "url")
-		if hasFile && hasURL {
-			return commandUsage("--file and --url are mutually exclusive", synopsis)
+		hasFile, hasURL, hasURLFile := flagPresent(flags, "file"), flagPresent(flags, "url"), flagPresent(flags, "url-file")
+		sourceFlags := 0
+		if hasFile {
+			sourceFlags++
 		}
-		if (hasFile && *file == "") || (hasURL && *url == "") {
-			return commandUsage("--file and --url require a value", synopsis)
+		if hasURL {
+			sourceFlags++
+		}
+		if hasURLFile {
+			sourceFlags++
+		}
+		if sourceFlags > 1 {
+			return commandUsage("--file, --url, and --url-file are mutually exclusive", synopsis)
+		}
+		if (hasFile && *file == "") || (hasURL && *url == "") || (hasURLFile && *urlFile == "") {
+			return commandUsage("--file, --url, and --url-file require a value", synopsis)
 		}
 		mode, err := fetch.mode(flags, synopsis)
 		if err != nil {
 			return err
 		}
-		status, err := mgr.UpdateGFWList(context.Background(), *file, *url, mode)
+		status, err := mgr.UpdateGFWListWithOptions(context.Background(), policy.GFWListUpdateOptions{
+			File:    *file,
+			URL:     *url,
+			URLFile: *urlFile,
+			Fetch:   mode,
+		})
 		return writeGFWListStatus(inv, status, err)
+	case "refresh":
+		return policyGFWListRefresh(inv, mgr, args, synopsis)
 	default:
 		return commandUsage("unknown GFWList operation", synopsis)
 	}
+}
+
+func policyGFWListRefresh(inv Invocation, mgr policy.Manager, args []string, synopsis string) error {
+	if len(args) == 0 {
+		view, err := mgr.GetGFWListRefresh()
+		return writeGFWListRefresh(inv, view, err)
+	}
+	flags := commandFlags("policy gfwlist refresh")
+	enable := flags.Bool("enable", false, "enable scheduled GFWList refresh")
+	disable := flags.Bool("disable", false, "disable scheduled GFWList refresh")
+	interval := flags.String("interval", "", "refresh interval in seconds (300..604800)")
+	autoApply := flags.String("auto-apply", "", "automatically apply when GFWList changes (true|false)")
+	file := flags.String("file", "", "local GFWList source file")
+	url := flags.String("url", "", "remote GFWList source URL")
+	urlFile := flags.String("url-file", "", "private 0600 file containing a GFWList URL")
+	fetch := addFetchFlags(flags)
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		return commandUsage("invalid GFWList refresh flags or arguments", synopsis)
+	}
+	hasEnable, hasDisable := flagPresent(flags, "enable"), flagPresent(flags, "disable")
+	if hasEnable && hasDisable {
+		return commandUsage("--enable and --disable are mutually exclusive", synopsis)
+	}
+	hasFile, hasURL, hasURLFile := flagPresent(flags, "file"), flagPresent(flags, "url"), flagPresent(flags, "url-file")
+	sourceFlags := 0
+	if hasFile {
+		sourceFlags++
+	}
+	if hasURL {
+		sourceFlags++
+	}
+	if hasURLFile {
+		sourceFlags++
+	}
+	if sourceFlags > 1 {
+		return commandUsage("--file, --url, and --url-file are mutually exclusive", synopsis)
+	}
+	if (hasFile && *file == "") || (hasURL && *url == "") || (hasURLFile && *urlFile == "") {
+		return commandUsage("--file, --url, and --url-file require a value", synopsis)
+	}
+	mode, err := fetch.mode(flags, synopsis)
+	if err != nil {
+		return err
+	}
+	var update policy.GFWListRefreshUpdate
+	if hasEnable && *enable {
+		v := true
+		update.Enabled = &v
+	} else if hasDisable && *disable {
+		v := false
+		update.Enabled = &v
+	}
+	if flagPresent(flags, "interval") {
+		n, err := strconv.Atoi(*interval)
+		if err != nil {
+			return commandUsage("--interval must be an integer between 300 and 604800", synopsis)
+		}
+		update.IntervalSec = &n
+	}
+	if flagPresent(flags, "auto-apply") {
+		v, err := strconv.ParseBool(*autoApply)
+		if err != nil {
+			return commandUsage("--auto-apply must be true or false", synopsis)
+		}
+		update.AutoApply = &v
+	}
+	if sourceFlags == 1 {
+		update.SetSource = true
+		update.SourceFile, update.SourceURL, update.URLFile = *file, *url, *urlFile
+	}
+	if mode.Mode != "" {
+		update.SetFetch = true
+		update.Fetch = mode
+	}
+	view, err := mgr.SetGFWListRefresh(update)
+	return writeGFWListRefresh(inv, view, err)
+}
+
+func writeGFWListRefresh(inv Invocation, view policy.GFWListRefreshView, err error) error {
+	if err != nil {
+		return err
+	}
+	if inv.JSON {
+		return WriteSuccess(inv.Stdout, view)
+	}
+	state := "disabled"
+	if view.Enabled {
+		state = "enabled"
+	}
+	source := "none"
+	if view.SourceType != "" {
+		source = view.SourceType + " " + opsCell(view.SourcePath)
+	}
+	fetch := view.Fetch.Mode
+	if fetch == "route" && view.Fetch.Route != "" {
+		fetch += " " + view.Fetch.Route
+	}
+	_, err = fmt.Fprintf(inv.Stdout, "GFWList refresh %s (interval %ds, auto_apply %t, source %s, fetch %s)\n",
+		state, view.IntervalSec, view.AutoApply, source, fetch)
+	return err
 }
 
 func writeGFWListStatus(inv Invocation, status policy.GFWListStatus, err error) error {
@@ -172,16 +294,34 @@ func writeGFWListStatus(inv Invocation, status policy.GFWListStatus, err error) 
 		state = "enabled"
 	}
 	if !status.HasValidCache {
-		_, err := fmt.Fprintf(inv.Stdout, "GFWList %s, no valid cache\n", state)
-		return err
+		if _, err := fmt.Fprintf(inv.Stdout, "GFWList %s, no valid cache\n", state); err != nil {
+			return err
+		}
+	} else {
+		last := ""
+		if status.FetchedAt != nil {
+			last = ", fetched " + status.FetchedAt.Format(time.RFC3339)
+		}
+		direct := ""
+		if status.DirectDomainCount > 0 {
+			direct = fmt.Sprintf(", %d direct exceptions", status.DirectDomainCount)
+		}
+		if _, err := fmt.Fprintf(inv.Stdout, "GFWList %s, %d cached domains%s, %d skipped lines%s\n",
+			state, status.DomainCount, direct, status.SkippedLines, last); err != nil {
+			return err
+		}
 	}
-	last := ""
-	if status.FetchedAt != nil {
-		last = ", fetched " + status.FetchedAt.Format(time.RFC3339)
+	if status.Refresh != nil {
+		rState := "disabled"
+		if status.Refresh.Enabled {
+			rState = "enabled"
+		}
+		if _, err := fmt.Fprintf(inv.Stdout, "Scheduled refresh %s (interval %ds, auto_apply %t)\n",
+			rState, status.Refresh.IntervalSec, status.Refresh.AutoApply); err != nil {
+			return err
+		}
 	}
-	_, err = fmt.Fprintf(inv.Stdout, "GFWList %s, %d cached domains, %d skipped lines%s\n",
-		state, status.DomainCount, status.SkippedLines, last)
-	return err
+	return nil
 }
 
 func policyOverride(inv Invocation, mgr policy.Manager, op string, args []string) error {

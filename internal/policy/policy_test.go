@@ -211,14 +211,14 @@ func TestUnitPolicyGFWListCache(t *testing.T) {
 	encoded := base64.StdEncoding.EncodeToString(fixture)
 	b64 := policyInput(t, "encoded.txt", []byte(encoded[:32]+"\r\n"+encoded[32:]+"\n"))
 	previous := status("update", "--file", plain)
-	if !previous.Enabled || !previous.HasValidCache || previous.DomainCount != 3 || previous.SkippedLines != 8 || previous.FetchedAt == nil {
+	if !previous.Enabled || !previous.HasValidCache || previous.DomainCount != 3 || previous.DirectDomainCount != 1 || previous.SkippedLines != 7 || previous.FetchedAt == nil {
 		t.Fatalf("unexpected plain GFWList update %+v", previous)
 	}
 	dir := filepath.Join(paths.CacheDir, "gfwlist")
 	previousFile := filepath.Join(dir, "domains."+previous.SHA256+".txt")
 	meta := filepath.Join(dir, "meta.json")
 	payload := policyRead(t, previousFile)
-	if want := "blocked.example\nprefix.example.org\nsub.example.org\n"; string(payload) != want || store.SHA256Hex(payload) != previous.SHA256 {
+	if want := "!allowed.blocked.example\nblocked.example\nprefix.example.org\nsub.example.org\n"; string(payload) != want || store.SHA256Hex(payload) != previous.SHA256 {
 		t.Fatalf("GFWList emitted %q, want %q", payload, want)
 	}
 	for _, name := range []string{meta, previousFile} {
@@ -262,10 +262,122 @@ func TestUnitPolicyGFWListCache(t *testing.T) {
 	cache, err := store.OpenRoot(paths.CacheDir, false)
 	policyMust(t, err)
 	defer cache.Close()
-	domains, err := policy.LoadGFWList(cache, true)
+	rules, err := policy.LoadGFWList(cache, true)
 	policyMust(t, err)
-	if !slices.Equal(domains, []string{"replace.example"}) {
-		t.Fatalf("compiler-loaded domains %v", domains)
+	if !slices.Equal(rules.ProxyDomains, []string{"replace.example"}) || len(rules.DirectDomains) != 0 {
+		t.Fatalf("compiler-loaded domains %+v", rules)
+	}
+}
+
+func TestUnitPolicyGFWListDirectExceptionsAndRefreshConfig(t *testing.T) {
+	c := policyCLI{t: t, home: t.TempDir()}
+	paths, err := store.ResolvePaths(c.home)
+	policyMust(t, err)
+
+	// Conservative @@ direct exception parsing: pure domain forms are accepted,
+	// while path-scoped, query/fragment, port, userinfo, wildcard, regex, and IP forms are skipped.
+	input := policyInput(t, "exceptions.txt", []byte(strings.Join([]string{
+		"[AutoProxy 0.2.9]",
+		"||google.com",
+		"||example.com",
+		"@@||dl.google.com",
+		"@@||dl.google.com/",
+		"@@|https://update.google.com/",
+		"@@|http://plain.google.com",
+		"@@bare.example.com",
+		"@@.dotted.example.com/",
+		// Must be skipped conservatively:
+		"@@||example.com/only-this-path",
+		"@@|https://example.com/only-this-path",
+		"@@||example.com:8443",
+		"@@|https://example.com:8443/",
+		"@@||example.com?q=1",
+		"@@||example.com#frag",
+		"@@|https://user@example.com/",
+		"@@||*.wildcard.example.com",
+		"@@/regex/",
+		"@@||192.0.2.1",
+	}, "\n")+"\n"))
+	data, _ := c.run(0, "policy", "gfwlist", "update", "--file", input)
+	got := policyData[policy.GFWListStatus](t, data)
+	if !got.HasValidCache || got.DomainCount != 2 || got.DirectDomainCount != 5 || got.SkippedLines != 11 {
+		t.Fatalf("unexpected conservative @@ status: %+v", got)
+	}
+	cache, err := store.OpenRoot(paths.CacheDir, false)
+	policyMust(t, err)
+	defer cache.Close()
+	loaded, err := policy.LoadGFWList(cache, true)
+	policyMust(t, err)
+	wantProxy := []string{"example.com", "google.com"}
+	wantDirect := []string{"bare.example.com", "dl.google.com", "dotted.example.com", "plain.google.com", "update.google.com"}
+	if !slices.Equal(loaded.ProxyDomains, wantProxy) || !slices.Equal(loaded.DirectDomains, wantDirect) {
+		t.Fatalf("loaded GFWList rules = %+v, want proxy=%v direct=%v", loaded, wantProxy, wantDirect)
+	}
+
+	// Legacy v0.1/v0.2 cache without '!' prefix lines remains readable without migration.
+	legacyData := []byte("legacy.example\nsecond.example\n")
+	legacyDigest := store.SHA256Hex(legacyData)
+	legacyCache, err := store.OpenRoot(paths.CacheDir, true)
+	policyMust(t, err)
+	defer legacyCache.Close()
+	policyMust(t, legacyCache.WriteFileAtomic("gfwlist/domains."+legacyDigest+".txt", legacyData, store.PrivateFileMode))
+	policyMust(t, legacyCache.WriteJSONAtomic("gfwlist/meta.json", map[string]any{"sha256": legacyDigest, "skipped_lines": 1}))
+	legacyRules, err := policy.LoadGFWList(legacyCache, true)
+	policyMust(t, err)
+	if !slices.Equal(legacyRules.ProxyDomains, []string{"legacy.example", "second.example"}) || len(legacyRules.DirectDomains) != 0 {
+		t.Fatalf("legacy cache rules = %+v", legacyRules)
+	}
+
+	// URL file permissions (0600 required) and scheduled refresh CLI/YAML validation.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("||remote.example\n@@||direct.remote.example\n"))
+	}))
+	defer server.Close()
+	badPermURLFile := filepath.Join(t.TempDir(), "bad.url")
+	policyMust(t, os.WriteFile(badPermURLFile, []byte(server.URL+"/secret-path\n"), 0o644))
+	_, permErr := c.run(3, "policy", "gfwlist", "update", "--url-file", badPermURLFile, "--direct")
+	if !strings.Contains(permErr, "0600") || strings.Contains(permErr, "secret-path") {
+		t.Fatalf("unexpected url_file permission failure: %s", permErr)
+	}
+	goodURLFile := filepath.Join(t.TempDir(), "gfwlist.url")
+	policyMust(t, os.WriteFile(goodURLFile, []byte(server.URL+"/gfwlist.txt\n"), 0o600))
+	data, _ = c.run(0, "policy", "gfwlist", "update", "--url-file", goodURLFile, "--direct")
+	urlStatus := policyData[policy.GFWListStatus](t, data)
+	if urlStatus.DomainCount != 1 || urlStatus.DirectDomainCount != 1 {
+		t.Fatalf("unexpected url-file update status: %+v", urlStatus)
+	}
+
+	// Refresh subcommand defaults, configuration, and validation.
+	data, _ = c.run(0, "policy", "gfwlist", "refresh")
+	defRefresh := policyData[policy.GFWListRefreshView](t, data)
+	if defRefresh.Enabled || defRefresh.IntervalSec != 86400 || defRefresh.AutoApply {
+		t.Fatalf("unexpected default refresh view: %+v", defRefresh)
+	}
+	data, _ = c.run(0, "policy", "gfwlist", "refresh", "--enable", "--interval", "600", "--auto-apply", "true", "--url-file", goodURLFile, "--direct")
+	cfgRefresh := policyData[policy.GFWListRefreshView](t, data)
+	if !cfgRefresh.Enabled || cfgRefresh.IntervalSec != 600 || !cfgRefresh.AutoApply || cfgRefresh.SourceType != "url_file" || cfgRefresh.SourcePath != goodURLFile {
+		t.Fatalf("unexpected configured refresh view: %+v", cfgRefresh)
+	}
+	c.run(2, "policy", "gfwlist", "refresh", "--enable", "--disable")
+	c.run(2, "policy", "gfwlist", "refresh", "--url-file", goodURLFile, "--url", server.URL)
+	c.run(3, "policy", "gfwlist", "refresh", "--interval", "299")
+	c.run(3, "policy", "gfwlist", "refresh", "--interval", "604801")
+	data, _ = c.run(0, "policy", "gfwlist", "refresh", "--disable", "--auto-apply", "false")
+	disRefresh := policyData[policy.GFWListRefreshView](t, data)
+	if disRefresh.Enabled || disRefresh.AutoApply || disRefresh.IntervalSec != 600 {
+		t.Fatalf("unexpected disabled refresh view: %+v", disRefresh)
+	}
+
+	// YAML validation bounds for gfwlist.refresh.interval_sec and multiple sources.
+	for _, rawYAML := range []string{
+		"schema_version: v1\ngfwlist:\n  refresh:\n    interval_sec: 100\n",
+		"schema_version: v1\ngfwlist:\n  refresh:\n    interval_sec: 700000\n",
+		"schema_version: v1\ngfwlist:\n  url_file: relative/path\n",
+		"schema_version: v1\ngfwlist:\n  source_url: https://example.invalid/a\n  url_file: /tmp/gfw.url\n",
+	} {
+		if _, err := policy.ParseRoutingPolicy([]byte(rawYAML)); !errors.Is(err, store.ErrValidation) {
+			t.Fatalf("expected validation error for %q, got %v", rawYAML, err)
+		}
 	}
 }
 

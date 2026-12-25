@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/sys/unix"
 )
 
 type Manager struct {
@@ -116,24 +118,56 @@ func saveRoutingPolicy(config *store.Root, policy RoutingPolicy) error {
 }
 
 const (
-	gfwListDir      = "gfwlist"
-	gfwListMetaName = gfwListDir + "/meta.json"
+	gfwListDir          = "gfwlist"
+	gfwListMetaName     = gfwListDir + "/meta.json"
+	gfwListURLFileLimit = 16 << 10
 )
 
 type gfwListMeta struct {
-	SHA256       string     `json:"sha256"`
-	FetchedAt    *time.Time `json:"fetched_at,omitempty"`
-	SourceURL    string     `json:"source_url,omitempty"`
-	SkippedLines int        `json:"skipped_lines"`
+	SHA256            string     `json:"sha256"`
+	FetchedAt         *time.Time `json:"fetched_at,omitempty"`
+	SourceURL         string     `json:"source_url,omitempty"`
+	SkippedLines      int        `json:"skipped_lines"`
+	DirectDomainCount int        `json:"direct_domain_count,omitempty"`
 }
 
 type GFWListStatus struct {
-	Enabled       bool       `json:"enabled"`
-	HasValidCache bool       `json:"has_valid_cache"`
-	DomainCount   int        `json:"domain_count"`
-	SHA256        string     `json:"sha256,omitempty"`
-	FetchedAt     *time.Time `json:"fetched_at,omitempty"`
-	SkippedLines  int        `json:"skipped_lines"`
+	Enabled           bool                           `json:"enabled"`
+	HasValidCache     bool                           `json:"has_valid_cache"`
+	DomainCount       int                            `json:"domain_count"`
+	DirectDomainCount int                            `json:"direct_domain_count,omitempty"`
+	SHA256            string                         `json:"sha256,omitempty"`
+	FetchedAt         *time.Time                     `json:"fetched_at,omitempty"`
+	SkippedLines      int                            `json:"skipped_lines"`
+	Refresh           *EffectiveGFWListRefreshConfig `json:"refresh,omitempty"`
+}
+
+type GFWListUpdateOptions struct {
+	File    string
+	URL     string
+	URLFile string
+	Fetch   store.FetchConfig
+}
+
+type GFWListRefreshUpdate struct {
+	Enabled     *bool
+	IntervalSec *int
+	AutoApply   *bool
+	SetSource   bool
+	SourceFile  string
+	SourceURL   string
+	URLFile     string
+	SetFetch    bool
+	Fetch       store.FetchConfig
+}
+
+type GFWListRefreshView struct {
+	Enabled     bool              `json:"enabled"`
+	IntervalSec int               `json:"interval_sec"`
+	AutoApply   bool              `json:"auto_apply"`
+	SourceType  string            `json:"source_type,omitempty"`
+	SourcePath  string            `json:"source_path,omitempty"`
+	Fetch       store.FetchConfig `json:"fetch"`
 }
 
 func gfwListPayloadName(digest string) string {
@@ -172,20 +206,139 @@ func (m Manager) GFWListStatus() (GFWListStatus, error) {
 	}
 	cache, err := store.OpenRoot(m.Fetcher.Paths.CacheDir, false)
 	if errors.Is(err, fs.ErrNotExist) {
-		return GFWListStatus{Enabled: routing.GFWList.Enabled}, nil
+		return gfwStatus(routing.GFWList, gfwListMeta{}, GFWListRules{}), nil
 	}
 	if err != nil {
 		return GFWListStatus{}, err
 	}
 	defer cache.Close()
-	meta, domains, err := readGFWListCache(cache)
+	meta, rules, err := readGFWListCache(cache)
 	if err != nil {
 		return GFWListStatus{}, err
 	}
-	return gfwStatus(routing.GFWList.Enabled, meta, len(domains)), nil
+	return gfwStatus(routing.GFWList, meta, rules), nil
+}
+
+func (m Manager) GetGFWListRefresh() (GFWListRefreshView, error) {
+	lock, err := m.Fetcher.Paths.LockConfig(false)
+	if err != nil {
+		return GFWListRefreshView{}, err
+	}
+	defer lock.Close()
+	routing, err := LoadRoutingPolicy(lock.Root())
+	if err != nil {
+		return GFWListRefreshView{}, err
+	}
+	return gfwRefreshView(routing.GFWList), nil
+}
+
+func (m Manager) SetGFWListRefresh(update GFWListRefreshUpdate) (GFWListRefreshView, error) {
+	lock, err := m.Fetcher.Paths.LockConfig(true)
+	if err != nil {
+		return GFWListRefreshView{}, err
+	}
+	defer lock.Close()
+	if err := ensureGlobalConfig(lock); err != nil {
+		return GFWListRefreshView{}, err
+	}
+	routing, err := LoadRoutingPolicy(lock.Root())
+	if err != nil {
+		return GFWListRefreshView{}, err
+	}
+	if update.SetSource {
+		routing.GFWList.SourceFile = ""
+		routing.GFWList.SourceURL = ""
+		routing.GFWList.URLFile = ""
+		switch {
+		case update.SourceFile != "":
+			abs, err := resolvePolicyPath(update.SourceFile)
+			if err != nil {
+				return GFWListRefreshView{}, err
+			}
+			routing.GFWList.SourceFile = abs
+		case update.URLFile != "":
+			abs, err := resolvePolicyPath(update.URLFile)
+			if err != nil {
+				return GFWListRefreshView{}, err
+			}
+			routing.GFWList.URLFile = abs
+		case update.SourceURL != "":
+			if err := store.ValidateFetchURL(update.SourceURL); err != nil {
+				return GFWListRefreshView{}, invalidf("gfwlist.source_url must be an HTTP or HTTPS URL")
+			}
+			routing.GFWList.SourceURL = update.SourceURL
+		}
+	}
+	if update.SetFetch {
+		if err := update.Fetch.Validate(); err != nil {
+			return GFWListRefreshView{}, err
+		}
+		routing.GFWList.Fetch = update.Fetch
+	}
+	if update.Enabled != nil || update.IntervalSec != nil || update.AutoApply != nil {
+		if routing.GFWList.Refresh == nil {
+			routing.GFWList.Refresh = &GFWListRefreshConfig{}
+		}
+		if update.Enabled != nil {
+			v := *update.Enabled
+			routing.GFWList.Refresh.Enabled = &v
+		}
+		if update.IntervalSec != nil {
+			v := *update.IntervalSec
+			if v < 300 || v > 604800 {
+				return GFWListRefreshView{}, invalidf("gfwlist.refresh.interval_sec must be between 300 and 604800")
+			}
+			routing.GFWList.Refresh.IntervalSec = &v
+		}
+		if update.AutoApply != nil {
+			v := *update.AutoApply
+			routing.GFWList.Refresh.AutoApply = &v
+		}
+	}
+	if err := saveRoutingPolicy(lock.Root(), routing); err != nil {
+		return GFWListRefreshView{}, err
+	}
+	return gfwRefreshView(routing.GFWList), nil
+}
+
+func gfwRefreshView(cfg GFWListConfig) GFWListRefreshView {
+	eff := cfg.EffectiveRefresh()
+	view := GFWListRefreshView{
+		Enabled:     eff.Enabled,
+		IntervalSec: eff.IntervalSec,
+		AutoApply:   eff.AutoApply,
+		Fetch:       cfg.Fetch,
+	}
+	switch {
+	case cfg.URLFile != "":
+		view.SourceType = "url_file"
+		view.SourcePath = store.RedactPrivateURLs(cfg.URLFile)
+	case cfg.SourceURL != "":
+		view.SourceType = "source_url"
+		view.SourcePath = store.RedactPrivateURLs(cfg.SourceURL)
+	case cfg.SourceFile != "":
+		view.SourceType = "source_file"
+		view.SourcePath = store.RedactPrivateURLs(cfg.SourceFile)
+	}
+	return view
+}
+
+func resolvePolicyPath(path string) (string, error) {
+	if path == "" || strings.ContainsRune(path, 0) {
+		return "", invalidf("a policy input file path is required")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", invalidf("could not resolve policy input file path")
+	}
+	return abs, nil
 }
 
 func (m Manager) UpdateGFWList(ctx context.Context, file, url string, override store.FetchConfig) (GFWListStatus, error) {
+	return m.UpdateGFWListWithOptions(ctx, GFWListUpdateOptions{File: file, URL: url, Fetch: override})
+}
+
+func (m Manager) UpdateGFWListWithOptions(ctx context.Context, opts GFWListUpdateOptions) (GFWListStatus, error) {
 	lock, err := m.Fetcher.Paths.LockConfigContext(ctx, false)
 	if err != nil {
 		return GFWListStatus{}, err
@@ -199,34 +352,52 @@ func (m Manager) UpdateGFWList(ctx context.Context, file, url string, override s
 	if err != nil {
 		return GFWListStatus{}, err
 	}
-	configured := file == "" && url == ""
+	file, url, urlFile := opts.File, opts.URL, opts.URLFile
+	configured := file == "" && url == "" && urlFile == ""
 	if configured {
-		file, url = routing.GFWList.SourceFile, routing.GFWList.SourceURL
+		file, url, urlFile = routing.GFWList.SourceFile, routing.GFWList.SourceURL, routing.GFWList.URLFile
 	}
-	if (file == "") == (url == "") {
-		return GFWListStatus{}, invalidf("GFWList update requires exactly one file or URL source")
+	sources := 0
+	if file != "" {
+		sources++
+	}
+	if url != "" {
+		sources++
+	}
+	if urlFile != "" {
+		sources++
+	}
+	if sources != 1 {
+		return GFWListStatus{}, invalidf("GFWList update requires exactly one file, URL, or url_file source")
 	}
 	mode := routing.GFWList.Fetch
-	if override.Mode != "" {
-		if err := override.Validate(); err != nil {
+	if opts.Fetch.Mode != "" {
+		if err := opts.Fetch.Validate(); err != nil {
 			return GFWListStatus{}, err
 		}
-		mode = override
+		mode = opts.Fetch
 	}
 	var raw []byte
-	if file != "" {
+	switch {
+	case file != "":
 		raw, err = m.readInput(file)
-	} else {
+	case urlFile != "":
+		var targetURL string
+		targetURL, err = m.readURLFile(urlFile)
+		if err == nil {
+			raw, err = m.Fetcher.Get(ctx, targetURL, mode, route.DefaultFetchLimit)
+		}
+	default:
 		raw, err = m.Fetcher.Get(ctx, url, mode, route.DefaultFetchLimit)
 	}
 	if err != nil {
 		return GFWListStatus{}, err
 	}
-	domains, skipped, err := parseGFWList(raw)
+	rules, skipped, err := parseGFWList(raw)
 	if err != nil {
 		return GFWListStatus{}, err
 	}
-	payload := []byte(strings.Join(domains, "\n") + "\n")
+	payload := serializeGFWListCache(rules)
 	digest := store.SHA256Hex(payload)
 
 	lock, err = m.Fetcher.Paths.LockConfigContext(ctx, true)
@@ -239,8 +410,8 @@ func (m Manager) UpdateGFWList(ctx context.Context, file, url string, override s
 		return GFWListStatus{}, err
 	}
 	settings := current.GFWList
-	if (configured && (settings.SourceFile != file || settings.SourceURL != url)) ||
-		(file == "" && override.Mode == "" && settings.Fetch != mode) {
+	if (configured && (settings.SourceFile != file || settings.SourceURL != url || settings.URLFile != urlFile)) ||
+		(file == "" && opts.Fetch.Mode == "" && settings.Fetch != mode) {
 		return GFWListStatus{}, errors.New("GFWList source or fetch path changed during update")
 	}
 	if err := ensureGlobalConfig(lock); err != nil {
@@ -260,25 +431,76 @@ func (m Manager) UpdateGFWList(ctx context.Context, file, url string, override s
 		return GFWListStatus{}, err
 	}
 	now := time.Now().UTC()
-	meta := gfwListMeta{SHA256: digest, FetchedAt: &now, SkippedLines: skipped}
+	meta := gfwListMeta{
+		SHA256:            digest,
+		FetchedAt:         &now,
+		SkippedLines:      skipped,
+		DirectDomainCount: len(rules.DirectDomains),
+	}
 	if url != "" {
 		meta.SourceURL = store.Redact(url, url)
 	}
 	if err := cache.WriteJSONAtomic(gfwListMetaName, meta); err != nil {
 		return GFWListStatus{}, err
 	}
-	result := gfwStatus(settings.Enabled, meta, len(domains))
+	result := gfwStatus(settings, meta, rules)
 	if _, err := cache.PruneDigestFiles(gfwListDir, "domains.", ".txt", digest); err != nil {
 		return result, fmt.Errorf("GFWList updated but cache cleanup failed: %w", err)
 	}
 	return result, nil
 }
 
-func gfwStatus(enabled bool, meta gfwListMeta, count int) GFWListStatus {
-	return GFWListStatus{
-		Enabled: enabled, HasValidCache: count > 0, DomainCount: count,
-		SHA256: meta.SHA256, FetchedAt: meta.FetchedAt, SkippedLines: meta.SkippedLines,
+func gfwStatus(cfg GFWListConfig, meta gfwListMeta, rules GFWListRules) GFWListStatus {
+	count := len(rules.ProxyDomains)
+	directCount := len(rules.DirectDomains)
+	if directCount == 0 && meta.DirectDomainCount > 0 {
+		directCount = meta.DirectDomainCount
 	}
+	status := GFWListStatus{
+		Enabled:           cfg.Enabled,
+		HasValidCache:     count > 0,
+		DomainCount:       count,
+		DirectDomainCount: directCount,
+		SHA256:            meta.SHA256,
+		FetchedAt:         meta.FetchedAt,
+		SkippedLines:      meta.SkippedLines,
+	}
+	if cfg.Refresh != nil {
+		eff := cfg.EffectiveRefresh()
+		status.Refresh = &eff
+	}
+	return status
+}
+
+func (m Manager) readURLFile(path string) (string, error) {
+	abs, err := resolvePolicyPath(path)
+	if err != nil {
+		return "", err
+	}
+	file, err := m.Fetcher.Paths.OpenInputFile(abs)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	var info unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &info); err != nil {
+		return "", invalidf("cannot inspect gfwlist url_file")
+	}
+	if info.Uid != uint32(os.Geteuid()) || info.Mode != unix.S_IFREG|0o600 {
+		return "", invalidf("gfwlist url_file must be owned by the current user with mode 0600")
+	}
+	data, err := store.ReadBounded(file, gfwListURLFileLimit)
+	if errors.Is(err, store.ErrInputTooLarge) {
+		return "", invalidf("gfwlist url_file exceeds %d bytes", gfwListURLFileLimit)
+	}
+	if err != nil {
+		return "", err
+	}
+	target := strings.TrimSpace(string(data))
+	if err := store.ValidateFetchURL(target); err != nil {
+		return "", err
+	}
+	return target, nil
 }
 
 func (m Manager) Override(path string) (Override, error) {

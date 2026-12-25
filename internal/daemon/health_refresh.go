@@ -11,19 +11,137 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/meter"
 	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/policy"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"github.com/poryatlas/hoopa/internal/sub"
 )
 
-func (s *Server) healthSubscriptionManager() sub.Manager {
-	return sub.Manager{Fetcher: route.Fetcher{
+func (s *Server) explicitFetcher() route.Fetcher {
+	return route.Fetcher{
 		Paths:      s.paths,
 		TaintAlive: platform.TaintAlive,
 		OpenCoreLiveness: func(state *store.Root) route.LocalCoreLiveness {
 			return platform.LocalCoreLiveness{State: state}
 		},
-	}}
+	}
+}
+
+func (s *Server) healthSubscriptionManager() sub.Manager {
+	return sub.Manager{Fetcher: s.explicitFetcher()}
+}
+
+func (s *Server) policyManager() policy.Manager {
+	return policy.Manager{Fetcher: s.explicitFetcher()}
+}
+
+func (s *Server) loadRoutingPolicyReadOnly(ctx context.Context) (policy.RoutingPolicy, error) {
+	lock, err := s.paths.LockConfigContext(ctx, false)
+	if err != nil {
+		return policy.RoutingPolicy{}, err
+	}
+	routing, err := policy.LoadRoutingPolicy(lock.Root())
+	_ = lock.Close()
+	return routing, err
+}
+
+// gfwlistRefreshLoop runs opt-in periodic GFWList cache refreshes when
+// gfwlist.refresh.enabled is true and a refresh source is configured.
+// Failures keep the last valid cache untouched; auto_apply triggers an atomic
+// apply (with automatic LKG rollback) only when the cache digest changes.
+func (s *Server) gfwlistRefreshLoop() {
+	defer s.telemetryWG.Done()
+	ctx := s.telemetryCtx
+	if s.shutdown.preflightCtx != nil {
+		preflight, cancel := s.shutdown.preflight(ctx)
+		defer cancel()
+		ctx = preflight
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var lastRefresh time.Time
+	for ctx.Err() == nil {
+		readCtx, cancel := context.WithTimeout(ctx, telemetryBarrierTimeout)
+		routing, err := s.loadRoutingPolicyReadOnly(readCtx)
+		cancel()
+		refresh := routing.GFWList.EffectiveRefresh()
+		switch {
+		case err != nil:
+		case !refresh.Enabled || !routing.GFWList.HasRefreshSource():
+			lastRefresh = time.Time{}
+		case lastRefresh.IsZero() || time.Since(lastRefresh) >= time.Duration(refresh.IntervalSec)*time.Second:
+			if _, err := s.runScheduledGFWListRefresh(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("hoopa: scheduled gfwlist refresh: %s", s.redactHealthError(err.Error()))
+			}
+			lastRefresh = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+type gfwlistRefreshOutcome struct {
+	Changed bool
+	Applied bool
+}
+
+func (s *Server) runScheduledGFWListRefresh(ctx context.Context) (gfwlistRefreshOutcome, error) {
+	readCtx, cancel := context.WithTimeout(ctx, telemetryBarrierTimeout)
+	routing, err := s.loadRoutingPolicyReadOnly(readCtx)
+	cancel()
+	if err != nil {
+		return gfwlistRefreshOutcome{}, err
+	}
+	refresh := routing.GFWList.EffectiveRefresh()
+	if !refresh.Enabled || !routing.GFWList.HasRefreshSource() {
+		return gfwlistRefreshOutcome{}, nil
+	}
+	mgr := s.policyManager()
+	before, _ := mgr.GFWListStatus()
+	after, err := mgr.UpdateGFWListWithOptions(ctx, policy.GFWListUpdateOptions{})
+	if err != nil {
+		return gfwlistRefreshOutcome{}, err
+	}
+	changed := !before.HasValidCache || after.SHA256 != before.SHA256
+	outcome := gfwlistRefreshOutcome{Changed: changed}
+	if !changed {
+		return outcome, nil
+	}
+	// Re-check routing policy before auto-applying in case an operator disabled it mid-fetch.
+	readCtx, cancel = context.WithTimeout(ctx, telemetryBarrierTimeout)
+	routing, err = s.loadRoutingPolicyReadOnly(readCtx)
+	cancel()
+	if err != nil {
+		return outcome, err
+	}
+	refresh = routing.GFWList.EffectiveRefresh()
+	if !routing.GFWList.Enabled || !refresh.Enabled || !refresh.AutoApply {
+		return outcome, nil
+	}
+	applied, err := s.autoApplyGFWList(ctx)
+	outcome.Applied = applied
+	return outcome, err
+}
+
+func (s *Server) autoApplyGFWList(ctx context.Context) (bool, error) {
+	applied := false
+	var applyErr error
+	s.mutationResponse(ctx, func(ctx context.Context) (any, error) {
+		if s.current.ActiveSnapshotID == "" || s.current.CoreHealth == "stopped" || s.current.CoreHealth == "isolated" {
+			return nil, nil
+		}
+		result, err := s.apply(ctx)
+		if err != nil {
+			applyErr = err
+			return nil, err
+		}
+		applied = true
+		return result, nil
+	})
+	return applied, applyErr
 }
 
 // healthRefreshLoop admits a refresh batch only with a fresh, enabled config.

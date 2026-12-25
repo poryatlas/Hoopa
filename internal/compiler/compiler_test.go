@@ -620,7 +620,7 @@ func TestUnitCompilerPolicyAndGeoData(t *testing.T) {
 	f.gfwlist([]byte(" \n"))
 	_, err = f.compile(Options{})
 	expectValidation(t, err, "must be non-empty")
-	domains := []byte("z.example\nblocked.example\na.example\na.example\n")
+	domains := []byte("!dl.google.com\nz.example\nblocked.example\na.example\na.example\n")
 	f.gfwlist(domains)
 	f.write(f.cache, "gfwlist/domains."+store.SHA256Hex(domains)+".txt", []byte("changed.example\n"))
 	_, err = f.compile(Options{})
@@ -665,6 +665,7 @@ func TestUnitCompilerPolicyAndGeoData(t *testing.T) {
 		"IP-CIDR6,2001:db8::/32,DIRECT,no-resolve", "GEOIP,CN,DIRECT,no-resolve",
 		"DOMAIN,priority.example" + target, "DOMAIN-SUFFIX,blocked.example" + target,
 		"DOMAIN-KEYWORD,keyword" + target, "GEOSITE,test-category" + target,
+		"DOMAIN-SUFFIX,dl.google.com,DIRECT",
 		"DOMAIN-SUFFIX,a.example" + target, "DOMAIN-SUFFIX,z.example" + target, "MATCH,DIRECT",
 	}
 	if !slices.Equal(topo.SubRules["hoopa-subrule::overseas"], want) {
