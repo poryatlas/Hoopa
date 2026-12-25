@@ -117,6 +117,10 @@ type Server struct {
 	notifyEnqueueMu      sync.Mutex
 	notifyEnqueuedEvents []string
 	outageScheduler
+
+	guardrailMu        sync.Mutex
+	lastGuardrailEval  time.Time
+	reportedLargeConns map[string]time.Time
 }
 
 type shutdownCoord struct {
@@ -331,6 +335,8 @@ func (s *Server) handler() http.Handler {
 	api.HandleFunc("POST /v1/core/stop", s.handleCoreStop)
 	api.HandleFunc("POST /v1/core/restart", s.handleCoreRestart)
 	api.HandleFunc("GET /v1/core/logs", s.handleCoreLogs)
+	api.HandleFunc("GET /v1/breakers", s.handleBreakers)
+	api.HandleFunc("POST /v1/breakers/{target}/reset", s.handleBreakerReset)
 	protected := s.authorize(api)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/v1/") {

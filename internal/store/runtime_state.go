@@ -74,21 +74,23 @@ type SnapshotRoute struct {
 	DefaultTarget  string   `json:"default_target,omitempty"`
 	EmptyPolicy    string   `json:"empty_policy"`
 	EmptyRejected  bool     `json:"empty_rejected"`
+	BreakerTripped bool     `json:"breaker_tripped,omitempty"`
 	Candidates     []string `json:"candidates"`
 }
 
 // SnapshotPool records one compiled portless outbound pool inside manifest.json.
 type SnapshotPool struct {
-	Name          string   `json:"name"`
-	Kind          string   `json:"kind"`
-	GroupName     string   `json:"group_name"`
-	AutoGroupName string   `json:"auto_group_name,omitempty"`
-	Strategy      string   `json:"strategy,omitempty"`
-	EmptyPolicy   string   `json:"empty_policy"`
-	EmptyRejected bool     `json:"empty_rejected"`
-	Members       []string `json:"members"`
-	Candidates    []string `json:"candidates"`
-	ChildPools    []string `json:"child_pools,omitempty"`
+	Name           string   `json:"name"`
+	Kind           string   `json:"kind"`
+	GroupName      string   `json:"group_name"`
+	AutoGroupName  string   `json:"auto_group_name,omitempty"`
+	Strategy       string   `json:"strategy,omitempty"`
+	EmptyPolicy    string   `json:"empty_policy"`
+	EmptyRejected  bool     `json:"empty_rejected"`
+	BreakerTripped bool     `json:"breaker_tripped,omitempty"`
+	Members        []string `json:"members"`
+	Candidates     []string `json:"candidates"`
+	ChildPools     []string `json:"child_pools,omitempty"`
 }
 
 type ApplyTransaction struct {

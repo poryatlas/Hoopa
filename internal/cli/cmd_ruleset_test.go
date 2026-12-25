@@ -63,4 +63,19 @@ func TestUnitOpsRuleSetCLI(t *testing.T) {
 	f.call(0, "policy", "rule", "remove", "1")
 	f.call(0, "policy", "ruleset", "remove", "ai")
 	f.call(0, "policy", "ruleset", "remove", "ads-mrs")
+
+	// Offline breaker list renders active tripped breaker cleanly.
+	breakerState := store.BreakerState{
+		Breakers: map[string]store.ActiveBreaker{
+			"pool:hk-auto": {
+				Target: "pool:hk-auto", ScopeKind: "pool", ScopeName: "hk-auto", Reason: "burst_upload",
+				WindowBytes: 50 << 20, TopDomains: []store.BreakerEvidence{{Key: "leak.example", TotalBytes: 40 << 20}},
+			},
+		},
+	}
+	opsMust(t, store.WriteBreakers(f.stateRoot(), breakerState))
+	bOut, _ := f.call(0, "breaker", "list", "--offline")
+	if !strings.Contains(bOut, "pool:hk-auto") || !strings.Contains(bOut, "burst_upload") || !strings.Contains(bOut, "leak.example") {
+		t.Fatalf("unexpected breaker list --offline output:\n%s", bOut)
+	}
 }

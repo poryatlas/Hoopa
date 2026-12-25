@@ -8,6 +8,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"time"
 
 	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/core"
@@ -114,8 +115,13 @@ func (s *Server) compile(lock *store.ConfigLock, secret string) (compiler.Candid
 	if cache != nil {
 		defer cache.Close()
 	}
+	activeBreakers, err := store.ActiveBreakerSet(s.state, time.Now().UTC())
+	if err != nil {
+		return compiler.Candidate{}, err
+	}
 	return compiler.Compile(lock, cache, compiler.Options{
 		DaemonListen: s.effectiveListen(), PriorRoutes: s.current.Routes, Secret: secret,
+		ActiveBreakers: activeBreakers,
 	})
 }
 

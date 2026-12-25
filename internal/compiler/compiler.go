@@ -26,9 +26,10 @@ const (
 )
 
 type Options struct {
-	DaemonListen string
-	PriorRoutes  map[string]store.ActiveRouteState
-	Secret       string
+	DaemonListen   string
+	PriorRoutes    map[string]store.ActiveRouteState
+	Secret         string
+	ActiveBreakers map[string]struct{}
 }
 
 type Candidate struct {
@@ -132,7 +133,8 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 			return Candidate{}, err
 		}
 		for _, p := range topoPools {
-			sp, poolGroups, target, err := compilePool(p, cfg, subscriptions, poolSnapshots)
+			_, tripped := opts.ActiveBreakers["pool:"+p.Name]
+			sp, poolGroups, target, err := compilePool(p, cfg, subscriptions, poolSnapshots, tripped)
 			if err != nil {
 				return Candidate{}, err
 			}
@@ -205,18 +207,60 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 			Candidates:   []string{},
 		}
 		inbound := listener{Name: sr.ListenerName, Type: "mixed", Listen: host, Port: r.ListenPort, UDP: false}
+		_, routeTripped := opts.ActiveBreakers["route:"+r.Name]
 
 		switch {
 		case r.IsPureDispatcher():
 			sr.SubruleName = "hoopa-subrule::" + r.Name
 			sr.RuleMode = "rules"
 			sr.DefaultTarget = r.DefaultTarget
+			sr.BreakerTripped = routeTripped
 			inbound.Rule = sr.SubruleName
-			ordered, err := compileOrderedRules(routing, gfwlist, rsInput, "", r.EffectiveDefaultTarget(), poolTargets, routeNames)
+			effectivePools := poolTargets
+			if routeTripped {
+				effectivePools = make(map[string]string, len(poolTargets))
+				for name := range poolTargets {
+					effectivePools[name] = "REJECT"
+				}
+			}
+			ordered, err := compileOrderedRules(routing, gfwlist, rsInput, "", r.EffectiveDefaultTarget(), effectivePools, routeNames)
 			if err != nil {
 				return Candidate{}, err
 			}
 			subrules = append(subrules, yamlField{sr.SubruleName, renderCompiledRules(ordered)})
+
+		case routeTripped && r.Type == route.Pinned:
+			sr.GroupName = "hoopa-route::" + r.Name
+			sr.BreakerTripped = true
+			inbound.Proxy = "REJECT"
+
+		case routeTripped && r.Type == route.RuleRouted:
+			sr.GroupName = "hoopa-route::" + r.Name
+			sr.BreakerTripped = true
+			sr.SubruleName = "hoopa-subrule::" + r.Name
+			inbound.Rule = sr.SubruleName
+			ruleMode := r.EffectiveRuleMode()
+			if ruleMode != "custom" {
+				sr.RuleMode = ruleMode
+			}
+			if ruleMode == "rules" {
+				sr.DefaultTarget = r.DefaultTarget
+				effectivePools := make(map[string]string, len(poolTargets))
+				for name := range poolTargets {
+					effectivePools[name] = "REJECT"
+				}
+				ordered, err := compileOrderedRules(routing, gfwlist, rsInput, "REJECT", r.EffectiveDefaultTarget(), effectivePools, routeNames)
+				if err != nil {
+					return Candidate{}, err
+				}
+				subrules = append(subrules, yamlField{sr.SubruleName, renderCompiledRules(ordered)})
+			} else {
+				var subRules []sub.SubRule
+				if src := r.EffectiveRuleSource(); src != "" {
+					subRules = subscriptions[src].Rules
+				}
+				subrules = append(subrules, yamlField{sr.SubruleName, splitRules(ruleMode, routing, gfwlist, subRules, "REJECT")})
+			}
 
 		case r.Type == route.Pinned && r.HasTiers():
 			sr.GroupName = "hoopa-route::" + r.Name
@@ -346,7 +390,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err := manifest.SetDigests(store.SHA256Hex(config)); err != nil {
 		return Candidate{}, err
 	}
-	inputDigest, err := desiredInputsDigest(lock, configBytes, cache, subscriptions, routing.GFWList.Enabled, usedRuleSets, manifest)
+	inputDigest, err := desiredInputsDigest(lock, configBytes, cache, subscriptions, routing.GFWList.Enabled, usedRuleSets, opts.ActiveBreakers, manifest)
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -411,7 +455,7 @@ func buildProvenance(manifest store.RuntimeSnapshot, subscriptions map[string]su
 	return norm, id, nil
 }
 
-func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *store.Root, subscriptions map[string]sub.Subscription, gfwEnabled bool, usedRuleSets []string, manifest store.RuntimeSnapshot) (string, error) {
+func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *store.Root, subscriptions map[string]sub.Subscription, gfwEnabled bool, usedRuleSets []string, activeBreakers map[string]struct{}, manifest store.RuntimeSnapshot) (string, error) {
 	routeBytes, err := lock.ReadRoutes()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -453,6 +497,9 @@ func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *stor
 		if err := record(cache, "cache", "rulesets/"+name+".meta.json"); err != nil {
 			return "", err
 		}
+	}
+	if len(activeBreakers) > 0 {
+		inputs["breakers"] = strings.Join(slices.Sorted(maps.Keys(activeBreakers)), ",")
 	}
 	data, err := store.CanonicalJSON(inputs)
 	if err != nil {
@@ -506,26 +553,37 @@ func loadSubscriptions(config, cache *store.Root, routes []route.Route, pools []
 	return all, sources, nil
 }
 
-func compilePool(p route.Pool, cfg store.Config, subscriptions map[string]sub.Subscription, compiledPools map[string]store.SnapshotPool) (store.SnapshotPool, []selector, string, error) {
+func compilePool(p route.Pool, cfg store.Config, subscriptions map[string]sub.Subscription, compiledPools map[string]store.SnapshotPool, tripped bool) (store.SnapshotPool, []selector, string, error) {
 	strategy := p.EffectiveStrategy()
 	sp := store.SnapshotPool{
-		Name:        p.Name,
-		Kind:        p.Kind(),
-		GroupName:   "hoopa-pool::" + p.Name,
-		EmptyPolicy: p.EffectiveEmptyPolicy(),
-		Members:     []string{},
-		Candidates:  []string{},
+		Name:           p.Name,
+		Kind:           p.Kind(),
+		GroupName:      "hoopa-pool::" + p.Name,
+		EmptyPolicy:    p.EffectiveEmptyPolicy(),
+		BreakerTripped: tripped,
+		Members:        []string{},
+		Candidates:     []string{},
 	}
 	if strategy != "select" {
 		sp.Strategy = strategy
 	}
 	if p.IsComposite() {
 		sp.ChildPools = slices.Clone(p.Pools)
+	}
+	if tripped {
+		return sp, nil, "REJECT", nil
+	}
+	anyChildTripped := false
+	if p.IsComposite() {
 		seenLeaf := make(map[string]struct{})
 		for _, childName := range p.Pools {
 			child, ok := compiledPools[childName]
 			if !ok {
 				return store.SnapshotPool{}, nil, "", invalidf("pool %q references uncompiled child pool %q", p.Name, childName)
+			}
+			if child.BreakerTripped {
+				anyChildTripped = true
+				continue
 			}
 			if child.EmptyRejected {
 				continue
@@ -547,6 +605,10 @@ func compilePool(p route.Pool, cfg store.Config, subscriptions map[string]sub.Su
 		sp.Candidates = candidates
 	}
 	empty := len(sp.Members) == 0
+	if empty && anyChildTripped {
+		sp.BreakerTripped = true
+		return sp, nil, "REJECT", nil
+	}
 	if empty && p.EffectiveEmptyPolicy() == "block" {
 		return store.SnapshotPool{}, nil, "", invalidf("pool %q has no eligible candidates", p.Name)
 	}
@@ -1051,7 +1113,7 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 	// Validate compiled pools first and collect valid pool target names.
 	poolGroupNames := make(map[string]struct{}, len(pools))
 	for _, p := range pools {
-		if !p.EmptyRejected {
+		if !p.EmptyRejected && !p.BreakerTripped {
 			poolGroupNames["hoopa-pool::"+p.Name] = struct{}{}
 		}
 	}
@@ -1075,10 +1137,10 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 			_, ok := proxies[member]
 			return ok
 		}
-		if p.EmptyRejected {
+		if p.EmptyRejected || p.BreakerTripped {
 			_, autoExists := groups[autoName]
-			if exists || autoExists || p.AutoGroupName != "" || p.EmptyPolicy != "reject" || len(p.Members) != 0 {
-				return t, invalidf("invalid empty-rejected selector for pool %q", p.Name)
+			if exists || autoExists || p.AutoGroupName != "" || len(p.Members) != 0 || (p.EmptyRejected && p.EmptyPolicy != "reject") {
+				return t, invalidf("invalid empty-rejected or breaker-tripped selector for pool %q", p.Name)
 			}
 			continue
 		}
@@ -1148,10 +1210,10 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 			default:
 				return t, invalidf("compiled topology has an invalid strategy for route %q", r.Name)
 			}
-			if r.EmptyRejected {
+			if r.EmptyRejected || r.BreakerTripped {
 				_, autoExists := groups[autoName]
-				if exists || autoExists || r.AutoGroupName != "" || len(r.TierGroupNames) != 0 || r.EmptyPolicy != "reject" || len(r.Candidates) != 0 {
-					return t, invalidf("invalid empty-rejected selector for route %q", r.Name)
+				if exists || autoExists || r.AutoGroupName != "" || len(r.TierGroupNames) != 0 || len(r.Candidates) != 0 || (r.EmptyRejected && r.EmptyPolicy != "reject") {
+					return t, invalidf("invalid empty-rejected or breaker-tripped selector for route %q", r.Name)
 				}
 				target = "REJECT"
 			} else if len(r.TierGroupNames) > 0 {
