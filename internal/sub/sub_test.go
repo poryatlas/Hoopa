@@ -1090,3 +1090,109 @@ func newUS4Proxy(t *testing.T, label string, chunks <-chan string, streams *atom
 	})
 	return server
 }
+
+func TestUnitSubPseudoNodesAndInlineRules(t *testing.T) {
+	payload := []byte(`proxies:
+  - {name: DIRECT, type: direct}
+  - {name: DropIt, type: Reject_Drop}
+  - {name: PassIt, type: PASS}
+  - {name: HK-01, type: http, server: 127.0.0.1, port: 8080}
+  - {name: US-01, type: socks5, server: 127.0.0.1, port: 1080}
+rules:
+  - DOMAIN,Example.COM.,DIRECT
+  - DOMAIN-SUFFIX,.Google.com.,ProxyGroup
+  - DOMAIN-KEYWORD,openai,🚀 Proxy
+  - GEOSITE,CN,DIRECT
+  - IP-CIDR,192.168.1.5/24,DIRECT
+  - IP-CIDR6,2001:db8::1/32,REJECT-DROP,no-resolve
+  - GEOIP,cn,DIRECT
+  - GEOIP,US,ProxyGroup,no-resolve
+  - RULE-SET,ads,REJECT
+  - PROCESS-NAME,curl,DIRECT
+  - SCRIPT,custom,PROXY
+  - DOMAIN,skip-pass.example,PASS
+  - IP-CIDR,10.0.0.0/8,DIRECT,src
+  - DOMAIN,127.0.0.1,DIRECT
+  - MATCH,🚀 Proxy
+`)
+	parsed, err := sub.Parse("airport", payload)
+	mustSub(t, err)
+	if len(parsed.Nodes) != 2 || parsed.SkippedNodes != 3 {
+		t.Fatalf("nodes=%d skipped=%d, want 2 and 3", len(parsed.Nodes), parsed.SkippedNodes)
+	}
+	wantRules := []sub.SubRule{
+		{MatchType: "DOMAIN", Value: "example.com", Action: "direct"},
+		{MatchType: "DOMAIN-SUFFIX", Value: "google.com", Action: "proxy"},
+		{MatchType: "DOMAIN-KEYWORD", Value: "openai", Action: "proxy"},
+		{MatchType: "GEOSITE", Value: "cn", Action: "direct"},
+		{MatchType: "IP-CIDR", Value: "192.168.1.0/24", Action: "direct", NoResolve: true},
+		{MatchType: "IP-CIDR6", Value: "2001:db8::/32", Action: "reject", NoResolve: true},
+		{MatchType: "GEOIP", Value: "CN", Action: "direct", NoResolve: true},
+		{MatchType: "GEOIP", Value: "US", Action: "proxy", NoResolve: true},
+		{MatchType: "MATCH", Action: "proxy"},
+	}
+	if !slices.Equal(parsed.Rules, wantRules) || parsed.SkippedRules != 6 {
+		t.Fatalf("rules=%+v skipped=%d, want %+v and 6", parsed.Rules, parsed.SkippedRules, wantRules)
+	}
+
+	// Verify dialer-proxy referencing a skipped pseudo-node is rejected.
+	if _, err := sub.Parse("airport", []byte(`proxies:
+  - {name: DIRECT, type: direct}
+  - {name: HK-01, type: http, server: 127.0.0.1, port: 8080, dialer-proxy: DIRECT}
+`)); !errors.Is(err, store.ErrValidation) || !strings.Contains(err.Error(), "must reference a proxy in the same subscription") {
+		t.Fatalf("dialer-proxy referencing pseudo-node error = %v", err)
+	}
+	// Verify unknown proxy type still fails with remote-proxy type error.
+	if _, err := sub.Parse("airport", []byte(`proxies:
+  - {name: HK-01, type: http, server: 127.0.0.1, port: 8080}
+  - {name: Bad, type: dns}
+`)); !errors.Is(err, store.ErrValidation) || !strings.Contains(err.Error(), "remote-proxy type") {
+		t.Fatalf("unknown proxy type error = %v", err)
+	}
+	// Verify reserved proxy name on a real remote proxy still fails.
+	if _, err := sub.Parse("airport", []byte(`proxies:
+  - {name: DIRECT, type: http, server: 127.0.0.1, port: 8080}
+`)); !errors.Is(err, store.ErrValidation) || !strings.Contains(err.Error(), "reserved proxy name") {
+		t.Fatalf("reserved proxy name on real node error = %v", err)
+	}
+
+	// Verify metadata persistence and CLI JSON/plain output for add, list, show, update.
+	c := subCLI{t: t, home: t.TempDir()}
+	dir := t.TempDir()
+	path := subInput(t, dir, "airport.yaml", payload)
+
+	runPlain := func(want int, args ...string) string {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		app := cli.App{Stdout: &out, Stderr: &stderr}
+		if code := app.Run(append([]string{"--home", c.home}, args...)); code != want || stderr.Len() != 0 {
+			t.Fatalf("%v exit %d, want %d\nstdout %s\nstderr %s", args, code, want, &out, &stderr)
+		}
+		return out.String()
+	}
+
+	addOut := runPlain(0, "sub", "add", "airport", "--file", path)
+	if !strings.Contains(addOut, "2 nodes, 9 rules, 3 pseudo-nodes skipped") ||
+		!strings.Contains(addOut, "Warning: skipped 3 built-in non-remote pseudo-node(s)") {
+		t.Fatalf("unexpected sub add plain output:\n%s", addOut)
+	}
+	listOut := runPlain(0, "sub", "list")
+	if !strings.Contains(listOut, "2 nodes, 9 rules, 3 pseudo-nodes skipped") {
+		t.Fatalf("unexpected sub list plain output:\n%s", listOut)
+	}
+	showOut := runPlain(0, "sub", "show", "airport")
+	if !strings.Contains(showOut, "Warning: skipped 3 built-in non-remote pseudo-node(s)") ||
+		!strings.Contains(showOut, "Inline rules 9 available (6 skipped)") {
+		t.Fatalf("unexpected sub show plain output:\n%s", showOut)
+	}
+	updateOut := runPlain(0, "sub", "update", "airport")
+	if !strings.Contains(updateOut, "Warning: skipped 3 built-in non-remote pseudo-node(s)") {
+		t.Fatalf("unexpected sub update plain output:\n%s", updateOut)
+	}
+
+	res, _ := c.run(0, "sub", "show", "airport")
+	view := unpackSub[sub.Details](t, res)
+	if view.NodeCount != 2 || view.SkippedNodes != 3 || view.RuleCount != 9 || view.SkippedRules != 6 {
+		t.Fatalf("unexpected sub show JSON metadata: %+v", view)
+	}
+}

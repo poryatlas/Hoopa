@@ -34,6 +34,9 @@ type SubscriptionCacheMeta struct {
 	LastValidAt     *time.Time            `json:"last_valid_at,omitempty"`
 	LastValidSHA256 string                `json:"last_valid_sha256,omitempty"`
 	NodeCount       int                   `json:"node_count"`
+	SkippedNodes    int                   `json:"skipped_nodes,omitempty"`
+	RuleCount       int                   `json:"rule_count,omitempty"`
+	SkippedRules    int                   `json:"skipped_rules,omitempty"`
 	LastAttemptAt   *time.Time            `json:"last_attempt_at,omitempty"`
 	LastStatus      string                `json:"last_status"`
 	LastError       string                `json:"last_error,omitempty"`
@@ -270,11 +273,14 @@ func (m SubscriptionCacheMeta) validate(name string) error {
 	if m.Name != name {
 		return invalidf("cache metadata name does not match subscription %q", name)
 	}
+	if m.SkippedNodes < 0 || m.RuleCount < 0 || m.SkippedRules < 0 {
+		return invalidf("invalid cache counts for subscription %q", name)
+	}
 	if m.HasValidCache {
 		if m.LastValidAt == nil || !store.IsSHA256(m.LastValidSHA256) || m.NodeCount <= 0 {
 			return invalidf("invalid last valid cache metadata for subscription %q", name)
 		}
-	} else if m.LastValidAt != nil || m.LastValidSHA256 != "" || m.NodeCount != 0 {
+	} else if m.LastValidAt != nil || m.LastValidSHA256 != "" || m.NodeCount != 0 || m.SkippedNodes != 0 || m.RuleCount != 0 || m.SkippedRules != 0 {
 		return invalidf("subscription %q has metadata for a nonexistent cache", name)
 	}
 	if m.RegistrationID != "" {
