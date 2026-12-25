@@ -21,7 +21,7 @@
 
 ---
 
-> **项目状态** — 本分支包含基于 `v0.2` 的 Linux `v0.2.1` 实用增强，以及尚未发布的 `v0.3` 通用可扩展启动配置与分层 `doctor` 诊断能力。单个 Go 可执行文件 `hoopa` 提供独立可用的 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理多出口路由，还可以统计用量、估算订阅配额、检查健康状态、分层排障并接收告警。
+> **项目状态** — 本分支在 `v0.2.1` 基础上包含 Linux `v0.2.2` 单端口多目标分流、命名出口池（DAG）、受控托管规则集与双向异常流量风控增强，以及尚未发布的 `v0.3` 通用可扩展启动配置与分层 `doctor` 诊断能力。单个 Go 可执行文件 `hoopa` 提供独立可用的 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理多出口路由与出口池，还可以统计用量、估算订阅配额、检查健康状态、分层排障并接收告警。
 
 ## 为什么做 Hoopa？
 
@@ -44,7 +44,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 ./bin/hoopa --version
 ```
 
-CLI 版本为 `0.2.1`。配置格式、编译器和 Control API 均沿用 `v1`。
+CLI 版本为 `0.2.2`。配置格式、编译器和 Control API 均沿用 `v1`。
 
 [v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)介绍计量和告警。分层诊断的测试命令和证据检查见 [v0.3 M1 验证指南](specs/003-nvim-agents-diagnostics/quickstart.md)。
 
@@ -85,36 +85,45 @@ hoopa -- run domestic -- /bin/true
 内置非远程伪节点（`direct`、`reject`、`reject-drop`、`pass`、`compatible`，未知代理类型仍拒绝），
 并清洗解析支持的内联 `rules:` 供规则分流路由按需复用。`hoopa sub update --all`
 更新缓存，期间 Mihomo 持续运行。远程更新默认直连，可通过 `--route <name>`
-指定代理路由。使用 `hoopa policy blacklist add --type domain_suffix example.org`
-等命令独立管理持久化的本地规则；通过 `hoopa policy gfwlist update [--file | --url | --url-file]`
-更新 GFWList（支持保守域级 `@@` 直连例外），并可按需使用 `hoopa policy gfwlist refresh`
-配置 opt-in 定时刷新。
+指定代理路由。使用 `hoopa policy whitelist add ...`、`hoopa policy reject add --type domain_suffix telemetry.example`、
+`hoopa policy blacklist add --type domain_suffix example.org` 等命令独立管理持久化本地规则；通过
+`hoopa policy gfwlist update [--file | --url | --url-file]` 更新 GFWList（支持保守域级 `@@` 直连例外），
+并可按需使用 `hoopa policy gfwlist refresh` 配置 opt-in 定时刷新。对于第三方开源规则集，使用
+`hoopa policy ruleset <add|update|remove|list|show|refresh>` 托管：文本/YAML 格式（`domain`/`ipcidr`/`classical`）
+由控制面按显式 `--direct` 或 `--route <name>` 策略拉取、白名单清洗并按 SHA256 缓存，编译时内联进 `sub-rules`
+以支持零断流热重载；`.mrs` 二进制规则集经校验后固化至只读 `mihomo-home/rulesets/` 并仅通过本地 `type: file`
+`rule-providers` 挂载（绝不向 Mihomo 透传不受控的远端 HTTP `rule-providers`）。可使用
+`hoopa policy test <host-or-ip> [--route <name>] [--json]` 纯离线模拟任意域名或 IP 在编译规则栈中的命中结果。
 
-使用 `hoopa route add overseas-us --type pinned --port 28089 --sub primary --include US`
-添加托管路由。托管路由支持通过 `--strategy select|url-test|fallback`（配合
-`--strategy-url`、`--strategy-interval`、`--strategy-tolerance`、`--strategy-timeout`、
-`--strategy-lazy`）启用路由级自动故障转移；`rule-routed` 路由支持通过
-`--rule-mode custom|hybrid|subscription`（及可选 `--rule-source <sub-name>`）在本地分流策略与清洗后的订阅规则间选择。
-通过 `hoopa apply --dry-run` 预览变更。在另一个终端运行
-`hoopa daemon run` 后，用 `hoopa apply` 发布。通过 `hoopa daemon status`、
-`hoopa status` 或 `hoopa status --offline` 查看状态，通过 `hoopa rollback` 恢复到
-最近一次验证成功的快照。`hoopa daemon stop` 停止控制守护进程，Mihomo 继续运行。
+使用 `hoopa pool <add|update|remove|list|show>` 在 `config/pools.yaml` 中定义无端口命名出口池——
+既可创建叶子节点池（`--sub` + 过滤条件 + `--strategy select|url-test|fallback`），也可创建有界无环组合池
+（`--pool`，最多 3 层，例如跨订阅 `fallback` 串联 `url-test` 池，或顶层 `select` 切换各地区池），并与路由共享防重命名空间。
+使用 `hoopa route add overseas-us --type pinned --port 28089 --sub primary --include US` 添加托管路由
+（`pinned` 路由还支持重复指定 `--tier` 实现独立跨订阅分层主备，不与 Pool 共享选点状态）。托管路由支持通过
+`--strategy select|url-test|fallback`（配合 `--strategy-url`、`--strategy-interval`、`--strategy-tolerance`、
+`--strategy-timeout`、`--strategy-lazy`）启用自动故障转移；`rule-routed` 路由支持
+`--rule-mode custom|hybrid|subscription|rules`（配合 `--rule-source <sub-name>` 或
+`--default-target <DIRECT|REJECT|PROXY|pool>`）。在 `rule_mode: rules` 下，可通过 `hoopa policy rule <add|remove|list|move>`
+维护全局有序多目标规则，将单端口流量按规则分发至 `DIRECT`、`REJECT`、`PROXY` 或命名出口池（纯分发入口可省略自身
+`subscriptions`），同时严格禁止分流规则指向独立隔离的 `pinned` 路由。通过 `hoopa apply --dry-run` 预览变更；
+在另一个终端启动 `hoopa daemon run`（或用 `hoopa service render systemd` 渲染 `systemd --user` 单元文件）后运行
+`hoopa apply` 发布。使用 `hoopa daemon status`、`hoopa status` 或 `hoopa status --offline` 查看状态，
+用 `hoopa rollback` 恢复最近一次验证成功的快照。`hoopa daemon stop` 默认保留 Mihomo 运行，传入 `--with-core` 可一并停核。
 
-使用 `hoopa groups` 查看当前选中的节点与路由策略，用 `hoopa nodes overseas-us`
-查看带序号的候选节点，或用 `hoopa select overseas-us 2` 选择第二个候选节点
-（在 `url-test`/`fallback` 路由上可用 `hoopa select overseas-us auto` 切回自动组）。
-使用 `hoopa best overseas-us` 一键测速并切换到最快可达节点（加 `--dry-run` 仅预览不切换；若无可达节点则 Fail-Closed 不改选）。
-`hoopa pick overseas-us --delay` 会先探测列表中的节点，再提示输入选择。
-通过 `hoopa delay overseas-us 2` 探测单个节点，按 Ctrl-C 可停止等待并取消排队中的探测。
-使用 `hoopa conns list` 查看连接，或通过 `hoopa conns close-all --route overseas-us`
-关闭指定路由上的连接。`hoopa watch --route overseas-us --json` 以 NDJSON 持续输出带版本号的快照。
+使用 `hoopa groups` 查看路由与命名出口池的当前选中项、策略及递归穿透解析后的真实叶子节点与缓存延迟
+（如 `auto -> primary::US-01 (42ms)`）。`hoopa nodes <route-or-pool>`、`hoopa select <route-or-pool> <idx|auto>`、
+`hoopa best <route-or-pool>`（支持 `--dry-run`，零可达节点 Fail-Closed 不改选）、`hoopa pick <route-or-pool> --delay`
+以及可按 Ctrl-C 取消的 `hoopa delay <route-or-pool> <idx>` 均可直接按名操作路由或出口池。
+使用 `hoopa conns list [--route <name>] [--pool <name>]` 查看活跃连接及其归因的目标出口池，
+或用 `hoopa conns close-all --route overseas-us` 关闭指定路由连接。`hoopa watch --route overseas-us --json` 以 NDJSON 持续输出带版本号的快照。
 
 通过守护进程使用 `hoopa core start`、`hoopa core status`、`hoopa core restart`
-和 `hoopa core stop` 管理 Mihomo。
-启动时优先使用已保留的最近一次验证成功的快照。
-`hoopa core logs --lines 100 --follow` 持续输出最近和新增的脱敏日志。
-守护进程离线时仍可运行 `hoopa core geodata check`。在 `core.geodata_sources`
-配置来源 URL 后，可用 `hoopa core geodata download` 更新缓存，供后续 `apply` 使用。
+和 `hoopa core stop` 管理 Mihomo。启动时优先使用已保留的最近一次验证成功的快照。
+`hoopa core logs --lines 100 [--level debug|info|warning|error] [--match <substr>] [--follow]`
+持续输出过滤后的脱敏日志，`--direct-errors [--top N]` 可聚合近期 `DIRECT` 拨号超时/重置/EOF 域名
+（`hoopa doctor` 同样展示该摘要），辅助快速发现漏网海外域名。守护进程离线时仍可运行 `hoopa core geodata check`；
+在 `core.geodata_sources` 配置来源 URL 后，可用 `hoopa core geodata download` 手动更新缓存，
+或用 `hoopa core geodata refresh` 开启 opt-in 定时刷新。
 
 ## 可扩展启动配置与分层诊断
 
@@ -179,11 +188,13 @@ hoopa events list
 [v0.2 CLI 契约](specs/002-metering-health-alerts/contracts/cli-and-exit-codes-v2.md)定义了以下命令。
 
 ```text
-hoopa usage [summary | by-route | by-sub | by-node | by-process | by-domain]
-  [--window day|week|month] [--compare] [--offline] [--json]
+hoopa usage [summary | by-route | by-pool | by-sub | by-node | by-process | by-domain]
+  [--window day|week|month] [--compare] [--tz utc|local] [--top <n>]
+  [--trend hourly|daily] [--raw-bytes] [--export-csv] [--offline] [--json]
 hoopa quota [list | show <sub-name>] [--offline] [--json]
-hoopa health [status] [--sub <name>] [--route <name>] [--offline] [--json]
+hoopa health [status] [--sub <name>] [--route <name>] [--pool <name>] [--offline] [--json]
 hoopa health check [--sub <name> | --all] [--outage] [--json]
+hoopa breaker [list [--offline] | reset <target>] [--json]
 hoopa events [list | show <event-id>] [--offline] [--json]
 hoopa notify channels [--json]
 hoopa notify test <channel-name> [--json]
@@ -191,21 +202,21 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
   [--direct | --route <name>] [--shared true|false|unknown] [--json]
 ```
 
-用量窗口按 UTC 自然日、周一开始的自然周和自然月划分。`--compare` 对比所选类型中最近两个已结束的周期。`--from` 和 `--to` 自定义范围不在 v0.2 CLI 契约内。
+用量窗口默认按 UTC 自然日、周一开始的自然周和自然月划分；`--tz local` 借助小时桶聚合本地时区边界（`metering.retention_hourly_days` 支持放宽至 `93` 天，超出小时桶覆盖的历史区间诚实说明回退至 UTC 日桶）。`--compare` 对比所选类型中最近两个已结束的周期。`--from` 和 `--to` 自定义范围不在 v0.2 CLI 契约内。
 
 使用 `--offline` 时，用量、配额、健康状态和事件查询仅读取已发布的 `state/telemetry-ro.db` 快照，读取端零文件系统写入。`health check`、`notify channels` 和 `notify test` 要求守护进程正在运行。
 
 ### 默认设置与出站请求
 
-- **外部定时监控需主动启用。** 沿用原有 `v0.1` 工作目录时，Hoopa 会启动本地计量和事件记录，不会自行发起任何外部网络请求。定时刷新订阅、全灭检测与定时刷新 GFWList 默认分别为 `health.refresh.enabled: false`、`health.outage.enabled: false` 与 `gfwlist.refresh.enabled: false`（且 `gfwlist.refresh.auto_apply: false`）。
+- **外部定时监控与流量风控默认关闭，需主动启用。** 沿用原有 `v0.1` 工作目录时，Hoopa 会启动本地计量和事件记录，不会自行发起任何外部网络请求。定时订阅刷新、全灭检测、GFWList 刷新、GeoData 刷新、Rule-Set 刷新与双向异常流量风控默认均为关闭状态（`health.refresh.enabled: false`、`health.outage.enabled: false`、`gfwlist.refresh.enabled: false`、`core.geodata_sources.refresh.enabled: false`、规则集 `refresh.enabled: false`、`auto_apply: false` 以及 `metering.guardrails.enabled: false` 且默认 `action: alert`）。显式开启 `action: reject` 自动熔断后，多目标分流路由仅将超限 Pool 或代理目标切为 `REJECT`（保留 `DIRECT` 直连），`pinned` 专口整口切为 `REJECT` 并断开活跃连接、留存 Top 域名/进程证据快照，绝不静默回退 `DIRECT`，支持 TTL 到期恢复与 `hoopa breaker reset <target>` 手动解除。
 - **全灭检测至少需要两个独立探测目标。** 定时检测和手动 `health check --outage` 都要求至少两个独立目标直连返回 HTTP `200` 或 `204`，之后才探测路由候选节点。直连检查不跟随任何重定向。`health.outage.allow_loopback_targets: false` 为默认值，Hoopa 会拒绝回环目标，并在建立连接时拒绝实际对端 IP 为回环地址或未指定地址的连接。使用本地测试夹具时可显式启用回环目标。
 - **外部 Webhook 渠道需主动启用。** 权限为 `0600` 的 `config/notify.yaml` 只保存 Webhook URL、签名密钥和请求头的引用。按渠道需要使用 `url_file`、`secret_file` 和 `headers_file` 指向各自独立的 `0600` 私有文件。告警投递和测试发送均不跟随重定向，且标准输出、标准错误、日志和事件历史均不会泄露密钥。详见[配置架构](specs/002-metering-health-alerts/contracts/config-schemas-v2.md)。
 
 ### 报告的计量范围
 
-- **用量**总计来自 Mihomo 累计字节计数器，并分别展示代理、`DIRECT` 和未归因的流量。外部路由显示 `unknown`，原因为 `external_route`。内核替换和守护进程停机均记录明确的采集缺口，例如 `core_replaced_tail` 和 `daemon_downtime`。查询窗口仅覆盖部分缺口时，报告会显示实测小计并标记覆盖不完整，缺口流量不会按 UTC 午夜或其他窗口边界分摊。
-- **配额**估算分别展示服务商报告的用量和 `raw_local_delta_bytes`。共享状态未知（默认）或显式使用 `hoopa sub add --shared true` 声明多设备共享时，均报告 `local_delta_is_lower_bound: true`。使用 `--shared false` 声明仅单设备使用。
-- **健康**报告分别展示套餐配额、订阅刷新健康和实时节点可用性。缺少有效探测证据时，节点可用性显示 `unknown`，原因为 `no_probe_evidence`。刷新失败时保留最近一次有效的订阅缓存。
+- **用量**总计来自 Mihomo 累计字节计数器，并分别展示代理、`DIRECT` 和未归因的流量。`by-route` 保持入口路由口径，`by-pool` 按目标出口策略组（`hoopa-pool::*` / `hoopa-route::*` / `DIRECT`）归因。终端文本默认以可读单位（`KiB`/`MiB`/`GiB`）展示 `UP / DOWN / TOTAL / CONNS`（`observed_conns` 为采样观测连接数；传 `--raw-bytes` 查看精确字节，`--json` 保持 `v1` 原始字节契约不变）。外部路由显示 `unknown`，原因为 `external_route`。内核替换和守护进程停机均记录明确的采集缺口，例如 `core_replaced_tail` 和 `daemon_downtime`。查询窗口仅覆盖部分缺口时，报告会显示实测小计并标记覆盖不完整，缺口流量不会按 UTC 午夜或其他窗口边界分摊。
+- **配额**估算分别展示服务商报告的用量和 `raw_local_delta_bytes`。共享状态未知（默认）或显式使用 `hoopa sub add --shared true` 声明多设备共享时，均报告 `local_delta_is_lower_bound: true`。使用 `--shared false` 声明仅单设备使用。当缺少远端 `Subscription-Userinfo` 时，可通过 `metering.guardrails.local_monthly_budgets` 配置本地月预算作为预警基线。
+- **健康**报告分别展示套餐配额、订阅刷新健康和实时节点可用性，并同时覆盖订阅、路由与命名出口池（`pool_outage`）。缺少有效探测证据时，节点可用性显示 `unknown`，原因为 `no_probe_evidence`。刷新失败时保留最近一次有效的订阅缓存。
 
 ## 架构总览
 
@@ -213,8 +224,8 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
   [上游代理源]     多份 Mihomo 订阅缓存  +  已有外部本地代理  +  (规划中) Tailscale
         │
         ▼
-  [分层策略编译]   本地黑白名单 + 可选 GFWList + 三类路由规则
-                   (mihomo -t 校验 · Fail-Closed · 原子发布与回滚)
+  [分层策略编译]   本地白/拒/黑名单 + GFWList + 受控开源规则集 + 命名出口池 DAG
+                   (单端口多目标 / 锁定出口分层主备 · mihomo -t · Fail-Closed · 回滚)
         │
         ▼
   [数据面转发]     官方原生 Mihomo (规则分流 / 锁定出口 Listeners)
