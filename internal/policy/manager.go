@@ -110,6 +110,11 @@ func (m Manager) AddOrderedRule(rule PolicyRule, at int) ([]PolicyRule, error) {
 	if err != nil {
 		return nil, err
 	}
+	if rule.Type == "ruleset" {
+		if !slices.ContainsFunc(routing.RuleSets, func(rs RuleSetConfig) bool { return rs.Name == rule.Value }) {
+			return nil, invalidf("routing rule references undeclared ruleset %q", rule.Value)
+		}
+	}
 	if slices.Contains(routing.Rules, rule) {
 		return slices.Clone(routing.Rules), nil
 	}

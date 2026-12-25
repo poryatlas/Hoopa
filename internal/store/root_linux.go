@@ -592,6 +592,40 @@ func (r *Root) verifyMihomoHome() error {
 		return err
 	}
 	for _, name := range entries {
+		if name == "rulesets" {
+			rsDir, err := r.OpenDir("rulesets")
+			if err != nil {
+				return err
+			}
+			if err := rsDir.verifyDirMode(ReadOnlyDirMode); err != nil {
+				rsDir.Close()
+				return err
+			}
+			rsEntries, err := rsDir.dir.Readdirnames(-1)
+			if err != nil {
+				rsDir.Close()
+				return err
+			}
+			for _, rsName := range rsEntries {
+				if !IsRuleSetBlobFile(rsName) {
+					rsDir.Close()
+					return invalidf("unexpected entry in pinned mihomo-home/rulesets")
+				}
+				file, err := rsDir.openPinnedFile(rsName, ReadOnlyFileMode)
+				if err != nil {
+					rsDir.Close()
+					return err
+				}
+				if err := file.Close(); err != nil {
+					rsDir.Close()
+					return err
+				}
+			}
+			if err := rsDir.Close(); err != nil {
+				return err
+			}
+			continue
+		}
 		if !IsGeoDataFile(name) {
 			return invalidf("unexpected entry in pinned mihomo-home")
 		}
@@ -614,6 +648,26 @@ func ReadPinnedGeoData(dirFD *os.File, name string) ([]byte, error) {
 	}
 	dir := Root{dir: dirFD}
 	file, err := dir.openPinnedFile(name, ReadOnlyFileMode)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(file)
+}
+
+// ReadPinnedRuleSet reads a pinned .mrs ruleset file under rulesets/ through
+// the exact home FD passed to Mihomo.
+func ReadPinnedRuleSet(dirFD *os.File, digest string) ([]byte, error) {
+	if !IsSHA256(digest) {
+		return nil, invalidf("unexpected ruleset digest")
+	}
+	dir := Root{dir: dirFD}
+	rsDir, err := dir.OpenDir("rulesets")
+	if err != nil {
+		return nil, err
+	}
+	defer rsDir.Close()
+	file, err := rsDir.openPinnedFile(digest+".mrs", ReadOnlyFileMode)
 	if err != nil {
 		return nil, err
 	}

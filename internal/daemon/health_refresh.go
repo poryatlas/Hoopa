@@ -247,6 +247,104 @@ func (s *Server) runScheduledGeoDataRefresh(ctx context.Context) (geodataRefresh
 	return outcome, err
 }
 
+// rulesetRefreshLoop runs opt-in periodic rule-set refreshes for declared
+// rulesets with refresh.enabled=true. Failures preserve existing caches;
+// auto_apply triggers an atomic apply (hot-reload for text/yaml, clean restart
+// for binary .mrs) only when a ruleset digest changes.
+func (s *Server) rulesetRefreshLoop() {
+	defer s.telemetryWG.Done()
+	ctx := s.telemetryCtx
+	if s.shutdown.preflightCtx != nil {
+		preflight, cancel := s.shutdown.preflight(ctx)
+		defer cancel()
+		ctx = preflight
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	lastRefresh := make(map[string]time.Time)
+	for ctx.Err() == nil {
+		readCtx, cancel := context.WithTimeout(ctx, telemetryBarrierTimeout)
+		routing, err := s.loadRoutingPolicyReadOnly(readCtx)
+		cancel()
+		if err == nil {
+			active := make(map[string]struct{}, len(routing.RuleSets))
+			for _, rs := range routing.RuleSets {
+				active[rs.Name] = struct{}{}
+				refresh := rs.EffectiveRefresh()
+				if !refresh.Enabled || !rs.HasRefreshSource() {
+					delete(lastRefresh, rs.Name)
+					continue
+				}
+				prev := lastRefresh[rs.Name]
+				if prev.IsZero() || time.Since(prev) >= time.Duration(refresh.IntervalSec)*time.Second {
+					if _, err := s.runScheduledRuleSetRefresh(ctx, rs.Name); err != nil && ctx.Err() == nil {
+						log.Printf("hoopa: scheduled ruleset %q refresh: %s", rs.Name, s.redactHealthError(err.Error()))
+					}
+					lastRefresh[rs.Name] = time.Now()
+				}
+			}
+			for name := range lastRefresh {
+				if _, ok := active[name]; !ok {
+					delete(lastRefresh, name)
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+type rulesetRefreshOutcome struct {
+	Changed bool
+	Applied bool
+}
+
+func (s *Server) runScheduledRuleSetRefresh(ctx context.Context, name string) (rulesetRefreshOutcome, error) {
+	readCtx, cancel := context.WithTimeout(ctx, telemetryBarrierTimeout)
+	routing, err := s.loadRoutingPolicyReadOnly(readCtx)
+	cancel()
+	if err != nil {
+		return rulesetRefreshOutcome{}, err
+	}
+	idx := slices.IndexFunc(routing.RuleSets, func(rs policy.RuleSetConfig) bool { return rs.Name == name })
+	if idx < 0 {
+		return rulesetRefreshOutcome{}, nil
+	}
+	rs := routing.RuleSets[idx]
+	refresh := rs.EffectiveRefresh()
+	if !refresh.Enabled || !rs.HasRefreshSource() {
+		return rulesetRefreshOutcome{}, nil
+	}
+	res, err := s.policyManager().RefreshRuleSet(ctx, name, store.FetchConfig{})
+	if err != nil {
+		return rulesetRefreshOutcome{}, err
+	}
+	outcome := rulesetRefreshOutcome{Changed: res.Changed}
+	if !res.Changed {
+		return outcome, nil
+	}
+	readCtx, cancel = context.WithTimeout(ctx, telemetryBarrierTimeout)
+	routing, err = s.loadRoutingPolicyReadOnly(readCtx)
+	cancel()
+	if err != nil {
+		return outcome, err
+	}
+	idx = slices.IndexFunc(routing.RuleSets, func(r policy.RuleSetConfig) bool { return r.Name == name })
+	if idx < 0 {
+		return outcome, nil
+	}
+	refresh = routing.RuleSets[idx].EffectiveRefresh()
+	if !refresh.Enabled || !refresh.AutoApply {
+		return outcome, nil
+	}
+	applied, err := s.autoApplyManaged(ctx)
+	outcome.Applied = applied
+	return outcome, err
+}
+
 // healthRefreshLoop admits a refresh batch only with a fresh, enabled config.
 // Local health evaluation runs on the publisher cadence independently of this
 // worker, so a slow fetch cannot delay expiry transitions.

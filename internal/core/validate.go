@@ -107,6 +107,12 @@ func RunMihomoValidation(ctx context.Context, valDirFD, valCfgFD, binFD *os.File
 // All staging happens under scratch. GeoData is verified through the exact
 // directory FD passed to the child before and after it runs.
 func ValidateConfigFD(ctx context.Context, scratch *store.Root, binFD *os.File, config []byte, geodata map[string][]byte, run ValidateExecFunc) (resultErr error) {
+	return ValidateConfigFDWithRuleSets(ctx, scratch, binFD, config, geodata, nil, run)
+}
+
+// ValidateConfigFDWithRuleSets validates a config alongside both GeoData and
+// pinned binary .mrs ruleset blobs staged read-only under mihomo-home/rulesets/.
+func ValidateConfigFDWithRuleSets(ctx context.Context, scratch *store.Root, binFD *os.File, config []byte, geodata, rulesets map[string][]byte, run ValidateExecFunc) (resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -132,8 +138,19 @@ func ValidateConfigFD(ctx context.Context, scratch *store.Root, binFD *os.File, 
 		return err
 	}
 	defer home.Close()
+	var rsDigests []string
 	defer func() {
 		resultErr = errors.Join(resultErr, home.SetDirMode(store.PrivateDirMode))
+		if len(rsDigests) > 0 {
+			if rsDir, openErr := home.OpenDir("rulesets"); openErr == nil {
+				resultErr = errors.Join(resultErr, rsDir.SetDirMode(store.PrivateDirMode))
+				for _, digest := range rsDigests {
+					resultErr = errors.Join(resultErr, ignoreMissing(rsDir.RemoveFile(digest+".mrs")))
+				}
+				rsDir.Close()
+				resultErr = errors.Join(resultErr, ignoreMissing(home.RemoveDir("rulesets")))
+			}
+		}
 		for name := range geodata {
 			if store.IsGeoDataFile(name) {
 				resultErr = errors.Join(resultErr, ignoreMissing(home.RemoveFile(name)))
@@ -150,6 +167,28 @@ func ValidateConfigFD(ctx context.Context, scratch *store.Root, binFD *os.File, 
 			return err
 		}
 		digests[name] = store.SHA256Hex(data)
+	}
+	if len(rulesets) > 0 {
+		rsDir, err := home.CreateDir("rulesets")
+		if err != nil {
+			return err
+		}
+		for digest, data := range rulesets {
+			if !store.IsSHA256(digest) || store.SHA256Hex(data) != digest {
+				rsDir.Close()
+				return validationFailed("unexpected validation ruleset blob digest")
+			}
+			if err := rsDir.WriteFileAtomic(digest+".mrs", data, store.ReadOnlyFileMode); err != nil {
+				rsDir.Close()
+				return err
+			}
+			rsDigests = append(rsDigests, digest)
+		}
+		if err := rsDir.SetDirMode(store.ReadOnlyDirMode); err != nil {
+			rsDir.Close()
+			return err
+		}
+		rsDir.Close()
 	}
 	if err := home.SetDirMode(store.ReadOnlyDirMode); err != nil {
 		return err
@@ -171,8 +210,14 @@ func ValidateConfigFD(ctx context.Context, scratch *store.Root, binFD *os.File, 
 	if err := verifyStagedGeoData(dirFD, digests); err != nil {
 		return err
 	}
+	if err := verifyStagedRuleSets(dirFD, rsDigests); err != nil {
+		return err
+	}
 	output, runErr := run(ctx, dirFD, configFD, binFD)
 	if err := verifyStagedGeoData(dirFD, digests); err != nil {
+		return err
+	}
+	if err := verifyStagedRuleSets(dirFD, rsDigests); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -204,6 +249,19 @@ func verifyStagedGeoData(dir *os.File, digests map[string]string) error {
 		}
 		if err != nil || store.SHA256Hex(data) != digest {
 			return validationFailed("staged GeoData changed: " + name)
+		}
+	}
+	return nil
+}
+
+func verifyStagedRuleSets(dir *os.File, digests []string) error {
+	for _, digest := range digests {
+		data, err := store.ReadPinnedRuleSet(dir, digest)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, store.ErrValidation) {
+			return fmt.Errorf("read staged ruleset %s: %w", digest, err)
+		}
+		if err != nil || store.SHA256Hex(data) != digest {
+			return validationFailed("staged ruleset changed: " + digest)
 		}
 	}
 	return nil

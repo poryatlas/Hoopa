@@ -432,6 +432,7 @@ func (s *Server) rollbackOrIsolate(ctx context.Context, tx store.ApplyTransactio
 			// listeners without changing the running controller or GeoData.
 			allowLiveIsolation, _ = s.hotCompatible(work, store.RuntimeSnapshot{
 				ControllerListen: work.runtime.ControllerListen, GeoDataDigests: work.runtime.LoadedGeoDataDigests,
+				RuleSetDigests: work.runtime.LoadedRuleSetDigests,
 			})
 		}
 	}

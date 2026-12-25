@@ -14,12 +14,125 @@ import (
 )
 
 type RoutingPolicy struct {
-	SchemaVersion string        `yaml:"schema_version"`
-	Whitelist     []Rule        `yaml:"whitelist"`
-	Blacklist     []Rule        `yaml:"blacklist"`
-	Reject        []Rule        `yaml:"reject,omitempty"`
-	Rules         []PolicyRule  `yaml:"rules,omitempty"`
-	GFWList       GFWListConfig `yaml:"gfwlist"`
+	SchemaVersion string          `yaml:"schema_version"`
+	Whitelist     []Rule          `yaml:"whitelist"`
+	Blacklist     []Rule          `yaml:"blacklist"`
+	Reject        []Rule          `yaml:"reject,omitempty"`
+	RuleSets      []RuleSetConfig `yaml:"rulesets,omitempty"`
+	Rules         []PolicyRule    `yaml:"rules,omitempty"`
+	GFWList       GFWListConfig   `yaml:"gfwlist"`
+}
+
+// RuleSetConfig declares a Hoopa-controlled external rule-set cached and
+// validated by the control plane (text/yaml inlined into sub-rules; .mrs
+// pinned locally as a read-only file rule-provider).
+type RuleSetConfig struct {
+	Name       string                `yaml:"name" json:"name"`
+	Behavior   string                `yaml:"behavior" json:"behavior"`
+	Format     string                `yaml:"format" json:"format"`
+	SourceURL  string                `yaml:"source_url,omitempty" json:"source_url,omitempty"`
+	SourceFile string                `yaml:"source_file,omitempty" json:"source_file,omitempty"`
+	URLFile    string                `yaml:"url_file,omitempty" json:"url_file,omitempty"`
+	Fetch      store.FetchConfig     `yaml:"fetch" json:"fetch"`
+	Refresh    *GFWListRefreshConfig `yaml:"refresh,omitempty" json:"refresh,omitempty"`
+}
+
+func (c RuleSetConfig) EffectiveRefresh() EffectiveGFWListRefreshConfig {
+	eff := EffectiveGFWListRefreshConfig{
+		Enabled:     false,
+		IntervalSec: 86400,
+		AutoApply:   false,
+	}
+	if c.Refresh == nil {
+		return eff
+	}
+	if c.Refresh.Enabled != nil {
+		eff.Enabled = *c.Refresh.Enabled
+	}
+	if c.Refresh.IntervalSec != nil {
+		eff.IntervalSec = *c.Refresh.IntervalSec
+	}
+	if c.Refresh.AutoApply != nil {
+		eff.AutoApply = *c.Refresh.AutoApply
+	}
+	return eff
+}
+
+func (c RuleSetConfig) HasRefreshSource() bool {
+	count := 0
+	if c.SourceURL != "" {
+		count++
+	}
+	if c.SourceFile != "" {
+		count++
+	}
+	if c.URLFile != "" {
+		count++
+	}
+	return count == 1
+}
+
+func (c *RuleSetConfig) NormalizeAndValidate() error {
+	c.Name = strings.TrimSpace(c.Name)
+	c.Behavior = strings.ToLower(strings.TrimSpace(c.Behavior))
+	c.Format = strings.ToLower(strings.TrimSpace(c.Format))
+	if c.Format == "" {
+		c.Format = "text"
+	}
+	if c.Fetch.Mode == "" {
+		c.Fetch.Mode = "direct"
+	}
+	if err := store.ValidateRouteName(c.Name); err != nil {
+		return invalidf("invalid ruleset name %q: %v", c.Name, err)
+	}
+	switch c.Name {
+	case "whitelist", "blacklist", "reject", "gfwlist":
+		return invalidf("ruleset name %q is reserved", c.Name)
+	}
+	switch c.Behavior {
+	case "domain", "ipcidr", "classical":
+	default:
+		return invalidf("ruleset %q behavior must be domain, ipcidr, or classical", c.Name)
+	}
+	switch c.Format {
+	case "text", "yaml":
+	case "mrs":
+		if c.Behavior == "classical" {
+			return invalidf("ruleset %q format mrs supports only domain or ipcidr behavior", c.Name)
+		}
+	default:
+		return invalidf("ruleset %q format must be text, yaml, or mrs", c.Name)
+	}
+	if err := c.Fetch.Validate(); err != nil {
+		return err
+	}
+	sources := 0
+	if c.SourceURL != "" {
+		if store.ValidateFetchURL(c.SourceURL) != nil {
+			return invalidf("ruleset %q source_url must be an HTTP or HTTPS URL", c.Name)
+		}
+		sources++
+	}
+	if c.SourceFile != "" {
+		if strings.ContainsRune(c.SourceFile, 0) {
+			return invalidf("ruleset %q source_file must be a valid path", c.Name)
+		}
+		sources++
+	}
+	if c.URLFile != "" {
+		if !filepath.IsAbs(c.URLFile) || strings.ContainsRune(c.URLFile, 0) {
+			return invalidf("ruleset %q url_file must be an absolute path", c.Name)
+		}
+		sources++
+	}
+	if sources != 1 {
+		return invalidf("ruleset %q must configure exactly one of source_url, source_file, or url_file", c.Name)
+	}
+	refresh := c.EffectiveRefresh()
+	if refresh.IntervalSec < 300 || refresh.IntervalSec > 2592000 {
+		return invalidf("ruleset %q refresh.interval_sec must be between 300 and 2592000", c.Name)
+	}
+	return nil
 }
 
 type Rule struct {
@@ -156,9 +269,24 @@ func ParseRoutingPolicy(data []byte) (RoutingPolicy, error) {
 			}
 		}
 	}
+	rulesetNames := make(map[string]struct{}, len(p.RuleSets))
+	for i := range p.RuleSets {
+		if err := p.RuleSets[i].NormalizeAndValidate(); err != nil {
+			return RoutingPolicy{}, err
+		}
+		if _, dup := rulesetNames[p.RuleSets[i].Name]; dup {
+			return RoutingPolicy{}, invalidf("duplicate ruleset %q in routing.yaml", p.RuleSets[i].Name)
+		}
+		rulesetNames[p.RuleSets[i].Name] = struct{}{}
+	}
 	for i := range p.Rules {
 		if err := p.Rules[i].Normalize(); err != nil {
 			return RoutingPolicy{}, invalidf("invalid routing.yaml rules[%d]: %v", i, err)
+		}
+		if p.Rules[i].Type == "ruleset" {
+			if _, ok := rulesetNames[p.Rules[i].Value]; !ok {
+				return RoutingPolicy{}, invalidf("routing.yaml rules[%d] references undeclared ruleset %q", i, p.Rules[i].Value)
+			}
 		}
 	}
 	return p, nil
@@ -219,6 +347,11 @@ func (r *PolicyRule) Normalize() error {
 	case "whitelist", "reject", "blacklist", "gfwlist":
 		if r.Value != "" {
 			return fmt.Errorf("built-in set rule %q does not accept a value", r.Type)
+		}
+		return nil
+	case "ruleset":
+		if r.Value == "" || store.ValidateRouteName(r.Value) != nil {
+			return fmt.Errorf("ruleset rule requires a valid ruleset name")
 		}
 		return nil
 	default:

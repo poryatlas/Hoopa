@@ -93,7 +93,8 @@ func (s *Server) confirmController(ctx context.Context, work *activation) error 
 func (s *Server) hotCompatible(work *activation, manifest store.RuntimeSnapshot) (bool, error) {
 	if work.runtime == nil || work.ambiguousMutation || work.logSinkUnverified || work.runtime.LoadedGeoDataDigests == nil ||
 		work.runtime.ControllerListen != manifest.ControllerListen ||
-		!maps.Equal(work.runtime.LoadedGeoDataDigests, manifest.GeoDataDigests) {
+		!maps.Equal(work.runtime.LoadedGeoDataDigests, manifest.GeoDataDigests) ||
+		!maps.Equal(work.runtime.LoadedRuleSetDigests, manifest.RuleSetDigests) {
 		return false, nil
 	}
 	taint, err := s.taintedGroups(work.runtime)

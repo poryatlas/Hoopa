@@ -146,6 +146,50 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 		}
 	}
 
+	hasRulesMode := false
+	for _, r := range routes.Routes {
+		if r.Type == route.RuleRouted && r.EffectiveRuleMode() == "rules" {
+			hasRulesMode = true
+			break
+		}
+	}
+	var (
+		rsInput       RuleSetCompiledInput
+		rulesetBlobs  map[string][]byte
+		ruleProviders []yamlField
+		usedRuleSets  []string
+	)
+	if hasRulesMode {
+		var rsDigests map[string]string
+		rsInput, rsDigests, rulesetBlobs, err = loadReferencedRuleSets(cache, routing)
+		if err != nil {
+			return Candidate{}, err
+		}
+		if len(rsDigests) > 0 {
+			manifest.RuleSetDigests = rsDigests
+			ruleProviders = make([]yamlField, 0, len(rsDigests))
+			for _, name := range slices.Sorted(maps.Keys(rsDigests)) {
+				cfgRS := rsInput.MRS[name]
+				digest := rsDigests[name]
+				ruleProviders = append(ruleProviders, yamlField{
+					key: "hoopa-rs::" + name,
+					value: ruleProvider{
+						Type:     "file",
+						Behavior: cfgRS.Behavior,
+						Format:   "mrs",
+						Path:     "./rulesets/" + digest + ".mrs",
+					},
+				})
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(rsInput.Inlined)) {
+			usedRuleSets = append(usedRuleSets, name)
+		}
+		for _, name := range slices.Sorted(maps.Keys(rsInput.MRS)) {
+			usedRuleSets = append(usedRuleSets, name)
+		}
+	}
+
 	var subrules []yamlField
 	for _, r := range routes.Routes {
 		if r.Type == route.External {
@@ -168,7 +212,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 			sr.RuleMode = "rules"
 			sr.DefaultTarget = r.DefaultTarget
 			inbound.Rule = sr.SubruleName
-			ordered, err := compileOrderedRules(routing, gfwlist, "", r.EffectiveDefaultTarget(), poolTargets, routeNames)
+			ordered, err := compileOrderedRules(routing, gfwlist, rsInput, "", r.EffectiveDefaultTarget(), poolTargets, routeNames)
 			if err != nil {
 				return Candidate{}, err
 			}
@@ -266,7 +310,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 				}
 				if ruleMode == "rules" {
 					sr.DefaultTarget = r.DefaultTarget
-					ordered, err := compileOrderedRules(routing, gfwlist, target, r.EffectiveDefaultTarget(), poolTargets, routeNames)
+					ordered, err := compileOrderedRules(routing, gfwlist, rsInput, target, r.EffectiveDefaultTarget(), poolTargets, routeNames)
 					if err != nil {
 						return Candidate{}, err
 					}
@@ -283,11 +327,11 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 		compiled.Listeners = append(compiled.Listeners, inbound)
 		manifest.Routes = append(manifest.Routes, sr)
 	}
-	config, err := renderConfig(cfg, opts.Secret, override, proxies, compiled, subrules)
+	config, err := renderConfigWithProviders(cfg, opts.Secret, override, proxies, compiled, subrules, ruleProviders)
 	if err != nil {
 		return Candidate{}, err
 	}
-	parsed, err := checkTopologyWithPools(config, manifest.Routes, manifest.Pools)
+	parsed, err := checkTopologyWithRuleSets(config, manifest.Routes, manifest.Pools, manifest.RuleSetDigests)
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -302,7 +346,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err := manifest.SetDigests(store.SHA256Hex(config)); err != nil {
 		return Candidate{}, err
 	}
-	inputDigest, err := desiredInputsDigest(lock, configBytes, cache, subscriptions, routing.GFWList.Enabled, manifest)
+	inputDigest, err := desiredInputsDigest(lock, configBytes, cache, subscriptions, routing.GFWList.Enabled, usedRuleSets, manifest)
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -311,7 +355,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 		return Candidate{}, err
 	}
 	return Candidate{
-		SnapshotBundle: store.SnapshotBundle{Manifest: manifest, YAML: config, GeoData: geodata},
+		SnapshotBundle: store.SnapshotBundle{Manifest: manifest, YAML: config, GeoData: geodata, RuleSetBlobs: rulesetBlobs},
 		Config:         cfg, DesiredInputsSHA256: inputDigest,
 		Provenance: prov, ProvenanceID: provID,
 	}, nil
@@ -367,7 +411,7 @@ func buildProvenance(manifest store.RuntimeSnapshot, subscriptions map[string]su
 	return norm, id, nil
 }
 
-func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *store.Root, subscriptions map[string]sub.Subscription, gfwEnabled bool, manifest store.RuntimeSnapshot) (string, error) {
+func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *store.Root, subscriptions map[string]sub.Subscription, gfwEnabled bool, usedRuleSets []string, manifest store.RuntimeSnapshot) (string, error) {
 	routeBytes, err := lock.ReadRoutes()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -402,6 +446,11 @@ func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *stor
 	}
 	if gfwEnabled {
 		if err := record(cache, "cache", "gfwlist/meta.json"); err != nil {
+			return "", err
+		}
+	}
+	for _, name := range usedRuleSets {
+		if err := record(cache, "cache", "rulesets/"+name+".meta.json"); err != nil {
 			return "", err
 		}
 	}
@@ -752,7 +801,60 @@ func yamlStringSeq(values []string) *yaml.Node {
 	return &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: items}
 }
 
+func loadReferencedRuleSets(cache *store.Root, routing policy.RoutingPolicy) (RuleSetCompiledInput, map[string]string, map[string][]byte, error) {
+	out := RuleSetCompiledInput{
+		Inlined: make(map[string][]policy.Rule),
+		MRS:     make(map[string]policy.RuleSetConfig),
+	}
+	byName := make(map[string]policy.RuleSetConfig, len(routing.RuleSets))
+	for _, rs := range routing.RuleSets {
+		byName[rs.Name] = rs
+	}
+	var mrsDigests map[string]string
+	var mrsBlobs map[string][]byte
+	for _, entry := range routing.Rules {
+		if entry.Type != "ruleset" {
+			continue
+		}
+		name := entry.Value
+		if _, loaded := out.Inlined[name]; loaded {
+			continue
+		}
+		if _, loaded := out.MRS[name]; loaded {
+			continue
+		}
+		cfgRS, ok := byName[name]
+		if !ok {
+			return out, nil, nil, invalidf("routing rule references undeclared ruleset %q", name)
+		}
+		if cfgRS.Format == "mrs" {
+			meta, data, err := policy.LoadCachedRuleSetBlob(cache, name)
+			if err != nil {
+				return out, nil, nil, err
+			}
+			out.MRS[name] = cfgRS
+			if mrsDigests == nil {
+				mrsDigests = make(map[string]string)
+				mrsBlobs = make(map[string][]byte)
+			}
+			mrsDigests[name] = meta.LastValidSHA256
+			mrsBlobs[meta.LastValidSHA256] = data
+		} else {
+			_, rules, err := policy.LoadCachedRuleSet(cache, name)
+			if err != nil {
+				return out, nil, nil, err
+			}
+			out.Inlined[name] = rules
+		}
+	}
+	return out, mrsDigests, mrsBlobs, nil
+}
+
 func renderConfig(cfg store.Config, secret string, override policy.Override, proxies []*yaml.Node, topo topology, subrules []yamlField) ([]byte, error) {
+	return renderConfigWithProviders(cfg, secret, override, proxies, topo, subrules, nil)
+}
+
+func renderConfigWithProviders(cfg store.Config, secret string, override policy.Override, proxies []*yaml.Node, topo topology, subrules, ruleProviders []yamlField) ([]byte, error) {
 	logLevel := cfg.Core.LogLevel
 	if value, ok := override["log-level"]; ok {
 		logLevel = value.(string)
@@ -778,6 +880,15 @@ func renderConfig(cfg store.Config, secret string, override policy.Override, pro
 	fields = append(fields,
 		yamlField{"proxies", proxies},
 		yamlField{"proxy-groups", topo.Groups},
+	)
+	if len(ruleProviders) > 0 {
+		rpMapping, err := yamlMapping(ruleProviders)
+		if err != nil {
+			return nil, err
+		}
+		fields = append(fields, yamlField{"rule-providers", rpMapping})
+	}
+	fields = append(fields,
 		yamlField{"sub-rules", subruleMapping},
 		yamlField{"listeners", topo.Listeners},
 		yamlField{"rules", &yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle, Content: []*yaml.Node{
@@ -837,34 +948,48 @@ type selector struct {
 	Lazy      *bool    `yaml:"lazy,omitempty"`
 }
 
+type ruleProvider struct {
+	Type     string `yaml:"type"`
+	Behavior string `yaml:"behavior"`
+	Format   string `yaml:"format"`
+	Path     string `yaml:"path"`
+	URL      string `yaml:"url,omitempty"`
+	Interval int    `yaml:"interval,omitempty"`
+}
+
 type topology struct {
 	Proxies []struct {
 		Name string `yaml:"name"`
 	} `yaml:"proxies"`
-	Groups    []selector          `yaml:"proxy-groups"`
-	SubRules  map[string][]string `yaml:"sub-rules"`
-	Listeners []listener          `yaml:"listeners"`
-	Rules     []string            `yaml:"rules"`
+	Groups        []selector              `yaml:"proxy-groups"`
+	RuleProviders map[string]ruleProvider `yaml:"rule-providers"`
+	SubRules      map[string][]string     `yaml:"sub-rules"`
+	Listeners     []listener              `yaml:"listeners"`
+	Rules         []string                `yaml:"rules"`
 }
 
 // ValidateTopology checks semantic references that Mihomo -t can silently
 // accept. Use it before validating any derived or retained bundle.
 func ValidateTopology(config []byte, routes []store.SnapshotRoute) error {
-	_, err := checkTopologyWithPools(config, routes, nil)
+	_, err := checkTopologyWithRuleSets(config, routes, nil, nil)
 	return err
 }
 
 // ValidateTopologyWithPools checks routes and internal outbound pools together.
 func ValidateTopologyWithPools(config []byte, routes []store.SnapshotRoute, pools []store.SnapshotPool) error {
-	_, err := checkTopologyWithPools(config, routes, pools)
+	_, err := checkTopologyWithRuleSets(config, routes, pools, nil)
 	return err
 }
 
 func checkTopology(config []byte, routes []store.SnapshotRoute) (topology, error) {
-	return checkTopologyWithPools(config, routes, nil)
+	return checkTopologyWithRuleSets(config, routes, nil, nil)
 }
 
 func checkTopologyWithPools(config []byte, routes []store.SnapshotRoute, pools []store.SnapshotPool) (topology, error) {
+	return checkTopologyWithRuleSets(config, routes, pools, nil)
+}
+
+func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pools []store.SnapshotPool, rulesetDigests map[string]string) (topology, error) {
 	var t topology
 	doc, err := store.ParseYAML(config)
 	if err != nil {
@@ -899,6 +1024,28 @@ func checkTopologyWithPools(config []byte, routes []store.SnapshotRoute, pools [
 			return t, invalidf("compiled topology has a duplicate listener")
 		}
 		listeners[l.Name] = l
+	}
+
+	// Enforce local-only pinned .mrs rule-providers (never remote HTTP providers).
+	allowedRuleProviders := make(map[string]struct{}, len(t.RuleProviders))
+	if len(t.RuleProviders) != len(rulesetDigests) {
+		return t, invalidf("compiled rule-providers count does not match pinned ruleset digests")
+	}
+	for rpName, rp := range t.RuleProviders {
+		rsName, ok := strings.CutPrefix(rpName, "hoopa-rs::")
+		if !ok || rsName == "" {
+			return t, invalidf("unexpected rule-provider name %q", rpName)
+		}
+		wantDigest, exists := rulesetDigests[rsName]
+		if !exists || !store.IsSHA256(wantDigest) {
+			return t, invalidf("rule-provider %q is not pinned in manifest", rpName)
+		}
+		if rp.Type != "file" || rp.URL != "" || rp.Interval != 0 || rp.Format != "mrs" ||
+			(rp.Behavior != "domain" && rp.Behavior != "ipcidr") ||
+			rp.Path != "./rulesets/"+wantDigest+".mrs" {
+			return t, invalidf("rule-provider %q violates local-only pinned .mrs policy", rpName)
+		}
+		allowedRuleProviders[rpName] = struct{}{}
 	}
 
 	// Validate compiled pools first and collect valid pool target names.
@@ -1097,7 +1244,7 @@ func checkTopologyWithPools(config []byte, routes []store.SnapshotRoute, pools [
 				allowed = nil
 			}
 			if l.Proxy != "" || l.Rule != subruleName || r.SubruleName != subruleName ||
-				!validSubRulesWithPools(t.SubRules[subruleName], target, allowed) {
+				!validSubRulesWithRuleSets(t.SubRules[subruleName], target, allowed, allowedRuleProviders) {
 				return t, invalidf("dangling or invalid compiled sub-rule for route %q", r.Name)
 			}
 		default:
@@ -1125,10 +1272,14 @@ func validAutoSelector(g selector, strategy string, wantProxies []string) bool {
 }
 
 func validSubRules(rules []string, target string) bool {
-	return validSubRulesWithPools(rules, target, nil)
+	return validSubRulesWithRuleSets(rules, target, nil, nil)
 }
 
 func validSubRulesWithPools(rules []string, target string, poolTargets map[string]struct{}) bool {
+	return validSubRulesWithRuleSets(rules, target, poolTargets, nil)
+}
+
+func validSubRulesWithRuleSets(rules []string, target string, poolTargets, ruleProviders map[string]struct{}) bool {
 	if len(rules) == 0 {
 		return false
 	}
@@ -1152,6 +1303,14 @@ func validSubRulesWithPools(rules []string, target string, poolTargets map[strin
 		var requireNoResolve bool
 		switch fields[0] {
 		case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "GEOSITE":
+		case "RULE-SET":
+			if len(fields) != 3 || !validTarget(fields[2]) {
+				return false
+			}
+			if _, ok := ruleProviders[fields[1]]; !ok {
+				return false
+			}
+			continue
 		case "IP-CIDR", "IP-CIDR6", "GEOIP":
 			requireNoResolve = true
 		default:
@@ -1173,7 +1332,7 @@ func validSubRulesWithPools(rules []string, target string, poolTargets map[strin
 // Validate runs the semantic and GeoData prechecks before dispatching the
 // FD-pinned binary. Both freshly compiled and verified LKG bundles use it.
 func Validate(ctx context.Context, scratch *store.Root, binFD *os.File, bundle store.SnapshotBundle, run core.ValidateExecFunc) error {
-	topo, err := checkTopologyWithPools(bundle.YAML, bundle.Manifest.Routes, bundle.Manifest.Pools)
+	topo, err := checkTopologyWithRuleSets(bundle.YAML, bundle.Manifest.Routes, bundle.Manifest.Pools, bundle.Manifest.RuleSetDigests)
 	if err != nil {
 		return err
 	}
@@ -1193,5 +1352,19 @@ func Validate(ctx context.Context, scratch *store.Root, binFD *os.File, bundle s
 			return err
 		}
 	}
-	return core.ValidateConfigFD(ctx, scratch, binFD, bundle.YAML, bundle.GeoData, run)
+	expectedRuleSetDigests := make(map[string]struct{}, len(bundle.Manifest.RuleSetDigests))
+	for name, digest := range bundle.Manifest.RuleSetDigests {
+		expectedRuleSetDigests[digest] = struct{}{}
+		data, ok := bundle.RuleSetBlobs[digest]
+		if !ok || store.SHA256Hex(data) != digest {
+			return invalidf("staged .mrs ruleset %q digest differs from the manifest", name)
+		}
+		if err := policy.ValidateMRSBlob(data); err != nil {
+			return err
+		}
+	}
+	if len(expectedRuleSetDigests) != len(bundle.RuleSetBlobs) {
+		return invalidf("staged .mrs ruleset blobs do not match manifest")
+	}
+	return core.ValidateConfigFDWithRuleSets(ctx, scratch, binFD, bundle.YAML, bundle.GeoData, bundle.RuleSetBlobs, run)
 }

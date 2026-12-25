@@ -342,6 +342,11 @@ func (s *Server) stageApply(ctx context.Context, tx *store.ApplyTransaction, pla
 			return false, err
 		}
 	}
+	for _, digest := range bundle.Manifest.RuleSetDigests {
+		if err := store.PinRuleSetBlob(s.state, digest, bundle.RuleSetBlobs[digest]); err != nil {
+			return false, err
+		}
+	}
 	if plan.candidate.ProvenanceID != "" {
 		provID, err := store.StageProvenance(s.state, plan.candidate.Provenance)
 		if err != nil {

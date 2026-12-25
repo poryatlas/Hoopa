@@ -73,6 +73,32 @@ func checkHomeEntries(home *store.Root) ([]string, error) {
 		return nil, err
 	}
 	for _, name := range names {
+		if name == "rulesets" {
+			rsDir, err := home.OpenDir("rulesets")
+			if err != nil {
+				return nil, err
+			}
+			rsNames, err := rsDir.ReadDirNames(".")
+			if err == nil {
+				for _, rsName := range rsNames {
+					if !store.IsRuleSetBlobFile(rsName) {
+						rsDir.Close()
+						return nil, validationFailed("unexpected entry in managed mihomo-home/rulesets")
+					}
+					f, openErr := rsDir.OpenFile(rsName, os.O_RDONLY)
+					if openErr != nil {
+						rsDir.Close()
+						return nil, openErr
+					}
+					f.Close()
+				}
+			}
+			rsDir.Close()
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if !store.IsGeoDataFile(name) {
 			return nil, validationFailed("unexpected entry in managed mihomo-home")
 		}
@@ -99,7 +125,12 @@ func stageHome(state *store.Root, bundle store.SnapshotBundle) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, home.SetDirMode(store.ReadOnlyDirMode)) }()
+	hasRulesetsDir := false
 	for _, name := range names {
+		if name == "rulesets" {
+			hasRulesetsDir = true
+			continue
+		}
 		if _, needed := bundle.Manifest.GeoDataDigests[name]; !needed {
 			if err := home.RemoveFile(name); err != nil {
 				return err
@@ -115,6 +146,72 @@ func stageHome(state *store.Root, bundle store.SnapshotBundle) (err error) {
 			return validationFailed("invalid managed GeoData filename")
 		}
 		if err := home.WriteFileAtomic(name, data, store.ReadOnlyFileMode); err != nil {
+			return err
+		}
+	}
+	neededRuleSets := make(map[string]struct{}, len(bundle.Manifest.RuleSetDigests))
+	for _, digest := range bundle.Manifest.RuleSetDigests {
+		neededRuleSets[digest] = struct{}{}
+	}
+	if len(neededRuleSets) == 0 {
+		if hasRulesetsDir {
+			rsDir, err := home.OpenDir("rulesets")
+			if err != nil {
+				return err
+			}
+			if err := rsDir.SetDirMode(store.PrivateDirMode); err != nil {
+				rsDir.Close()
+				return err
+			}
+			rsNames, err := rsDir.ReadDirNames(".")
+			if err == nil {
+				for _, rsName := range rsNames {
+					if rmErr := rsDir.RemoveFile(rsName); rmErr != nil {
+						err = rmErr
+						break
+					}
+				}
+			}
+			rsDir.Close()
+			if err != nil {
+				return err
+			}
+			if err := home.RemoveDir("rulesets"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	rsDir, err := home.MkdirAll("rulesets")
+	if err != nil {
+		return err
+	}
+	defer rsDir.Close()
+	if err := rsDir.SetDirMode(store.PrivateDirMode); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, rsDir.SetDirMode(store.ReadOnlyDirMode)) }()
+	existingRS, err := rsDir.ReadDirNames(".")
+	if err != nil {
+		return err
+	}
+	for _, rsName := range existingRS {
+		digest, ok := strings.CutSuffix(rsName, ".mrs")
+		if !ok {
+			return validationFailed("unexpected entry in managed mihomo-home/rulesets")
+		}
+		if _, needed := neededRuleSets[digest]; !needed {
+			if err := rsDir.RemoveFile(rsName); err != nil {
+				return err
+			}
+		}
+	}
+	for _, digest := range slices.Sorted(maps.Keys(neededRuleSets)) {
+		data, err := store.ReadRuleSetBlob(state, digest)
+		if err != nil {
+			return err
+		}
+		if err := rsDir.WriteFileAtomic(digest+".mrs", data, store.ReadOnlyFileMode); err != nil {
 			return err
 		}
 	}
@@ -139,6 +236,12 @@ func Start(ctx context.Context, state *store.Root, runID string, bin *os.File, b
 		data, err := store.ReadPinnedGeoData(home, name)
 		if err != nil || store.SHA256Hex(data) != digest {
 			return LaunchResult{}, errors.New("staged Mihomo home failed GeoData verification")
+		}
+	}
+	for _, digest := range bundle.Manifest.RuleSetDigests {
+		data, err := store.ReadPinnedRuleSet(home, digest)
+		if err != nil || store.SHA256Hex(data) != digest {
+			return LaunchResult{}, errors.New("staged Mihomo home failed ruleset verification")
 		}
 	}
 	cfg, err := state.OpenPinnedFileFD(path.Join("snapshots", bundle.Manifest.SnapshotID, "mihomo.yaml"))
@@ -219,13 +322,17 @@ func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.F
 	if digests == nil {
 		digests = map[string]string{}
 	}
+	var rsDigests map[string]string
+	if len(manifest.RuleSetDigests) > 0 {
+		rsDigests = maps.Clone(manifest.RuleSetDigests)
+	}
 	record := &CoreRuntimeState{
 		ProcessIdentity: platform.ProcessIdentity{
 			CoreIdentity: route.CoreIdentity{BootID: bootID, PID: pid, Starttime: start},
 			UID:          os.Geteuid(), ExeDev: uint64(binary.Dev), ExeIno: binary.Ino,
 		},
 		ExePath: bin.Name(), ControllerListen: manifest.ControllerListen,
-		LoadedGeoDataDigests: digests, StartedAt: time.Now().UTC(),
+		LoadedGeoDataDigests: digests, LoadedRuleSetDigests: rsDigests, StartedAt: time.Now().UTC(),
 	}
 	if err := state.WriteJSONAtomic(RuntimeFile, record); err != nil {
 		return result, err

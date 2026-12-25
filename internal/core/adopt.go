@@ -26,6 +26,7 @@ type CoreRuntimeState struct {
 	ExePath              string            `json:"exe_path"`
 	ControllerListen     string            `json:"controller_listen"`
 	LoadedGeoDataDigests map[string]string `json:"loaded_geodata_digests"`
+	LoadedRuleSetDigests map[string]string `json:"loaded_ruleset_digests,omitempty"`
 	StartedAt            time.Time         `json:"started_at"`
 }
 
