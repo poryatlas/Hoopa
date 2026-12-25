@@ -34,6 +34,9 @@ type routeView struct {
 	DesiredNode     string   `json:"desired_node"`
 	EffectiveNode   string   `json:"effective_node"`
 	LiveNode        *string  `json:"live_node"`
+	ResolvedNode    *string  `json:"resolved_node,omitempty"`
+	ResolvedChain   []string `json:"resolved_chain,omitempty"`
+	ResolvedDelayMS *int     `json:"resolved_delay_ms,omitempty"`
 	SelectionSynced bool     `json:"selection_synced"`
 	FallbackActive  bool     `json:"fallback_active"`
 }
@@ -47,6 +50,9 @@ type groupView struct {
 	SnapshotID      string   `json:"snapshot_id"`
 	Type            string   `json:"type"`
 	Now             *string  `json:"now"`
+	ResolvedNode    *string  `json:"resolved_node,omitempty"`
+	ResolvedChain   []string `json:"resolved_chain,omitempty"`
+	ResolvedDelayMS *int     `json:"resolved_delay_ms,omitempty"`
 	DesiredNode     string   `json:"desired_node"`
 	EffectiveNode   string   `json:"effective_node"`
 	SelectionSynced bool     `json:"selection_synced"`
@@ -206,13 +212,50 @@ func (view *routeViews) clearLive() {
 	for i := range view.groups {
 		if !view.groups[i].EmptyRejected {
 			view.groups[i].Now, view.groups[i].SelectionSynced = nil, false
+			view.groups[i].ResolvedNode, view.groups[i].ResolvedChain, view.groups[i].ResolvedDelayMS = nil, nil, nil
 		}
 	}
 	for i := range view.routes {
 		if !view.routes[i].EmptyRejected {
 			view.routes[i].LiveNode, view.routes[i].SelectionSynced = nil, false
+			view.routes[i].ResolvedNode, view.routes[i].ResolvedChain, view.routes[i].ResolvedDelayMS = nil, nil, nil
 		}
 	}
+}
+
+const maxGroupResolutionDepth = 4
+
+func isNestedManagedGroup(name string) bool {
+	return strings.HasPrefix(name, "hoopa-auto::") ||
+		strings.HasPrefix(name, "hoopa-pool::") ||
+		strings.HasPrefix(name, "hoopa-pool-auto::") ||
+		strings.HasPrefix(name, "hoopa-tier::")
+}
+
+func (s *Server) resolveLiveGroupChain(ctx context.Context, client *core.Client, initial string) (*string, []string) {
+	if !isNestedManagedGroup(initial) {
+		return nil, nil
+	}
+	chain := []string{initial}
+	visited := map[string]bool{initial: true}
+	current := initial
+	for range maxGroupResolutionDepth {
+		if !isNestedManagedGroup(current) {
+			break
+		}
+		reply, err := s.readGroup(ctx, client, current)
+		if err != nil || reply.Now == "" || visited[reply.Now] {
+			break
+		}
+		visited[reply.Now] = true
+		chain = append(chain, reply.Now)
+		current = reply.Now
+	}
+	if len(chain) <= 1 || isNestedManagedGroup(current) {
+		return nil, nil
+	}
+	leaf := current
+	return &leaf, chain
 }
 
 func (s *Server) readLiveSelections(ctx context.Context, view *routeViews, onlyRoute string) {
@@ -236,12 +279,22 @@ func (s *Server) readLiveSelections(ctx context.Context, view *routeViews, onlyR
 		if err != nil {
 			continue
 		}
-		group.Now = &reply.Now
-		group.SelectionSynced = !slices.Contains(taints, group.GroupName) && reply.Now == group.EffectiveNode
+		now := reply.Now
+		group.Now = &now
+		group.SelectionSynced = !slices.Contains(taints, group.GroupName) && now == group.EffectiveNode
+		resolvedNode, resolvedChain := s.resolveLiveGroupChain(ctx, client, now)
+		if resolvedNode != nil {
+			group.ResolvedNode = resolvedNode
+			group.ResolvedChain = resolvedChain
+			group.ResolvedDelayMS = s.cachedNodeDelay(view.runtime.CoreIdentity, group.SnapshotID, group.Generation, *resolvedNode)
+		}
 		index, _ := slices.BinarySearchFunc(view.routes, group.Route, func(r routeView, name string) int {
 			return strings.Compare(r.Name, name)
 		})
 		view.routes[index].LiveNode, view.routes[index].SelectionSynced = group.Now, group.SelectionSynced
+		view.routes[index].ResolvedNode = group.ResolvedNode
+		view.routes[index].ResolvedChain = group.ResolvedChain
+		view.routes[index].ResolvedDelayMS = group.ResolvedDelayMS
 	}
 }
 
@@ -353,6 +406,15 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	if group.AutoGroupName != "" {
 		payload["auto_group_name"] = group.AutoGroupName
+	}
+	if group.ResolvedNode != nil {
+		payload["resolved_node"] = *group.ResolvedNode
+	}
+	if len(group.ResolvedChain) != 0 {
+		payload["resolved_chain"] = group.ResolvedChain
+	}
+	if group.ResolvedDelayMS != nil {
+		payload["resolved_delay_ms"] = *group.ResolvedDelayMS
 	}
 	writeSuccess(w, payload)
 }

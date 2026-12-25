@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -150,29 +151,77 @@ func TestContractRegressionAutoGroupControlAPI(t *testing.T) {
 		gAuto.EffectiveNode != "hoopa-auto::auto" || gAuto.Now == nil || *gAuto.Now != "hoopa-auto::auto" || !gAuto.SelectionSynced {
 		t.Fatalf("unexpected auto group view: %+v", gAuto)
 	}
+	if gAuto.ResolvedNode == nil || *gAuto.ResolvedNode != "primary::HK-01" ||
+		!slices.Equal(gAuto.ResolvedChain, []string{"hoopa-auto::auto", "primary::HK-01"}) || gAuto.ResolvedDelayMS != nil {
+		t.Fatalf("expected resolved_node primary::HK-01 without delay, got %+v", gAuto)
+	}
 	gManual := byRoute["manual"]
-	if gManual.Strategy != "" || gManual.AutoGroupName != "" {
+	if gManual.Strategy != "" || gManual.AutoGroupName != "" ||
+		gManual.ResolvedNode != nil || len(gManual.ResolvedChain) != 0 || gManual.ResolvedDelayMS != nil {
 		t.Fatalf("unexpected manual group view: %+v", gManual)
 	}
 
-	// GET /v1/groups/auto/nodes includes strategy/auto_group_name while keeping candidates strictly real nodes.
+	// Seed a cached delay sample and verify resolved_delay_ms is surfaced without triggering a probe.
+	cachedDelay := 42
+	f.server.probeBudgetMu.Lock()
+	f.server.lastDelays = map[string]delaySample{"primary::HK-01": {delayMS: &cachedDelay, seq: 1}}
+	f.server.probeBudgetMu.Unlock()
+	rec = f.request(context.Background(), http.MethodGet, "/v1/groups", "", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/groups with cached delay failed: %d %s", rec.Code, rec.Body)
+	}
+	us1Must(t, json.Unmarshal(rec.Body.Bytes(), &groupsReply))
+	for _, g := range groupsReply.Data.Groups {
+		if g.Route == "auto" && (g.ResolvedDelayMS == nil || *g.ResolvedDelayMS != 42) {
+			t.Fatalf("expected resolved_delay_ms=42, got %+v", g)
+		}
+	}
+
+	// GET /v1/groups/auto/nodes includes strategy/auto_group_name and resolved_node while keeping candidates strictly real nodes.
 	rec = f.request(context.Background(), http.MethodGet, "/v1/groups/auto/nodes", "", true)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /v1/groups/auto/nodes failed: %d %s", rec.Code, rec.Body)
 	}
 	var nodesReply struct {
 		Data struct {
-			Strategy      string     `json:"strategy"`
-			AutoGroupName string     `json:"auto_group_name"`
-			Now           string     `json:"now"`
-			Candidates    []string   `json:"candidates"`
-			Nodes         []nodeView `json:"nodes"`
+			Strategy        string     `json:"strategy"`
+			AutoGroupName   string     `json:"auto_group_name"`
+			Now             string     `json:"now"`
+			ResolvedNode    string     `json:"resolved_node"`
+			ResolvedChain   []string   `json:"resolved_chain"`
+			ResolvedDelayMS *int       `json:"resolved_delay_ms"`
+			Candidates      []string   `json:"candidates"`
+			Nodes           []nodeView `json:"nodes"`
 		} `json:"data"`
 	}
 	us1Must(t, json.Unmarshal(rec.Body.Bytes(), &nodesReply))
 	if nodesReply.Data.Strategy != "url-test" || nodesReply.Data.AutoGroupName != "hoopa-auto::auto" ||
-		nodesReply.Data.Now != "hoopa-auto::auto" || len(nodesReply.Data.Nodes) != 3 {
+		nodesReply.Data.Now != "hoopa-auto::auto" || len(nodesReply.Data.Nodes) != 3 ||
+		nodesReply.Data.ResolvedNode != "primary::HK-01" ||
+		!slices.Equal(nodesReply.Data.ResolvedChain, []string{"hoopa-auto::auto", "primary::HK-01"}) ||
+		nodesReply.Data.ResolvedDelayMS == nil || *nodesReply.Data.ResolvedDelayMS != 42 {
 		t.Fatalf("unexpected auto nodes view: %+v", nodesReply.Data)
+	}
+
+	// Verify bounded multi-hop resolution and cycle termination.
+	nested := &Server{opts: Options{
+		getSelector: func(_ context.Context, _ *core.Client, name string) (core.Group, error) {
+			table := map[string]string{
+				"hoopa-auto::tiered":    "hoopa-tier::tiered::1",
+				"hoopa-tier::tiered::1": "primary::US-01",
+				"hoopa-pool::loop-a":    "hoopa-pool::loop-b",
+				"hoopa-pool::loop-b":    "hoopa-pool::loop-a",
+			}
+			return core.Group{Now: table[name]}, nil
+		},
+	}}
+	leaf, chain := nested.resolveLiveGroupChain(context.Background(), nil, "hoopa-auto::tiered")
+	if leaf == nil || *leaf != "primary::US-01" ||
+		!slices.Equal(chain, []string{"hoopa-auto::tiered", "hoopa-tier::tiered::1", "primary::US-01"}) {
+		t.Fatalf("multi-hop resolution failed: leaf=%v chain=%v", leaf, chain)
+	}
+	if loopLeaf, loopChain := nested.resolveLiveGroupChain(context.Background(), nil, "hoopa-pool::loop-a"); loopLeaf != nil || loopChain != nil {
+		t.Fatalf("cycle must fail closed with nil resolution: leaf=%v chain=%v", loopLeaf, loopChain)
 	}
 
 	// Manual override works, then "auto" alias switches back to hoopa-auto::auto.
