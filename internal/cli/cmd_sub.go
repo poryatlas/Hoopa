@@ -215,6 +215,16 @@ func subNamed(inv Invocation, mgr sub.Manager, op, name string) error {
 		if err != nil {
 			return err
 		}
+		if view.SkippedNodes > 0 {
+			if _, err := fmt.Fprintf(inv.Stdout, "Warning: skipped %d built-in non-remote pseudo-node(s)\n", view.SkippedNodes); err != nil {
+				return err
+			}
+		}
+		if view.RuleCount > 0 || view.SkippedRules > 0 {
+			if _, err := fmt.Fprintf(inv.Stdout, "Inline rules %d available (%d skipped)\n", view.RuleCount, view.SkippedRules); err != nil {
+				return err
+			}
+		}
 		for _, node := range view.Nodes {
 			if _, err := fmt.Fprintln(inv.Stdout, opsCell(node)); err != nil {
 				return err
@@ -240,7 +250,15 @@ func subCacheText(s sub.Summary) string {
 	if !s.HasValidCache {
 		return "no cached subscription is available"
 	}
-	return fmt.Sprintf("%d nodes, cached snapshot age %s", s.NodeCount, time.Duration(*s.CacheAgeSeconds)*time.Second)
+	parts := []string{fmt.Sprintf("%d nodes", s.NodeCount)}
+	if s.RuleCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d rules", s.RuleCount))
+	}
+	if s.SkippedNodes > 0 {
+		parts = append(parts, fmt.Sprintf("%d pseudo-nodes skipped", s.SkippedNodes))
+	}
+	parts = append(parts, fmt.Sprintf("cached snapshot age %s", time.Duration(*s.CacheAgeSeconds)*time.Second))
+	return strings.Join(parts, ", ")
 }
 
 func subSummaryText(s sub.Summary) string {
@@ -272,6 +290,9 @@ func subResultError(result sub.Summary, err error) *store.ErrorInfo {
 
 func subRefreshText(result sub.Summary) string {
 	text := subSummaryText(result)
+	if result.SkippedNodes > 0 {
+		text += fmt.Sprintf("\nWarning: skipped %d built-in non-remote pseudo-node(s)", result.SkippedNodes)
+	}
 	if result.UserinfoError != "" {
 		text += "\nQuota metadata warning: " + opsCell(store.RedactPrivateURLs(result.UserinfoError))
 		if result.Userinfo == nil {

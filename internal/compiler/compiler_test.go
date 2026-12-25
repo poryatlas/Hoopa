@@ -328,10 +328,29 @@ func TestUnitCompilerSubscriptionSanitization(t *testing.T) {
 			expectValidation(t, err, "")
 		})
 	}
-	for _, forbidden := range []string{"DIRECT", "reject", "Reject_Drop", "reject-drop", "pass", "compatible", "dns", "unknown"} {
+	for _, pseudo := range []string{"DIRECT", "reject", "Reject_Drop", "reject-drop", "pass", "compatible"} {
+		_, err := sub.Parse("sub-primary", []byte("proxies: [{name: valid, type: "+pseudo+"}]"))
+		expectValidation(t, err, "subscription must contain at least one remote proxy")
+	}
+	for _, forbidden := range []string{"dns", "unknown", "tailscale"} {
 		_, err := sub.Parse("sub-primary", []byte("proxies: [{name: valid, type: "+forbidden+"}]"))
 		expectValidation(t, err, "remote-proxy type")
 	}
+	mixed, err := sub.Parse("sub-primary", []byte(`proxies:
+  - {name: DIRECT, type: direct}
+  - {name: REJECT, type: REJECT-DROP}
+  - {name: PASS, type: pass}
+  - {name: COMPATIBLE, type: compatible}
+  - {name: HK-01, type: http, server: 127.0.0.1, port: 8080}
+`))
+	if err != nil || len(mixed.Nodes) != 1 || mixed.SkippedNodes != 4 || mixed.Nodes[0].Name != "sub-primary::HK-01" {
+		t.Fatalf("mixed pseudo and remote proxies failed: %+v, %v", mixed, err)
+	}
+	_, err = sub.Parse("sub-primary", []byte(`proxies:
+  - {name: LocalDirect, type: direct}
+  - {name: HK-01, type: http, server: 127.0.0.1, port: 8080, dialer-proxy: LocalDirect}
+`))
+	expectValidation(t, err, "must reference a proxy in the same subscription")
 	for _, raw := range []string{
 		"proxies: [{name: '', type: http}]",
 		"proxies: [{name: cOmPaTiBlE, type: http}]",
@@ -343,7 +362,7 @@ func TestUnitCompilerSubscriptionSanitization(t *testing.T) {
 		_, err := sub.Parse("sub-primary", []byte(raw))
 		expectValidation(t, err, "")
 	}
-	_, err := sub.Parse("hoopa-route", fixtureBytes(t, "sub-a.yaml"))
+	_, err = sub.Parse("hoopa-route", fixtureBytes(t, "sub-a.yaml"))
 	expectValidation(t, err, "reserved hoopa-")
 	source, err := sub.ParseSource(fixtureBytes(t, "sub-source-primary.yaml"))
 	if err != nil || !filepath.IsAbs(source.SourcePath) {

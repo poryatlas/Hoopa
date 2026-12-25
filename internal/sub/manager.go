@@ -75,16 +75,21 @@ func verifiedSummary(cache *store.Root, sourceType string, meta SubscriptionCach
 
 func checkedSummary(cache *store.Root, sourceType string, meta SubscriptionCacheMeta) (Summary, error) {
 	if meta.HasValidCache {
-		if _, err := loadPayload(cache, meta); err != nil {
+		if parsed, err := loadPayload(cache, meta); err != nil {
 			if errors.Is(err, store.ErrUnsafeDiagnosticInput) {
 				return Summary{}, err
 			}
 			meta.HasValidCache = false
 			meta.LastValidAt, meta.LastValidSHA256, meta.NodeCount = nil, "", 0
+			meta.SkippedNodes, meta.RuleCount, meta.SkippedRules = 0, 0, 0
 			if meta.LastError != "" {
 				meta.LastError += ". "
 			}
 			meta.LastError += err.Error()
+		} else {
+			meta.SkippedNodes = parsed.SkippedNodes
+			meta.RuleCount = len(parsed.Rules)
+			meta.SkippedRules = parsed.SkippedRules
 		}
 	}
 	return summary(sourceType, meta), nil
@@ -319,6 +324,11 @@ func (m Manager) Show(name string) (Details, error) {
 	parsed, err := loadPayload(cache, meta)
 	if err != nil {
 		return Details{}, err
+	}
+	if meta.HasValidCache {
+		meta.SkippedNodes = parsed.SkippedNodes
+		meta.RuleCount = len(parsed.Rules)
+		meta.SkippedRules = parsed.SkippedRules
 	}
 	details := Details{
 		Summary: summary(source.SourceType, meta), SourcePath: store.RedactPrivateURLs(source.SourcePath),
@@ -713,6 +723,9 @@ func refreshMeta(meta SubscriptionCacheMeta, attempt time.Time, resp route.HTTPR
 	meta.LastValidAt = &resp.FetchedAt
 	meta.LastValidSHA256 = parsed.SHA256
 	meta.NodeCount = len(parsed.Nodes)
+	meta.SkippedNodes = parsed.SkippedNodes
+	meta.RuleCount = len(parsed.Rules)
+	meta.SkippedRules = parsed.SkippedRules
 	meta.LastStatus = "ok"
 	meta.LastError = ""
 	meta.Userinfo, meta.UserinfoError = ParseSubscriptionUserinfo(resp.Header)

@@ -6,6 +6,8 @@ import (
 	"encoding/pem"
 	"fmt"
 	"maps"
+	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -14,8 +16,38 @@ import (
 )
 
 type Subscription struct {
-	SHA256 string
-	Nodes  []Node
+	SHA256       string
+	Nodes        []Node
+	SkippedNodes int
+	Rules        []SubRule
+	SkippedRules int
+}
+
+type SubRule struct {
+	MatchType string
+	Value     string
+	Action    string
+	NoResolve bool
+}
+
+// MihomoRule renders a sanitized inline subscription rule using a
+// compiler-owned target for proxy actions.
+func (r SubRule) MihomoRule(target string) string {
+	resolved := target
+	switch r.Action {
+	case "direct":
+		resolved = "DIRECT"
+	case "reject":
+		resolved = "REJECT"
+	}
+	if r.MatchType == "MATCH" {
+		return "MATCH," + resolved
+	}
+	rule := r.MatchType + "," + r.Value + "," + resolved
+	if r.NoResolve {
+		rule += ",no-resolve"
+	}
+	return rule
 }
 
 type Node struct {
@@ -67,6 +99,7 @@ func Parse(name string, data []byte) (Subscription, error) {
 	nodes := make([]Node, 0, len(proxies.Content))
 	rawToSafe := make(map[string]string, len(proxies.Content))
 	usedNames := make(map[string]int, len(proxies.Content))
+	skippedNodes := 0
 	// A budget bounds expansion of repeated aliases in imported payloads.
 	budget := expansionBudget{nodes: min(len(data)*16+4096, maxExpandedNodes), bytes: maxExpandedBytes}
 	for _, raw := range proxies.Content {
@@ -76,6 +109,11 @@ func Parse(name string, data []byte) (Subscription, error) {
 		}
 		if config.Kind != yaml.MappingNode {
 			return Subscription{}, invalidf("proxy at line %d must be a mapping", raw.Line)
+		}
+		nodeType := field(config, "type")
+		if isString(nodeType) && builtinPseudoProxyType(strings.ToLower(nodeType.Value)) {
+			skippedNodes++
+			continue
 		}
 		nodeName := field(config, "name")
 		if !isString(nodeName) || strings.TrimSpace(nodeName.Value) == "" {
@@ -91,7 +129,6 @@ func Parse(name string, data []byte) (Subscription, error) {
 		safe := store.RedactPrivateURLs(nodeName.Value)
 		rawToSafe[nodeName.Value] = safe
 		usedNames[safe]++
-		nodeType := field(config, "type")
 		if !isString(nodeType) || !remoteProxyType(strings.ToLower(nodeType.Value)) {
 			return Subscription{}, invalidf("proxy at line %d requires an allowed remote-proxy type", raw.Line)
 		}
@@ -100,6 +137,9 @@ func Parse(name string, data []byte) (Subscription, error) {
 			return Subscription{}, err
 		}
 		nodes = append(nodes, Node{Name: nodeName.Value, Config: config})
+	}
+	if len(nodes) == 0 {
+		return Subscription{}, invalidf("subscription must contain at least one remote proxy")
 	}
 	// Reserve the unambiguous names first and allocate collision suffixes in
 	// raw-name order so reordering the provider list preserves each label.
@@ -132,7 +172,17 @@ func Parse(name string, data []byte) (Subscription, error) {
 			node.DialerProxy = safe
 		}
 	}
-	return Subscription{SHA256: store.SHA256Hex(data), Nodes: nodes}, nil
+	rules, skippedRules, err := parseInlineRules(root, &budget)
+	if err != nil {
+		return Subscription{}, err
+	}
+	return Subscription{
+		SHA256:       store.SHA256Hex(data),
+		Nodes:        nodes,
+		SkippedNodes: skippedNodes,
+		Rules:        rules,
+		SkippedRules: skippedRules,
+	}, nil
 }
 
 func field(mapping *yaml.Node, name string) *yaml.Node {
@@ -148,6 +198,15 @@ func isString(n *yaml.Node) bool {
 	return n != nil && n.Kind == yaml.ScalarNode && n.ShortTag() == "!!str"
 }
 
+func builtinPseudoProxyType(name string) bool {
+	switch name {
+	case "direct", "reject", "reject-drop", "reject_drop", "pass", "compatible":
+		return true
+	default:
+		return false
+	}
+}
+
 func remoteProxyType(name string) bool {
 	switch name {
 	case "http", "socks5", "ss", "ssr", "vmess", "vless", "trojan", "snell",
@@ -156,6 +215,193 @@ func remoteProxyType(name string) bool {
 	default:
 		return false
 	}
+}
+
+var (
+	subHostnameLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	subDomainKeyword = regexp.MustCompile(`^[a-z0-9._-]{1,253}$`)
+	subGeoIPCode     = regexp.MustCompile(`^[A-Z][A-Z0-9_-]{0,62}$`)
+	subGeoSiteToken  = regexp.MustCompile(`^[a-z0-9][a-z0-9_!-]{0,127}$`)
+)
+
+func resolveRuleAlias(node *yaml.Node, budget *expansionBudget) (*yaml.Node, error) {
+	depth := 0
+	for node != nil && node.Kind == yaml.AliasNode {
+		budget.nodes--
+		depth++
+		if depth > 128 || budget.nodes < 0 {
+			return nil, invalidf("rules structure exceeds YAML expansion limits")
+		}
+		node = node.Alias
+	}
+	return node, nil
+}
+
+func parseInlineRules(root *yaml.Node, budget *expansionBudget) ([]SubRule, int, error) {
+	rulesNode := field(root, "rules")
+	if rulesNode == nil {
+		return nil, 0, nil
+	}
+	var err error
+	rulesNode, err = resolveRuleAlias(rulesNode, budget)
+	if err != nil {
+		return nil, 0, err
+	}
+	if rulesNode == nil || rulesNode.ShortTag() == "!!null" {
+		return nil, 0, nil
+	}
+	if rulesNode.Kind != yaml.SequenceNode || rulesNode.ShortTag() != "!!seq" {
+		return nil, 1, nil
+	}
+	rules := make([]SubRule, 0, len(rulesNode.Content))
+	skipped := 0
+	for _, raw := range rulesNode.Content {
+		budget.nodes--
+		if budget.nodes < 0 {
+			return nil, 0, invalidf("rules structure exceeds YAML expansion limits")
+		}
+		item, err := resolveRuleAlias(raw, budget)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !isString(item) {
+			skipped++
+			continue
+		}
+		if err := budget.countScalar(item.Value); err != nil {
+			return nil, 0, err
+		}
+		if rule, ok := parseSubRule(item.Value); ok {
+			rules = append(rules, rule)
+		} else {
+			skipped++
+		}
+	}
+	return rules, skipped, nil
+}
+
+func parseSubRule(raw string) (SubRule, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return SubRule{}, false
+	}
+	parts := strings.Split(trimmed, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	kind := strings.ToUpper(parts[0])
+	switch kind {
+	case "MATCH":
+		if len(parts) != 2 {
+			return SubRule{}, false
+		}
+		action, ok := normalizeSubRuleAction(parts[1])
+		if !ok {
+			return SubRule{}, false
+		}
+		return SubRule{MatchType: "MATCH", Action: action}, true
+	case "DOMAIN", "DOMAIN-SUFFIX":
+		if len(parts) != 3 {
+			return SubRule{}, false
+		}
+		value := strings.ToLower(strings.TrimSuffix(parts[1], "."))
+		if kind == "DOMAIN-SUFFIX" {
+			value = strings.TrimPrefix(value, ".")
+		}
+		if !validSubDomain(value) {
+			return SubRule{}, false
+		}
+		action, ok := normalizeSubRuleAction(parts[2])
+		if !ok {
+			return SubRule{}, false
+		}
+		return SubRule{MatchType: kind, Value: value, Action: action}, true
+	case "DOMAIN-KEYWORD":
+		if len(parts) != 3 {
+			return SubRule{}, false
+		}
+		value := strings.ToLower(parts[1])
+		if !subDomainKeyword.MatchString(value) {
+			return SubRule{}, false
+		}
+		action, ok := normalizeSubRuleAction(parts[2])
+		if !ok {
+			return SubRule{}, false
+		}
+		return SubRule{MatchType: kind, Value: value, Action: action}, true
+	case "GEOSITE":
+		if len(parts) != 3 {
+			return SubRule{}, false
+		}
+		value := strings.ToLower(parts[1])
+		if !subGeoSiteToken.MatchString(value) {
+			return SubRule{}, false
+		}
+		action, ok := normalizeSubRuleAction(parts[2])
+		if !ok {
+			return SubRule{}, false
+		}
+		return SubRule{MatchType: kind, Value: value, Action: action}, true
+	case "IP-CIDR", "IP-CIDR6":
+		if len(parts) != 3 && !(len(parts) == 4 && strings.EqualFold(parts[3], "no-resolve")) {
+			return SubRule{}, false
+		}
+		prefix, err := netip.ParsePrefix(parts[1])
+		if err != nil || prefix.Addr().Is4() != (kind == "IP-CIDR") || prefix.Addr().Is4In6() {
+			return SubRule{}, false
+		}
+		action, ok := normalizeSubRuleAction(parts[2])
+		if !ok {
+			return SubRule{}, false
+		}
+		return SubRule{MatchType: kind, Value: prefix.Masked().String(), Action: action, NoResolve: true}, true
+	case "GEOIP":
+		if len(parts) != 3 && !(len(parts) == 4 && strings.EqualFold(parts[3], "no-resolve")) {
+			return SubRule{}, false
+		}
+		value := strings.ToUpper(parts[1])
+		if !subGeoIPCode.MatchString(value) {
+			return SubRule{}, false
+		}
+		action, ok := normalizeSubRuleAction(parts[2])
+		if !ok {
+			return SubRule{}, false
+		}
+		return SubRule{MatchType: kind, Value: value, Action: action, NoResolve: true}, true
+	default:
+		return SubRule{}, false
+	}
+}
+
+func normalizeSubRuleAction(target string) (string, bool) {
+	if target == "" {
+		return "", false
+	}
+	switch strings.ToUpper(target) {
+	case "DIRECT":
+		return "direct", true
+	case "REJECT", "REJECT-DROP":
+		return "reject", true
+	case "PASS":
+		return "", false
+	default:
+		return "proxy", true
+	}
+}
+
+func validSubDomain(domain string) bool {
+	if domain == "" || len(domain) > 253 {
+		return false
+	}
+	if _, err := netip.ParseAddr(domain); err == nil {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if !subHostnameLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
 }
 
 func headerField(key string) bool {
