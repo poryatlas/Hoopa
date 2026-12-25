@@ -262,7 +262,7 @@ With `--offline`, usage, quota, health status, and event queries read the publis
 | Release | Focus |
 | --- | --- |
 | **[v0.3](docs/ROADMAP.md#v03--extensible-profiles-layered-diagnostics--userspace-tailscale)** | Generic launch profiles & `env.profiles`, layered `doctor`, and non-root userspace Tailscale egress + TTL-bounded Tailnet Gate via official `tailscaled`. |
-| **[v1.0](docs/ROADMAP.md#v10--cross-platform-support--smooth-migration)** | macOS & Windows parity, optional transfer-threshold alerts, and smooth import/migration from existing Mihomo setups. |
+| **[v1.0](docs/ROADMAP.md#v10--cross-platform-support--smooth-migration)** | macOS & Windows parity and smooth import/migration from existing Mihomo setups. |
 | **[Future](docs/ROADMAP.md#future--optional-pluggable-frontends)** | Optional thin frontends reusing the same Control API: `hoopa-ring.nvim`, standalone Go TUI, and lightweight Web console. |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for detailed deliverables and release exit criteria.

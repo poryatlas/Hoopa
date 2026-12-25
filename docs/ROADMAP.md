@@ -160,8 +160,6 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
   - Cross-platform process execution (`exec` on Unix; child-process stdio, cancellation, and exit-code passthrough on Windows) verified end-to-end.
   - Platform-appropriate local control transports (Unix socket / Windows named pipe alongside loopback auth HTTP) and optional OS service integration.
   - Cross-platform userspace Tailscale egress and Gate support.
-- **Optional Transfer-Threshold Alerts**:
-  - Lightweight configurable high-transfer threshold alerts built directly on existing `meter` and `notify` pipelines (without a heavy application-guardrail subsystem or redundant built-in OS schedulers).
 - **Smooth Mihomo Migration & Coexistence**:
   - Import workflow from raw Mihomo profiles and legacy shell setups (subscriptions, local whitelist/blacklist, GFWList, preferences) plus one-step rollback procedure.
 

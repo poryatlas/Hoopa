@@ -828,6 +828,7 @@ func (r *UsageResponse) readTrend(ctx context.Context, tx *sql.Tx, trend string,
 
 	type trendAccum struct {
 		up, down, proxied, direct, conns int64
+		minTS                            time.Time
 	}
 	byBucket := make(map[string]trendAccum)
 	for rows.Next() {
@@ -837,11 +838,13 @@ func (r *UsageResponse) readTrend(ctx context.Context, tx *sql.Tx, trend string,
 			return err
 		}
 		bucket := rawBucket
+		var bucketTS time.Time
 		if useHourlyTable {
 			ts, err := ParseTimestamp(rawBucket)
 			if err != nil {
 				return err
 			}
+			bucketTS = ts.UTC()
 			if trend == "daily" {
 				bucket = ts.In(cal.loc).Format("2006-01-02")
 			} else if cal.loc == nil || cal.loc == time.UTC {
@@ -849,8 +852,13 @@ func (r *UsageResponse) readTrend(ctx context.Context, tx *sql.Tx, trend string,
 			} else {
 				bucket = ts.In(cal.loc).Format("2006-01-02T15:00-07:00")
 			}
+		} else if parsedDay, err := time.Parse("2006-01-02", rawBucket); err == nil {
+			bucketTS = parsedDay.UTC()
 		}
 		acc := byBucket[bucket]
+		if !bucketTS.IsZero() && (acc.minTS.IsZero() || bucketTS.Before(acc.minTS)) {
+			acc.minTS = bucketTS
+		}
 		acc.up += up
 		acc.down += down
 		acc.conns += conns
@@ -872,7 +880,16 @@ func (r *UsageResponse) readTrend(ctx context.Context, tx *sql.Tx, trend string,
 	for k := range byBucket {
 		keys = append(keys, k)
 	}
-	slices.Sort(keys)
+	slices.SortFunc(keys, func(a, b string) int {
+		ta, tb := byBucket[a].minTS, byBucket[b].minTS
+		if !ta.IsZero() && !tb.IsZero() && !ta.Equal(tb) {
+			if ta.Before(tb) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
 	r.Trend = make([]UsageTrendPoint, 0, len(keys))
 	for _, k := range keys {
 		acc := byBucket[k]

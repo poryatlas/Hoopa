@@ -121,22 +121,26 @@ func parseDirectDialErrorLine(line string) (host, errMsg, ts string, ok bool) {
 		return "", "", "", false
 	}
 
-	lower := strings.ToLower(afterArrow)
-	errIdx := strings.Index(lower, "error:")
+	tail := strings.TrimSpace(afterArrow[len(destToken):])
+	if tail == "" {
+		return "", "", "", false
+	}
+	lowerTail := strings.ToLower(tail)
+	errIdx := strings.Index(lowerTail, "error:")
 	if errIdx >= 0 {
-		errMsg = strings.TrimSpace(afterArrow[errIdx+len("error:"):])
-	} else if !containsDirectFailureKeyword(lower) {
+		errMsg = strings.TrimSpace(tail[errIdx+len("error:"):])
+	} else if !containsDirectFailureKeyword(lowerTail) {
 		return "", "", "", false
 	} else {
-		errMsg = strings.TrimSpace(afterArrow[len(destToken):])
+		errMsg = tail
 	}
 	errMsg = strings.TrimRight(strings.TrimSpace(errMsg), "\"'")
 	if errMsg == "" {
 		return "", "", "", false
 	}
 	errMsg = store.Redact(errMsg)
-	if len(errMsg) > 160 {
-		errMsg = errMsg[:160]
+	if runes := []rune(errMsg); len(runes) > 160 {
+		errMsg = string(runes[:160])
 	}
 	ts = extractLogTimestamp(line)
 	return h, errMsg, ts, true
@@ -148,7 +152,6 @@ func containsDirectFailureKeyword(lower string) bool {
 		"context deadline exceeded",
 		"connection reset",
 		"unexpected eof",
-		"eof",
 		"connection refused",
 		"no route to host",
 		"network is unreachable",
@@ -158,6 +161,27 @@ func containsDirectFailureKeyword(lower string) bool {
 		if strings.Contains(lower, kw) {
 			return true
 		}
+	}
+	return containsStandaloneWord(lower, "eof")
+}
+
+func containsStandaloneWord(s, word string) bool {
+	isWordByte := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+	}
+	for off := 0; off < len(s); {
+		idx := strings.Index(s[off:], word)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(word)
+		leftOK := start == 0 || !isWordByte(s[start-1])
+		rightOK := end == len(s) || !isWordByte(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
 	}
 	return false
 }

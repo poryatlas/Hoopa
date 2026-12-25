@@ -74,6 +74,14 @@ func (a App) daemonCommand(inv Invocation, args []string) error {
 	}
 	if *withCore {
 		if inv.JSON {
+			var daemonObj map[string]any
+			if err := json.Unmarshal(data, &daemonObj); err == nil && daemonObj != nil {
+				daemonObj["core_preserved"] = false
+				return WriteSuccess(inv.Stdout, map[string]any{
+					"core":   coreData,
+					"daemon": daemonObj,
+				})
+			}
 			return WriteSuccess(inv.Stdout, map[string]any{
 				"core":   coreData,
 				"daemon": data,

@@ -249,7 +249,7 @@ func initLiveDB(ctx context.Context, db *sql.DB) (bool, error) {
 
 // ensurePoolScopeKinds widens legacy outage_state/incidents/events CHECK
 // constraints to allow scope_kind='pool' without losing any historical rows.
-func ensurePoolScopeKinds(ctx context.Context, db *sql.DB) (bool, error) {
+func ensurePoolScopeKinds(ctx context.Context, db *sql.DB) (migrated bool, retErr error) {
 	needs := func(table string) (bool, error) {
 		var ddl string
 		err := db.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&ddl)
@@ -276,7 +276,11 @@ func ensurePoolScopeKinds(ctx context.Context, db *sql.DB) (bool, error) {
 	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
 		return false, err
 	}
-	defer func() { _, _ = db.ExecContext(ctx, `PRAGMA foreign_keys = ON`) }()
+	defer func() {
+		if _, fkErr := db.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`); fkErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("re-enable foreign_keys: %w", fkErr))
+		}
+	}()
 
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -341,6 +345,17 @@ func ensurePoolScopeKinds(ctx context.Context, db *sql.DB) (bool, error) {
 		}
 	}
 	if needEvents {
+		var maxEventSeq int64
+		var hasSeqTable int
+		_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`).Scan(&hasSeqTable)
+		if hasSeqTable > 0 {
+			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'events'`).Scan(&maxEventSeq)
+		}
+		var maxTableSeq int64
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(event_seq), 0) FROM events`).Scan(&maxTableSeq)
+		if maxTableSeq > maxEventSeq {
+			maxEventSeq = maxTableSeq
+		}
 		for _, stmt := range []string{
 			`CREATE TABLE events_v2 (
 				event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -365,6 +380,14 @@ func ensurePoolScopeKinds(ctx context.Context, db *sql.DB) (bool, error) {
 		} {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				return false, fmt.Errorf("migrate events scope_kind: %w", err)
+			}
+		}
+		if maxEventSeq > 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM sqlite_sequence WHERE name = 'events'`); err != nil {
+				return false, fmt.Errorf("reset events sqlite_sequence: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO sqlite_sequence (name, seq) VALUES ('events', ?)`, maxEventSeq); err != nil {
+				return false, fmt.Errorf("restore events sqlite_sequence: %w", err)
 			}
 		}
 	}

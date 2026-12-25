@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -124,11 +125,25 @@ func (a App) coreLogs(inv Invocation, args []string) error {
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return commandUsage("Invalid core logs arguments", coreLogUsage)
 	}
+	var linesSet, levelSet, matchSet bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "lines":
+			linesSet = true
+		case "level":
+			levelSet = true
+		case "match":
+			matchSet = true
+		}
+	})
 	if *directErrors && *follow {
 		return commandUsage("Cannot combine --direct-errors with --follow", coreLogUsage)
 	}
+	if *directErrors && (levelSet || matchSet) {
+		return commandUsage("Cannot combine --direct-errors with --level or --match", coreLogUsage)
+	}
 	lineCount := *lines
-	if lineCount == 0 {
+	if !linesSet {
 		if *directErrors {
 			lineCount = core.DefaultDirectErrorLines
 		} else {

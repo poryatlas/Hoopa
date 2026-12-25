@@ -44,6 +44,11 @@ func TestUnitOpsServiceRenderSystemd(t *testing.T) {
 	if code := app.Run([]string{"--home", home, "service", "render", "systemd", "--listen", "0.0.0.0:19090"}); code == ExitOK {
 		t.Fatalf("expected non-loopback --listen to fail")
 	}
+
+	// systemdQuoteArg escapes $ as $$ and % as %%.
+	if got := systemdQuoteArg(`/opt/$foo/bar%baz`); got != `"/opt/$$foo/bar%%baz"` {
+		t.Fatalf("systemdQuoteArg mismatch: got %q", got)
+	}
 }
 
 func TestUnitOpsDaemonStopWithCoreAndCoreLogsFilter(t *testing.T) {
@@ -63,6 +68,8 @@ func TestUnitOpsDaemonStopWithCoreAndCoreLogsFilter(t *testing.T) {
 			t.Fatalf("gotQuery=%q out=%q", gotQuery, out)
 		}
 		f.run(ExitUsage, "", "core", "logs", "--level", "bogus")
+		f.run(ExitUsage, "", "core", "logs", "--lines", "0")
+		f.run(ExitUsage, "", "core", "logs", "--direct-errors", "--level", "warning")
 	})
 
 	t.Run("daemon_stop_with_core_stops_core_first", func(t *testing.T) {

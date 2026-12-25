@@ -661,7 +661,7 @@ func parseLogQuery(raw string) (logQuery, error) {
 		}
 	}
 	if out.mode == "direct_errors" {
-		if out.follow {
+		if out.follow || out.filter.MinLevel != "" || out.filter.Match != "" {
 			return logQuery{}, invalid
 		}
 		if !linesSet {

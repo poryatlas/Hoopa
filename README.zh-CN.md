@@ -245,7 +245,7 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
 | 版本 | 阶段重点 |
 | --- | --- |
 | **[v0.3](docs/ROADMAP.zh-CN.md#v03--通用扩展配置分层诊断与用户态-tailscale)** | 通用启动 Profile 与 `env.profiles`、分层 `doctor`，以及基于官方 `tailscaled` 的免 root 用户态 Tailscale 出站与限时 Gate。 |
-| **[v1.0](docs/ROADMAP.zh-CN.md#v10--跨平台完整体与平滑迁移)** | macOS & Windows 跨平台支持、可选高流量阈值告警以及从既有 Mihomo 配置的平滑导入与迁移。 |
+| **[v1.0](docs/ROADMAP.zh-CN.md#v10--跨平台完整体与平滑迁移)** | macOS & Windows 跨平台支持以及从既有 Mihomo 配置的平滑导入与迁移。 |
 | **[Future](docs/ROADMAP.zh-CN.md#future--按需扩展的可插拔前端)** | 复用同一本地 Control API 的可选薄前端：`hoopa-ring.nvim`、轻量独立 Go TUI 与轻量 Web 控制台。 |
 
 详细交付项与验收标准见 [docs/ROADMAP.zh-CN.md](docs/ROADMAP.zh-CN.md)。
