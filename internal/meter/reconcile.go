@@ -131,8 +131,9 @@ type connKey struct{ id, start string }
 
 type connectionCheckpoint struct {
 	ObservedConnection
-	bytes [2]int64
-	delta [2]int64
+	bytes       [2]int64
+	delta       [2]int64
+	newObserved bool
 }
 
 func checkedCounters(up, down uint64) ([2]int64, error) {
@@ -383,6 +384,8 @@ func attributeTick(coreDelta [2]int64, attributable [2]bool, current, previous m
 			}
 		} else if crossing {
 			conn.ObservedConnection = ObservedConnection{TrafficClass: "unattributed"}
+		} else if !rebaseline {
+			conn.newObserved = true
 		}
 		current[key] = conn
 	}
@@ -394,8 +397,12 @@ func attributeTick(coreDelta [2]int64, attributable [2]bool, current, previous m
 				conn.delta[dir] = 0
 			}
 		}
-		if conn.delta != [2]int64{} {
-			deltas = append(deltas, usageDelta{connection: conn.ObservedConnection, bytes: conn.delta})
+		var conns int64
+		if conn.newObserved {
+			conns = 1
+		}
+		if conn.delta != [2]int64{} || conns > 0 {
+			deltas = append(deltas, usageDelta{connection: conn.ObservedConnection, bytes: conn.delta, conns: conns})
 		}
 	}
 	ambiguous := crossing || skew[0] || skew[1]

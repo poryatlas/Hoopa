@@ -15,6 +15,7 @@ import (
 type usageDelta struct {
 	connection ObservedConnection
 	bytes      [2]int64
+	conns      int64
 	ambiguous  bool
 }
 
@@ -31,8 +32,8 @@ type tickAggregates struct {
 }
 
 type usageCounts struct {
-	upload, download int64
-	ambiguous        bool
+	upload, download, conns int64
+	ambiguous               bool
 }
 
 func (c usageCounts) add(other usageCounts) (usageCounts, error) {
@@ -47,7 +48,11 @@ func (c usageCounts) add(other usageCounts) (usageCounts, error) {
 	if _, err := AddInt64Checked(u, d); err != nil {
 		return usageCounts{}, err
 	}
-	return usageCounts{u, d, c.ambiguous || other.ambiguous}, nil
+	conns, err := AddInt64Checked(c.conns, other.conns)
+	if err != nil {
+		return usageCounts{}, err
+	}
+	return usageCounts{u, d, conns, c.ambiguous || other.ambiguous}, nil
 }
 
 type bucketPair struct{ key, registration string }
@@ -78,10 +83,10 @@ func RecordTickAggregatesTx(ctx context.Context, tx *sql.Tx, tick tickAggregates
 	var unattributed usageCounts
 	for _, delta := range tick.deltas {
 		c := delta.connection
-		counts := usageCounts{delta.bytes[0], delta.bytes[1], delta.ambiguous}
+		counts := usageCounts{delta.bytes[0], delta.bytes[1], delta.conns, delta.ambiguous}
 		keys := [...]string{"total", c.RouteName, c.SubscriptionName, c.ProcessName, c.Domain, c.NodeName}
 		for i, dimension := range dimensions {
-			if i != 0 && counts.upload == 0 && counts.download == 0 {
+			if i != 0 && counts.upload == 0 && counts.download == 0 && counts.conns == 0 {
 				continue
 			}
 			key := bucketKey{bucketPair{keys[i], c.RegistrationID}, c.TrafficClass}
@@ -97,16 +102,20 @@ func RecordTickAggregatesTx(ctx context.Context, tx *sql.Tx, tick tickAggregates
 				return err
 			}
 		}
+		if counts.upload == 0 && counts.download == 0 && !counts.ambiguous {
+			continue
+		}
+		byteCounts := usageCounts{upload: counts.upload, download: counts.download, ambiguous: counts.ambiguous}
 		switch {
 		case c.TrafficClass == "proxied" && c.RegistrationID != "":
-			total, err := registrations[c.RegistrationID].add(counts)
+			total, err := registrations[c.RegistrationID].add(byteCounts)
 			if err != nil {
 				return err
 			}
 			registrations[c.RegistrationID] = total
 		case c.TrafficClass != "direct":
 			var err error
-			unattributed, err = unattributed.add(counts)
+			unattributed, err = unattributed.add(byteCounts)
 			if err != nil {
 				return err
 			}
@@ -371,12 +380,14 @@ func (table bucketTable) write(ctx context.Context, tx *sql.Tx, incoming map[str
 	// Table and column names come from the two fixed bucket definitions.
 	stmt, err := tx.PrepareContext(ctx, fmt.Sprintf(`
 		INSERT INTO %[1]s (%[2]s, dimension, dim_key, traffic_class, registration_id,
-			upload_bytes, download_bytes, sampling_ambiguous) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			upload_bytes, download_bytes, conn_count, sampling_ambiguous) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (%[2]s, dimension, dim_key, traffic_class, registration_id) DO UPDATE SET
 			upload_bytes = %[1]s.upload_bytes + excluded.upload_bytes,
 			download_bytes = %[1]s.download_bytes + excluded.download_bytes,
+			conn_count = %[1]s.conn_count + excluded.conn_count,
 			sampling_ambiguous = %[1]s.sampling_ambiguous OR excluded.sampling_ambiguous
 		WHERE %[1]s.upload_bytes <= ? - %[1]s.download_bytes
+			AND %[1]s.conn_count <= ?
 	`, table.name, table.column))
 	if err != nil {
 		return err
@@ -388,7 +399,7 @@ func (table bucketTable) write(ctx context.Context, tx *sql.Tx, incoming map[str
 			return err
 		}
 		res, err := stmt.ExecContext(ctx, bucket, dimension, key.key, key.class, key.registration,
-			counts.upload, counts.download, counts.ambiguous, math.MaxInt64-volume)
+			counts.upload, counts.download, counts.conns, counts.ambiguous, math.MaxInt64-volume, math.MaxInt64-counts.conns)
 		if err != nil {
 			return err
 		}
@@ -429,7 +440,7 @@ func (table bucketTable) evictPair(ctx context.Context, tx *sql.Tx, dimension st
 		match += " AND " + table.column + " < ?"
 		args = append(args, table.end)
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT "+table.column+", upload_bytes, download_bytes, sampling_ambiguous"+match, args...)
+	rows, err := tx.QueryContext(ctx, "SELECT "+table.column+", upload_bytes, download_bytes, conn_count, sampling_ambiguous"+match, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -438,7 +449,7 @@ func (table bucketTable) evictPair(ctx context.Context, tx *sql.Tx, dimension st
 	for rows.Next() {
 		var bucket string
 		var counts usageCounts
-		if err := rows.Scan(&bucket, &counts.upload, &counts.download, &counts.ambiguous); err != nil {
+		if err := rows.Scan(&bucket, &counts.upload, &counts.download, &counts.conns, &counts.ambiguous); err != nil {
 			return nil, err
 		}
 		total, err := historical[bucket].add(counts)

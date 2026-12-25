@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
@@ -92,6 +93,26 @@ func parseUsageQuery(raw string) (meter.UsageQueryOptions, error) {
 				return invalid()
 			}
 			opts.Compare = value == "true"
+		case "tz":
+			switch value {
+			case "utc", "local":
+				opts.Timezone = value
+			default:
+				return invalid()
+			}
+		case "top":
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 1 || n > 10000 {
+				return invalid()
+			}
+			opts.Top = n
+		case "trend":
+			switch value {
+			case "hourly", "daily":
+				opts.Trend = value
+			default:
+				return invalid()
+			}
 		default:
 			return invalid()
 		}

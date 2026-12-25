@@ -325,9 +325,16 @@ func TestV2UnitStoreConfigValidationMatrix(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "reject_retention_hourly_above_30",
+			name: "accept_retention_hourly_93",
 			mutate: func(c *Config) {
-				c.Metering = &MeteringConfig{RetentionHourlyDays: intPtr(31)}
+				c.Metering = &MeteringConfig{RetentionHourlyDays: intPtr(93)}
+			},
+			wantErr: false,
+		},
+		{
+			name: "reject_retention_hourly_above_93",
+			mutate: func(c *Config) {
+				c.Metering = &MeteringConfig{RetentionHourlyDays: intPtr(94)}
 			},
 			wantErr: true,
 		},
