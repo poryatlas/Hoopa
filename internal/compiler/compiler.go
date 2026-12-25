@@ -60,7 +60,11 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err != nil {
 		return Candidate{}, err
 	}
-	subscriptions, subSources, err := loadSubscriptions(configRoot, cache, routes.Routes)
+	poolsFile, err := route.LoadPools(lock)
+	if err != nil {
+		return Candidate{}, err
+	}
+	subscriptions, subSources, err := loadSubscriptions(configRoot, cache, routes.Routes, poolsFile.Pools)
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -69,6 +73,9 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 		declared[name] = struct{}{}
 	}
 	if err := route.ValidateRoutes(routes.Routes, cfg, opts.DaemonListen, declared); err != nil {
+		return Candidate{}, err
+	}
+	if err := route.ValidatePools(poolsFile.Pools, routes.Routes, declared); err != nil {
 		return Candidate{}, err
 	}
 	if err := validatePortHandoffs(routes.Routes, opts.PriorRoutes); err != nil {
@@ -106,77 +113,172 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	slices.SortFunc(routes.Routes, func(a, b route.Route) int {
 		return strings.Compare(a.Name, b.Name)
 	})
+	routeNames := make(map[string]struct{}, len(routes.Routes))
+	for _, r := range routes.Routes {
+		routeNames[r.Name] = struct{}{}
+	}
+
 	var compiled topology
 	compiled.Rules = []string{"MATCH,DIRECT"}
 	compiled.Listeners = []listener{}
 	compiled.Groups = []selector{}
+
+	// Compile declared pools in topological order (leaves before composites).
+	poolTargets := make(map[string]string, len(poolsFile.Pools))
+	poolSnapshots := make(map[string]store.SnapshotPool, len(poolsFile.Pools))
+	if len(poolsFile.Pools) > 0 {
+		topoPools, err := route.TopologicalPools(poolsFile.Pools)
+		if err != nil {
+			return Candidate{}, err
+		}
+		for _, p := range topoPools {
+			sp, poolGroups, target, err := compilePool(p, cfg, subscriptions, poolSnapshots)
+			if err != nil {
+				return Candidate{}, err
+			}
+			poolSnapshots[p.Name] = sp
+			poolTargets[p.Name] = target
+			compiled.Groups = append(compiled.Groups, poolGroups...)
+		}
+		manifest.Pools = make([]store.SnapshotPool, 0, len(poolSnapshots))
+		for _, name := range slices.Sorted(maps.Keys(poolSnapshots)) {
+			manifest.Pools = append(manifest.Pools, poolSnapshots[name])
+		}
+	}
+
 	var subrules []yamlField
 	for _, r := range routes.Routes {
 		if r.Type == route.External {
 			continue
 		}
-		candidates, err := filterCandidates(r, subscriptions)
-		if err != nil {
-			return Candidate{}, err
-		}
-		empty := len(candidates) == 0
-		if empty && r.EffectiveEmptyPolicy() == "block" {
-			return Candidate{}, invalidf("route %q has no eligible proxy candidates", r.Name)
-		}
 		host := r.EffectiveListenHost(cfg)
-		strategy := r.EffectiveStrategy()
 		sr := store.SnapshotRoute{
 			Name: r.Name, Type: string(r.Type), ListenHost: host, ListenPort: r.ListenPort,
-			ProxyURL:  route.ListenProxyURL(host, r.ListenPort),
-			NoProxy:   route.MergeNoProxy(cfg.Env.DefaultNoProxy, r.NoProxy),
-			GroupName: "hoopa-route::" + r.Name, ListenerName: "hoopa-in::" + r.Name,
-			EmptyPolicy: r.EffectiveEmptyPolicy(), EmptyRejected: empty, Candidates: candidates,
-		}
-		if strategy != "select" {
-			sr.Strategy = strategy
-		}
-		target := sr.GroupName
-		if empty {
-			target = "REJECT"
-		} else if strategy == "select" {
-			compiled.Groups = append(compiled.Groups, selector{Name: target, Type: "select", Proxies: candidates})
-		} else {
-			sr.AutoGroupName = "hoopa-auto::" + r.Name
-			eff := r.EffectiveStrategyOptions(cfg)
-			lazy := eff.Lazy
-			autoGroup := selector{
-				Name:     sr.AutoGroupName,
-				Type:     strategy,
-				Proxies:  candidates,
-				URL:      eff.URL,
-				Interval: eff.Interval,
-				Timeout:  eff.Timeout,
-				Lazy:     &lazy,
-			}
-			if strategy == "url-test" {
-				tol := eff.Tolerance
-				autoGroup.Tolerance = &tol
-			}
-			outerProxies := make([]string, 0, len(candidates)+1)
-			outerProxies = append(outerProxies, sr.AutoGroupName)
-			outerProxies = append(outerProxies, candidates...)
-			compiled.Groups = append(compiled.Groups, autoGroup, selector{Name: target, Type: "select", Proxies: outerProxies})
+			ProxyURL:     route.ListenProxyURL(host, r.ListenPort),
+			NoProxy:      route.MergeNoProxy(cfg.Env.DefaultNoProxy, r.NoProxy),
+			ListenerName: "hoopa-in::" + r.Name,
+			EmptyPolicy:  r.EffectiveEmptyPolicy(),
+			Candidates:   []string{},
 		}
 		inbound := listener{Name: sr.ListenerName, Type: "mixed", Listen: host, Port: r.ListenPort, UDP: false}
-		if r.Type == route.Pinned {
-			inbound.Proxy = target
-		} else {
+
+		switch {
+		case r.IsPureDispatcher():
 			sr.SubruleName = "hoopa-subrule::" + r.Name
+			sr.RuleMode = "rules"
+			sr.DefaultTarget = r.DefaultTarget
 			inbound.Rule = sr.SubruleName
-			ruleMode := r.EffectiveRuleMode()
-			if ruleMode != "custom" {
-				sr.RuleMode = ruleMode
+			ordered, err := compileOrderedRules(routing, gfwlist, "", r.EffectiveDefaultTarget(), poolTargets, routeNames)
+			if err != nil {
+				return Candidate{}, err
 			}
-			var subRules []sub.SubRule
-			if src := r.EffectiveRuleSource(); src != "" {
-				subRules = subscriptions[src].Rules
+			subrules = append(subrules, yamlField{sr.SubruleName, renderCompiledRules(ordered)})
+
+		case r.Type == route.Pinned && r.HasTiers():
+			sr.GroupName = "hoopa-route::" + r.Name
+			tierGroups, tierNames, allCandidates, err := compilePinnedTiers(r, cfg, subscriptions)
+			if err != nil {
+				return Candidate{}, err
 			}
-			subrules = append(subrules, yamlField{sr.SubruleName, splitRules(ruleMode, routing, gfwlist, subRules, target)})
+			empty := len(tierNames) == 0
+			if empty && r.EffectiveEmptyPolicy() == "block" {
+				return Candidate{}, invalidf("route %q has no eligible proxy candidates across tiers", r.Name)
+			}
+			sr.EmptyRejected = empty
+			sr.Candidates = allCandidates
+			target := sr.GroupName
+			if empty {
+				target = "REJECT"
+			} else {
+				sr.Strategy = "fallback"
+				sr.AutoGroupName = "hoopa-auto::" + r.Name
+				sr.TierGroupNames = tierNames
+				eff := r.EffectiveStrategyOptions(cfg)
+				lazy := eff.Lazy
+				autoGroup := selector{
+					Name:     sr.AutoGroupName,
+					Type:     "fallback",
+					Proxies:  tierNames,
+					URL:      eff.URL,
+					Interval: eff.Interval,
+					Timeout:  eff.Timeout,
+					Lazy:     &lazy,
+				}
+				outerProxies := make([]string, 0, len(allCandidates)+1)
+				outerProxies = append(outerProxies, sr.AutoGroupName)
+				outerProxies = append(outerProxies, allCandidates...)
+				compiled.Groups = append(compiled.Groups, tierGroups...)
+				compiled.Groups = append(compiled.Groups, autoGroup, selector{Name: target, Type: "select", Proxies: outerProxies})
+			}
+			inbound.Proxy = target
+
+		default:
+			candidates, err := filterCandidates(r, subscriptions)
+			if err != nil {
+				return Candidate{}, err
+			}
+			empty := len(candidates) == 0
+			if empty && r.EffectiveEmptyPolicy() == "block" {
+				return Candidate{}, invalidf("route %q has no eligible proxy candidates", r.Name)
+			}
+			strategy := r.EffectiveStrategy()
+			sr.GroupName = "hoopa-route::" + r.Name
+			sr.EmptyRejected = empty
+			sr.Candidates = candidates
+			if strategy != "select" {
+				sr.Strategy = strategy
+			}
+			target := sr.GroupName
+			if empty {
+				target = "REJECT"
+			} else if strategy == "select" {
+				compiled.Groups = append(compiled.Groups, selector{Name: target, Type: "select", Proxies: candidates})
+			} else {
+				sr.AutoGroupName = "hoopa-auto::" + r.Name
+				eff := r.EffectiveStrategyOptions(cfg)
+				lazy := eff.Lazy
+				autoGroup := selector{
+					Name:     sr.AutoGroupName,
+					Type:     strategy,
+					Proxies:  candidates,
+					URL:      eff.URL,
+					Interval: eff.Interval,
+					Timeout:  eff.Timeout,
+					Lazy:     &lazy,
+				}
+				if strategy == "url-test" {
+					tol := eff.Tolerance
+					autoGroup.Tolerance = &tol
+				}
+				outerProxies := make([]string, 0, len(candidates)+1)
+				outerProxies = append(outerProxies, sr.AutoGroupName)
+				outerProxies = append(outerProxies, candidates...)
+				compiled.Groups = append(compiled.Groups, autoGroup, selector{Name: target, Type: "select", Proxies: outerProxies})
+			}
+			if r.Type == route.Pinned {
+				inbound.Proxy = target
+			} else {
+				sr.SubruleName = "hoopa-subrule::" + r.Name
+				inbound.Rule = sr.SubruleName
+				ruleMode := r.EffectiveRuleMode()
+				if ruleMode != "custom" {
+					sr.RuleMode = ruleMode
+				}
+				if ruleMode == "rules" {
+					sr.DefaultTarget = r.DefaultTarget
+					ordered, err := compileOrderedRules(routing, gfwlist, target, r.EffectiveDefaultTarget(), poolTargets, routeNames)
+					if err != nil {
+						return Candidate{}, err
+					}
+					subrules = append(subrules, yamlField{sr.SubruleName, renderCompiledRules(ordered)})
+				} else {
+					var subRules []sub.SubRule
+					if src := r.EffectiveRuleSource(); src != "" {
+						subRules = subscriptions[src].Rules
+					}
+					subrules = append(subrules, yamlField{sr.SubruleName, splitRules(ruleMode, routing, gfwlist, subRules, target)})
+				}
+			}
 		}
 		compiled.Listeners = append(compiled.Listeners, inbound)
 		manifest.Routes = append(manifest.Routes, sr)
@@ -185,7 +287,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err != nil {
 		return Candidate{}, err
 	}
-	parsed, err := checkTopology(config, manifest.Routes)
+	parsed, err := checkTopologyWithPools(config, manifest.Routes, manifest.Pools)
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -246,6 +348,18 @@ func buildProvenance(manifest store.RuntimeSnapshot, subscriptions map[string]su
 		Subscriptions: subs,
 		Routes:        routes,
 	}
+	if len(manifest.Pools) > 0 {
+		pools := make([]store.ProvenancePool, 0, len(manifest.Pools))
+		for _, p := range manifest.Pools {
+			pools = append(pools, store.ProvenancePool{
+				Name:               p.Name,
+				Kind:               p.Kind,
+				EmptyRejected:      p.EmptyRejected,
+				EligibleCandidates: slices.Clone(p.Candidates),
+			})
+		}
+		prov.Pools = pools
+	}
 	norm, _, id, err := prov.Canonical()
 	if err != nil {
 		return store.PublicationProvenance{}, "", err
@@ -273,7 +387,7 @@ func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *stor
 		inputs[role+"/"+name] = store.SHA256Hex(data)
 		return nil
 	}
-	for _, name := range []string{"routing.yaml", "override.yaml"} {
+	for _, name := range []string{"routing.yaml", "override.yaml", store.PoolsFile} {
 		if err := record(lock.Root(), "config", name); err != nil {
 			return "", err
 		}
@@ -298,33 +412,185 @@ func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *stor
 	return store.SHA256Hex(data), nil
 }
 
-func loadSubscriptions(config, cache *store.Root, routes []route.Route) (map[string]sub.Subscription, map[string]sub.SubscriptionSource, error) {
+func loadSubscriptions(config, cache *store.Root, routes []route.Route, pools []route.Pool) (map[string]sub.Subscription, map[string]sub.SubscriptionSource, error) {
 	all := make(map[string]sub.Subscription)
 	sources := make(map[string]sub.SubscriptionSource)
+	loadOne := func(owner, name string) error {
+		if _, loaded := all[name]; loaded {
+			return nil
+		}
+		decl, err := sub.LoadSource(config, name)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return invalidf("%s references undeclared subscription %q", owner, name)
+			}
+			return err
+		}
+		cached, err := sub.LoadCached(cache, name)
+		if err != nil {
+			return err
+		}
+		all[name] = cached
+		sources[name] = decl
+		return nil
+	}
 	for _, r := range routes {
 		if err := r.Validate(); err != nil {
 			return nil, nil, err
 		}
-		for _, name := range r.Subscriptions {
-			if _, loaded := all[name]; loaded {
-				continue
-			}
-			decl, err := sub.LoadSource(config, name)
-			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
-					return nil, nil, invalidf("route %q references undeclared subscription %q", r.Name, name)
-				}
+		for _, name := range r.AllSubscriptions() {
+			if err := loadOne(fmt.Sprintf("route %q", r.Name), name); err != nil {
 				return nil, nil, err
 			}
-			cached, err := sub.LoadCached(cache, name)
-			if err != nil {
+		}
+	}
+	for _, p := range pools {
+		if err := p.Validate(); err != nil {
+			return nil, nil, err
+		}
+		for _, name := range p.Subscriptions {
+			if err := loadOne(fmt.Sprintf("pool %q", p.Name), name); err != nil {
 				return nil, nil, err
 			}
-			all[name] = cached
-			sources[name] = decl
 		}
 	}
 	return all, sources, nil
+}
+
+func compilePool(p route.Pool, cfg store.Config, subscriptions map[string]sub.Subscription, compiledPools map[string]store.SnapshotPool) (store.SnapshotPool, []selector, string, error) {
+	strategy := p.EffectiveStrategy()
+	sp := store.SnapshotPool{
+		Name:        p.Name,
+		Kind:        p.Kind(),
+		GroupName:   "hoopa-pool::" + p.Name,
+		EmptyPolicy: p.EffectiveEmptyPolicy(),
+		Members:     []string{},
+		Candidates:  []string{},
+	}
+	if strategy != "select" {
+		sp.Strategy = strategy
+	}
+	if p.IsComposite() {
+		sp.ChildPools = slices.Clone(p.Pools)
+		seenLeaf := make(map[string]struct{})
+		for _, childName := range p.Pools {
+			child, ok := compiledPools[childName]
+			if !ok {
+				return store.SnapshotPool{}, nil, "", invalidf("pool %q references uncompiled child pool %q", p.Name, childName)
+			}
+			if child.EmptyRejected {
+				continue
+			}
+			sp.Members = append(sp.Members, child.GroupName)
+			for _, leaf := range child.Candidates {
+				if _, seen := seenLeaf[leaf]; !seen {
+					seenLeaf[leaf] = struct{}{}
+					sp.Candidates = append(sp.Candidates, leaf)
+				}
+			}
+		}
+	} else {
+		candidates, err := filterSubscriptionCandidates(fmt.Sprintf("pool %q", p.Name), p.Subscriptions, p.Filter, subscriptions)
+		if err != nil {
+			return store.SnapshotPool{}, nil, "", err
+		}
+		sp.Members = slices.Clone(candidates)
+		sp.Candidates = candidates
+	}
+	empty := len(sp.Members) == 0
+	if empty && p.EffectiveEmptyPolicy() == "block" {
+		return store.SnapshotPool{}, nil, "", invalidf("pool %q has no eligible candidates", p.Name)
+	}
+	sp.EmptyRejected = empty
+	if empty {
+		return sp, nil, "REJECT", nil
+	}
+	if strategy == "select" {
+		return sp, []selector{{Name: sp.GroupName, Type: "select", Proxies: sp.Members}}, sp.GroupName, nil
+	}
+	sp.AutoGroupName = "hoopa-pool-auto::" + p.Name
+	eff := p.EffectiveStrategyOptions(cfg)
+	lazy := eff.Lazy
+	autoGroup := selector{
+		Name:     sp.AutoGroupName,
+		Type:     strategy,
+		Proxies:  sp.Members,
+		URL:      eff.URL,
+		Interval: eff.Interval,
+		Timeout:  eff.Timeout,
+		Lazy:     &lazy,
+	}
+	if strategy == "url-test" {
+		tol := eff.Tolerance
+		autoGroup.Tolerance = &tol
+	}
+	outerProxies := make([]string, 0, len(sp.Members)+1)
+	outerProxies = append(outerProxies, sp.AutoGroupName)
+	outerProxies = append(outerProxies, sp.Members...)
+	return sp, []selector{autoGroup, {Name: sp.GroupName, Type: "select", Proxies: outerProxies}}, sp.GroupName, nil
+}
+
+func compilePinnedTiers(r route.Route, cfg store.Config, subscriptions map[string]sub.Subscription) ([]selector, []string, []string, error) {
+	var groups []selector
+	var tierNames []string
+	var allCandidates []string
+	seenLeaf := make(map[string]struct{})
+	for i, tier := range r.Tiers {
+		owner := fmt.Sprintf("route %q tier %d", r.Name, i+1)
+		candidates, err := filterSubscriptionCandidates(owner, tier.Subscriptions, tier.Filter, subscriptions)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if len(candidates) == 0 {
+			continue
+		}
+		tierName := fmt.Sprintf("hoopa-tier::%s::%d", r.Name, i+1)
+		tierNames = append(tierNames, tierName)
+		tierStrategy := route.EffectiveTierStrategy(tier)
+		g := selector{Name: tierName, Type: tierStrategy, Proxies: candidates}
+		if tierStrategy == "url-test" || tierStrategy == "fallback" {
+			eff := route.EffectiveTierStrategyOptions(tier, cfg)
+			lazy := eff.Lazy
+			g.URL = eff.URL
+			g.Interval = eff.Interval
+			g.Timeout = eff.Timeout
+			g.Lazy = &lazy
+			if tierStrategy == "url-test" {
+				tol := eff.Tolerance
+				g.Tolerance = &tol
+			}
+		}
+		groups = append(groups, g)
+		for _, c := range candidates {
+			if _, ok := seenLeaf[c]; !ok {
+				seenLeaf[c] = struct{}{}
+				allCandidates = append(allCandidates, c)
+			}
+		}
+	}
+	return groups, tierNames, allCandidates, nil
+}
+
+func filterSubscriptionCandidates(owner string, subs []string, filter route.Filter, all map[string]sub.Subscription) ([]string, error) {
+	nodes := make(map[string]sub.Node)
+	ordered := []string{}
+	for _, name := range subs {
+		for _, node := range all[name].Nodes {
+			if _, seen := nodes[node.Name]; !seen {
+				ordered = append(ordered, node.Name)
+				nodes[node.Name] = node
+			}
+		}
+	}
+	candidates := (route.Route{Filter: filter}).FilterCandidates(ordered)
+	eligible := make(map[string]sub.Node, len(candidates))
+	for _, name := range candidates {
+		eligible[name] = nodes[name]
+	}
+	if err := checkDialerClosure(owner, candidates, eligible); err != nil {
+		return nil, err
+	}
+	return candidates, nil
 }
 
 func validatePortHandoffs(routes []route.Route, prior map[string]store.ActiveRouteState) error {
@@ -584,11 +850,21 @@ type topology struct {
 // ValidateTopology checks semantic references that Mihomo -t can silently
 // accept. Use it before validating any derived or retained bundle.
 func ValidateTopology(config []byte, routes []store.SnapshotRoute) error {
-	_, err := checkTopology(config, routes)
+	_, err := checkTopologyWithPools(config, routes, nil)
+	return err
+}
+
+// ValidateTopologyWithPools checks routes and internal outbound pools together.
+func ValidateTopologyWithPools(config []byte, routes []store.SnapshotRoute, pools []store.SnapshotPool) error {
+	_, err := checkTopologyWithPools(config, routes, pools)
 	return err
 }
 
 func checkTopology(config []byte, routes []store.SnapshotRoute) (topology, error) {
+	return checkTopologyWithPools(config, routes, nil)
+}
+
+func checkTopologyWithPools(config []byte, routes []store.SnapshotRoute, pools []store.SnapshotPool) (topology, error) {
 	var t topology
 	doc, err := store.ParseYAML(config)
 	if err != nil {
@@ -625,71 +901,184 @@ func checkTopology(config []byte, routes []store.SnapshotRoute) (topology, error
 		listeners[l.Name] = l
 	}
 
+	// Validate compiled pools first and collect valid pool target names.
+	poolGroupNames := make(map[string]struct{}, len(pools))
+	for _, p := range pools {
+		if !p.EmptyRejected {
+			poolGroupNames["hoopa-pool::"+p.Name] = struct{}{}
+		}
+	}
+	for _, p := range pools {
+		groupName := "hoopa-pool::" + p.Name
+		autoName := "hoopa-pool-auto::" + p.Name
+		if p.GroupName != groupName {
+			return t, invalidf("invalid pool group name for pool %q", p.Name)
+		}
+		group, exists := groups[groupName]
+		switch p.Strategy {
+		case "", "select", "url-test", "fallback":
+		default:
+			return t, invalidf("compiled topology has an invalid strategy for pool %q", p.Name)
+		}
+		validateMember := func(member string) bool {
+			if p.Kind == "composite" {
+				_, ok := poolGroupNames[member]
+				return ok && member != groupName
+			}
+			_, ok := proxies[member]
+			return ok
+		}
+		if p.EmptyRejected {
+			_, autoExists := groups[autoName]
+			if exists || autoExists || p.AutoGroupName != "" || p.EmptyPolicy != "reject" || len(p.Members) != 0 {
+				return t, invalidf("invalid empty-rejected selector for pool %q", p.Name)
+			}
+			continue
+		}
+		if p.Strategy == "url-test" || p.Strategy == "fallback" || p.AutoGroupName != "" {
+			if (p.Strategy != "url-test" && p.Strategy != "fallback") || p.AutoGroupName != autoName {
+				return t, invalidf("missing or invalid auto group declaration for pool %q", p.Name)
+			}
+			autoGroup, autoExists := groups[autoName]
+			if !autoExists || !validAutoSelector(autoGroup, p.Strategy, p.Members) {
+				return t, invalidf("missing or invalid compiled auto group for pool %q", p.Name)
+			}
+			for _, member := range autoGroup.Proxies {
+				if !validateMember(member) {
+					return t, invalidf("compiled auto group for pool %q has an invalid member", p.Name)
+				}
+			}
+			delete(groups, autoName)
+			expectedOuter := append([]string{autoName}, p.Members...)
+			if !exists || group.Type != "select" || !slices.Equal(group.Proxies, expectedOuter) ||
+				group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
+				return t, invalidf("missing or invalid compiled selector for pool %q", p.Name)
+			}
+			delete(groups, groupName)
+		} else {
+			if !exists || group.Type != "select" || len(group.Proxies) == 0 || !slices.Equal(group.Proxies, p.Members) ||
+				group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
+				return t, invalidf("missing or invalid compiled selector for pool %q", p.Name)
+			}
+			for _, member := range group.Proxies {
+				if !validateMember(member) {
+					return t, invalidf("compiled selector for pool %q has an invalid member", p.Name)
+				}
+			}
+			delete(groups, groupName)
+		}
+	}
+
 	ruleRouteCount := 0
 	for _, r := range routes {
-		groupName := "hoopa-route::" + r.Name
 		listenerName := "hoopa-in::" + r.Name
 		l, found := listeners[listenerName]
-		if !found || r.ListenerName != listenerName || r.GroupName != groupName ||
+		if !found || r.ListenerName != listenerName ||
 			l.Type != "mixed" || l.UDP || l.Listen != r.ListenHost || l.Port != r.ListenPort {
 			return t, invalidf("invalid compiled listener for route %q", r.Name)
 		}
 		delete(listeners, listenerName)
-		group, exists := groups[groupName]
+
+		pureDispatcher := route.Type(r.Type) == route.RuleRouted && r.RuleMode == "rules" && r.GroupName == ""
+		groupName := "hoopa-route::" + r.Name
 		autoName := "hoopa-auto::" + r.Name
 		target := groupName
-		switch r.Strategy {
-		case "", "select", "url-test", "fallback":
-		default:
-			return t, invalidf("compiled topology has an invalid strategy for route %q", r.Name)
-		}
-		if r.EmptyRejected {
-			_, autoExists := groups[autoName]
-			if exists || autoExists || r.AutoGroupName != "" || r.EmptyPolicy != "reject" || len(r.Candidates) != 0 {
-				return t, invalidf("invalid empty-rejected selector for route %q", r.Name)
+		if pureDispatcher {
+			if _, exists := groups[groupName]; exists {
+				return t, invalidf("pure-dispatcher route %q should not emit a selector", r.Name)
 			}
-			target = "REJECT"
-		} else if r.Strategy == "url-test" || r.Strategy == "fallback" || r.AutoGroupName != "" {
-			if (r.Strategy != "url-test" && r.Strategy != "fallback") || r.AutoGroupName != autoName {
-				return t, invalidf("missing or invalid auto group declaration for route %q", r.Name)
+			if _, exists := groups[autoName]; exists || r.AutoGroupName != "" || r.EmptyRejected || len(r.Candidates) != 0 {
+				return t, invalidf("invalid pure-dispatcher metadata for route %q", r.Name)
 			}
-			autoGroup, autoExists := groups[autoName]
-			if !autoExists || autoGroup.Type != r.Strategy || len(autoGroup.Proxies) == 0 ||
-				!slices.Equal(autoGroup.Proxies, r.Candidates) ||
-				store.ValidateProbeURL(autoGroup.URL) != nil ||
-				autoGroup.Interval < 15 || autoGroup.Interval > 86400 ||
-				autoGroup.Timeout < 500 || autoGroup.Timeout > 30000 ||
-				autoGroup.Lazy == nil ||
-				(r.Strategy == "url-test" && (autoGroup.Tolerance == nil || *autoGroup.Tolerance < 0 || *autoGroup.Tolerance > 5000)) ||
-				(r.Strategy == "fallback" && autoGroup.Tolerance != nil) {
-				return t, invalidf("missing or invalid compiled auto group for route %q", r.Name)
-			}
-			for _, name := range autoGroup.Proxies {
-				if _, ok := proxies[name]; !ok {
-					return t, invalidf("compiled auto group for route %q has a missing proxy", r.Name)
-				}
-			}
-			delete(groups, autoName)
-			expectedOuter := make([]string, 0, len(r.Candidates)+1)
-			expectedOuter = append(expectedOuter, autoName)
-			expectedOuter = append(expectedOuter, r.Candidates...)
-			if !exists || group.Type != "select" || !slices.Equal(group.Proxies, expectedOuter) ||
-				group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
-				return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
-			}
-			delete(groups, groupName)
+			target = ""
 		} else {
-			if !exists || group.Type != "select" || len(group.Proxies) == 0 || !slices.Equal(group.Proxies, r.Candidates) ||
-				group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
-				return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
+			if r.GroupName != groupName {
+				return t, invalidf("invalid compiled group name for route %q", r.Name)
 			}
-			for _, name := range group.Proxies {
-				if _, ok := proxies[name]; !ok {
-					return t, invalidf("compiled selector for route %q has a missing proxy", r.Name)
+			group, exists := groups[groupName]
+			switch r.Strategy {
+			case "", "select", "url-test", "fallback":
+			default:
+				return t, invalidf("compiled topology has an invalid strategy for route %q", r.Name)
+			}
+			if r.EmptyRejected {
+				_, autoExists := groups[autoName]
+				if exists || autoExists || r.AutoGroupName != "" || len(r.TierGroupNames) != 0 || r.EmptyPolicy != "reject" || len(r.Candidates) != 0 {
+					return t, invalidf("invalid empty-rejected selector for route %q", r.Name)
 				}
+				target = "REJECT"
+			} else if len(r.TierGroupNames) > 0 {
+				if route.Type(r.Type) != route.Pinned || r.Strategy != "fallback" || r.AutoGroupName != autoName {
+					return t, invalidf("invalid tiered pinned route declaration for route %q", r.Name)
+				}
+				for _, tierName := range r.TierGroupNames {
+					tierGroup, ok := groups[tierName]
+					if !ok || len(tierGroup.Proxies) == 0 {
+						return t, invalidf("missing compiled tier group %q for route %q", tierName, r.Name)
+					}
+					switch tierGroup.Type {
+					case "select":
+					case "url-test", "fallback":
+						if !validAutoSelector(tierGroup, tierGroup.Type, tierGroup.Proxies) {
+							return t, invalidf("invalid compiled tier group %q for route %q", tierName, r.Name)
+						}
+					default:
+						return t, invalidf("invalid tier strategy for %q", tierName)
+					}
+					for _, name := range tierGroup.Proxies {
+						if _, ok := proxies[name]; !ok {
+							return t, invalidf("compiled tier group %q has a missing proxy", tierName)
+						}
+					}
+					delete(groups, tierName)
+				}
+				autoGroup, autoExists := groups[autoName]
+				if !autoExists || !validAutoSelector(autoGroup, "fallback", r.TierGroupNames) {
+					return t, invalidf("missing or invalid compiled tier fallback group for route %q", r.Name)
+				}
+				delete(groups, autoName)
+				expectedOuter := append([]string{autoName}, r.Candidates...)
+				if !exists || group.Type != "select" || !slices.Equal(group.Proxies, expectedOuter) ||
+					group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
+					return t, invalidf("missing or invalid compiled selector for tiered route %q", r.Name)
+				}
+				delete(groups, groupName)
+			} else if r.Strategy == "url-test" || r.Strategy == "fallback" || r.AutoGroupName != "" {
+				if (r.Strategy != "url-test" && r.Strategy != "fallback") || r.AutoGroupName != autoName {
+					return t, invalidf("missing or invalid auto group declaration for route %q", r.Name)
+				}
+				autoGroup, autoExists := groups[autoName]
+				if !autoExists || !validAutoSelector(autoGroup, r.Strategy, r.Candidates) {
+					return t, invalidf("missing or invalid compiled auto group for route %q", r.Name)
+				}
+				for _, name := range autoGroup.Proxies {
+					if _, ok := proxies[name]; !ok {
+						return t, invalidf("compiled auto group for route %q has a missing proxy", r.Name)
+					}
+				}
+				delete(groups, autoName)
+				expectedOuter := make([]string, 0, len(r.Candidates)+1)
+				expectedOuter = append(expectedOuter, autoName)
+				expectedOuter = append(expectedOuter, r.Candidates...)
+				if !exists || group.Type != "select" || !slices.Equal(group.Proxies, expectedOuter) ||
+					group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
+					return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
+				}
+				delete(groups, groupName)
+			} else {
+				if !exists || group.Type != "select" || len(group.Proxies) == 0 || !slices.Equal(group.Proxies, r.Candidates) ||
+					group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
+					return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
+				}
+				for _, name := range group.Proxies {
+					if _, ok := proxies[name]; !ok {
+						return t, invalidf("compiled selector for route %q has a missing proxy", r.Name)
+					}
+				}
+				delete(groups, groupName)
 			}
-			delete(groups, groupName)
 		}
+
 		switch route.Type(r.Type) {
 		case route.Pinned:
 			if l.Proxy != target || l.Rule != "" || r.SubruleName != "" || r.RuleMode != "" {
@@ -697,14 +1086,18 @@ func checkTopology(config []byte, routes []store.SnapshotRoute) (topology, error
 			}
 		case route.RuleRouted:
 			switch r.RuleMode {
-			case "", "custom", "hybrid", "subscription":
+			case "", "custom", "hybrid", "subscription", "rules":
 			default:
 				return t, invalidf("compiled topology has an invalid rule_mode for route %q", r.Name)
 			}
 			ruleRouteCount++
 			subruleName := "hoopa-subrule::" + r.Name
+			allowed := poolGroupNames
+			if r.RuleMode != "rules" {
+				allowed = nil
+			}
 			if l.Proxy != "" || l.Rule != subruleName || r.SubruleName != subruleName ||
-				!validSubRules(t.SubRules[subruleName], target) {
+				!validSubRulesWithPools(t.SubRules[subruleName], target, allowed) {
 				return t, invalidf("dangling or invalid compiled sub-rule for route %q", r.Name)
 			}
 		default:
@@ -720,12 +1113,38 @@ func checkTopology(config []byte, routes []store.SnapshotRoute) (topology, error
 	return t, nil
 }
 
+func validAutoSelector(g selector, strategy string, wantProxies []string) bool {
+	return g.Type == strategy && len(g.Proxies) > 0 &&
+		slices.Equal(g.Proxies, wantProxies) &&
+		store.ValidateProbeURL(g.URL) == nil &&
+		g.Interval >= 15 && g.Interval <= 86400 &&
+		g.Timeout >= 500 && g.Timeout <= 30000 &&
+		g.Lazy != nil &&
+		(strategy != "url-test" || (g.Tolerance != nil && *g.Tolerance >= 0 && *g.Tolerance <= 5000)) &&
+		(strategy != "fallback" || g.Tolerance == nil)
+}
+
 func validSubRules(rules []string, target string) bool {
+	return validSubRulesWithPools(rules, target, nil)
+}
+
+func validSubRulesWithPools(rules []string, target string, poolTargets map[string]struct{}) bool {
 	if len(rules) == 0 {
 		return false
 	}
+	validTarget := func(t string) bool {
+		if t == "DIRECT" || t == "REJECT" {
+			return true
+		}
+		if target != "" && t == target {
+			return true
+		}
+		_, ok := poolTargets[t]
+		return ok
+	}
 	last := rules[len(rules)-1]
-	if last != "MATCH,DIRECT" && last != "MATCH,REJECT" && last != "MATCH,"+target {
+	lastTarget, isMatch := strings.CutPrefix(last, "MATCH,")
+	if !isMatch || !validTarget(lastTarget) {
 		return false
 	}
 	for _, rule := range rules[:len(rules)-1] {
@@ -743,7 +1162,7 @@ func validSubRules(rules []string, target string) bool {
 			size = 4
 		}
 		if len(fields) != size || fields[1] == "" ||
-			(fields[2] != "DIRECT" && fields[2] != "REJECT" && fields[2] != target) ||
+			!validTarget(fields[2]) ||
 			(requireNoResolve && fields[3] != "no-resolve") {
 			return false
 		}
@@ -754,7 +1173,7 @@ func validSubRules(rules []string, target string) bool {
 // Validate runs the semantic and GeoData prechecks before dispatching the
 // FD-pinned binary. Both freshly compiled and verified LKG bundles use it.
 func Validate(ctx context.Context, scratch *store.Root, binFD *os.File, bundle store.SnapshotBundle, run core.ValidateExecFunc) error {
-	topo, err := checkTopology(bundle.YAML, bundle.Manifest.Routes)
+	topo, err := checkTopologyWithPools(bundle.YAML, bundle.Manifest.Routes, bundle.Manifest.Pools)
 	if err != nil {
 		return err
 	}
