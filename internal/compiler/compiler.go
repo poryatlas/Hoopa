@@ -894,6 +894,9 @@ func loadReferencedRuleSets(cache *store.Root, routing policy.RoutingPolicy) (Ru
 			if err != nil {
 				return out, nil, nil, err
 			}
+			if meta.Behavior != cfgRS.Behavior || meta.Format != cfgRS.Format {
+				return out, nil, nil, invalidf("cached ruleset %q (%s/%s) does not match configured (%s/%s); run hoopa policy ruleset refresh %s", name, meta.Behavior, meta.Format, cfgRS.Behavior, cfgRS.Format, name)
+			}
 			out.MRS[name] = cfgRS
 			if mrsDigests == nil {
 				mrsDigests = make(map[string]string)
@@ -902,9 +905,12 @@ func loadReferencedRuleSets(cache *store.Root, routing policy.RoutingPolicy) (Ru
 			mrsDigests[name] = meta.LastValidSHA256
 			mrsBlobs[meta.LastValidSHA256] = data
 		} else {
-			_, rules, err := policy.LoadCachedRuleSet(cache, name)
+			meta, rules, err := policy.LoadCachedRuleSet(cache, name)
 			if err != nil {
 				return out, nil, nil, err
+			}
+			if meta.Behavior != cfgRS.Behavior || meta.Format != cfgRS.Format {
+				return out, nil, nil, invalidf("cached ruleset %q (%s/%s) does not match configured (%s/%s); run hoopa policy ruleset refresh %s", name, meta.Behavior, meta.Format, cfgRS.Behavior, cfgRS.Format, name)
 			}
 			out.Inlined[name] = rules
 		}
@@ -1089,7 +1095,7 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 	}
 
 	// Enforce local-only pinned .mrs rule-providers (never remote HTTP providers).
-	allowedRuleProviders := make(map[string]struct{}, len(t.RuleProviders))
+	allowedRuleProviders := make(map[string]string, len(t.RuleProviders))
 	if len(t.RuleProviders) != len(rulesetDigests) {
 		return t, invalidf("compiled rule-providers count does not match pinned ruleset digests")
 	}
@@ -1107,7 +1113,7 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 			rp.Path != "./rulesets/"+wantDigest+".mrs" {
 			return t, invalidf("rule-provider %q violates local-only pinned .mrs policy", rpName)
 		}
-		allowedRuleProviders[rpName] = struct{}{}
+		allowedRuleProviders[rpName] = rp.Behavior
 	}
 
 	// Validate compiled pools first and collect valid pool target names.
@@ -1220,13 +1226,21 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 				if route.Type(r.Type) != route.Pinned || r.Strategy != "fallback" || r.AutoGroupName != autoName {
 					return t, invalidf("invalid tiered pinned route declaration for route %q", r.Name)
 				}
+				tierProxySet := make(map[string]struct{})
+				tierPrefix := "hoopa-tier::" + r.Name + "::"
 				for _, tierName := range r.TierGroupNames {
+					if !strings.HasPrefix(tierName, tierPrefix) {
+						return t, invalidf("unexpected tier group name %q for route %q", tierName, r.Name)
+					}
 					tierGroup, ok := groups[tierName]
 					if !ok || len(tierGroup.Proxies) == 0 {
 						return t, invalidf("missing compiled tier group %q for route %q", tierName, r.Name)
 					}
 					switch tierGroup.Type {
 					case "select":
+						if tierGroup.URL != "" || tierGroup.Interval != 0 || tierGroup.Tolerance != nil || tierGroup.Timeout != 0 || tierGroup.Lazy != nil {
+							return t, invalidf("invalid select tier options for %q", tierName)
+						}
 					case "url-test", "fallback":
 						if !validAutoSelector(tierGroup, tierGroup.Type, tierGroup.Proxies) {
 							return t, invalidf("invalid compiled tier group %q for route %q", tierName, r.Name)
@@ -1238,8 +1252,20 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 						if _, ok := proxies[name]; !ok {
 							return t, invalidf("compiled tier group %q has a missing proxy", tierName)
 						}
+						tierProxySet[name] = struct{}{}
 					}
 					delete(groups, tierName)
+				}
+				if len(r.Candidates) == 0 {
+					return t, invalidf("tiered route %q has no candidates", r.Name)
+				}
+				for _, candName := range r.Candidates {
+					if _, ok := proxies[candName]; !ok {
+						return t, invalidf("tiered route %q has a missing candidate proxy", r.Name)
+					}
+					if _, ok := tierProxySet[candName]; !ok {
+						return t, invalidf("tiered route %q candidate %q is not present in any tier", r.Name, candName)
+					}
 				}
 				autoGroup, autoExists := groups[autoName]
 				if !autoExists || !validAutoSelector(autoGroup, "fallback", r.TierGroupNames) {
@@ -1302,7 +1328,7 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 			ruleRouteCount++
 			subruleName := "hoopa-subrule::" + r.Name
 			allowed := poolGroupNames
-			if r.RuleMode != "rules" {
+			if r.RuleMode != "rules" || r.BreakerTripped {
 				allowed = nil
 			}
 			if l.Proxy != "" || l.Rule != subruleName || r.SubruleName != subruleName ||
@@ -1341,7 +1367,7 @@ func validSubRulesWithPools(rules []string, target string, poolTargets map[strin
 	return validSubRulesWithRuleSets(rules, target, poolTargets, nil)
 }
 
-func validSubRulesWithRuleSets(rules []string, target string, poolTargets, ruleProviders map[string]struct{}) bool {
+func validSubRulesWithRuleSets(rules []string, target string, poolTargets map[string]struct{}, ruleProviders map[string]string) bool {
 	if len(rules) == 0 {
 		return false
 	}
@@ -1366,10 +1392,18 @@ func validSubRulesWithRuleSets(rules []string, target string, poolTargets, ruleP
 		switch fields[0] {
 		case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "GEOSITE":
 		case "RULE-SET":
-			if len(fields) != 3 || !validTarget(fields[2]) {
+			if len(fields) < 3 || !validTarget(fields[2]) {
 				return false
 			}
-			if _, ok := ruleProviders[fields[1]]; !ok {
+			behavior, ok := ruleProviders[fields[1]]
+			if !ok {
+				return false
+			}
+			if behavior == "ipcidr" {
+				if len(fields) != 4 || fields[3] != "no-resolve" {
+					return false
+				}
+			} else if len(fields) != 3 {
 				return false
 			}
 			continue

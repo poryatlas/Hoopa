@@ -139,9 +139,10 @@ func ValidateConfigFDWithRuleSets(ctx context.Context, scratch *store.Root, binF
 	}
 	defer home.Close()
 	var rsDigests []string
+	var rulesetsCreated bool
 	defer func() {
 		resultErr = errors.Join(resultErr, home.SetDirMode(store.PrivateDirMode))
-		if len(rsDigests) > 0 {
+		if rulesetsCreated {
 			if rsDir, openErr := home.OpenDir("rulesets"); openErr == nil {
 				resultErr = errors.Join(resultErr, rsDir.SetDirMode(store.PrivateDirMode))
 				for _, digest := range rsDigests {
@@ -173,6 +174,7 @@ func ValidateConfigFDWithRuleSets(ctx context.Context, scratch *store.Root, binF
 		if err != nil {
 			return err
 		}
+		rulesetsCreated = true
 		for digest, data := range rulesets {
 			if !store.IsSHA256(digest) || store.SHA256Hex(data) != digest {
 				rsDir.Close()

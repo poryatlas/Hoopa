@@ -531,7 +531,16 @@ func (c Config) validateV2() error {
 		}
 		for scope, b := range g.LocalMonthlyBudgets {
 			kind, name, ok := strings.Cut(scope, ":")
-			if !ok || (kind != "sub" && kind != "route" && kind != "pool") || ValidateRouteName(name) != nil {
+			validName := false
+			if ok {
+				switch kind {
+				case "sub":
+					validName = logicalName.MatchString(name) && !strings.HasPrefix(name, "hoopa-")
+				case "route", "pool":
+					validName = ValidateRouteName(name) == nil
+				}
+			}
+			if !validName {
 				return invalidf("metering.guardrails.local_monthly_budgets key %q must be sub:<name>, route:<name>, or pool:<name>", scope)
 			}
 			if b.LimitBytes <= 0 {

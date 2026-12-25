@@ -85,7 +85,16 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 	if cache != nil {
 		defer cache.Close()
 	}
-	candidate, err := Compile(lock, cache, Options{DaemonListen: daemonListen, PriorRoutes: current.Routes, Secret: secret})
+	activeBreakers, err := store.ActiveBreakerSet(state, time.Now().UTC())
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	candidate, err := Compile(lock, cache, Options{
+		DaemonListen:   daemonListen,
+		PriorRoutes:    current.Routes,
+		Secret:         secret,
+		ActiveBreakers: activeBreakers,
+	})
 	if err != nil {
 		return DryRunResult{}, err
 	}
@@ -224,7 +233,7 @@ func diffConfigFor(config []byte) (diffConfig, error) {
 	}
 	// Remaining top-level settings are the scalar override fields. The
 	// effective log level has its own projection even when overridden.
-	for _, key := range []string{"mixed-port", "allow-lan", "mode", "external-controller", "secret", "profile", "proxy-groups", "listeners", "rules"} {
+	for _, key := range []string{"mixed-port", "allow-lan", "mode", "external-controller", "secret", "profile", "proxy-groups", "listeners", "rules", "rule-providers"} {
 		delete(out.Extra, key)
 	}
 	return out, nil
@@ -253,6 +262,21 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 	}
 	oldGroups := selectorByName(oldConfig.ProxyGroups)
 	newGroups := selectorByName(newConfig.ProxyGroups)
+	if prior.Manifest.SnapshotID != "" {
+		poolsChanged := !reflect.DeepEqual(prior.Manifest.Pools, candidate.Manifest.Pools)
+		if !poolsChanged {
+			for _, p := range candidate.Manifest.Pools {
+				if p.AutoGroupName != "" && !autoGroupOptionsEqual(oldGroups[p.AutoGroupName], newGroups[p.AutoGroupName]) {
+					poolsChanged = true
+					break
+				}
+			}
+		}
+		if poolsChanged {
+			diff.GlobalChanges = append(diff.GlobalChanges, "pools")
+			slices.Sort(diff.GlobalChanges)
+		}
+	}
 	for _, r := range prior.Manifest.Routes {
 		oldRoutes[r.Name] = r
 	}
@@ -265,9 +289,19 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 		delete(oldRoutes, r.Name)
 		strategyOptsChanged := old.AutoGroupName != "" && r.AutoGroupName != "" &&
 			!autoGroupOptionsEqual(oldGroups[old.AutoGroupName], newGroups[r.AutoGroupName])
+		if !strategyOptsChanged && slices.Equal(old.TierGroupNames, r.TierGroupNames) {
+			for _, tn := range r.TierGroupNames {
+				if !autoGroupOptionsEqual(oldGroups[tn], newGroups[tn]) || !slices.Equal(oldGroups[tn].Proxies, newGroups[tn].Proxies) {
+					strategyOptsChanged = true
+					break
+				}
+			}
+		}
 		fields := changedFields(
 			fieldChange{"auto_group_name", old.AutoGroupName != r.AutoGroupName},
+			fieldChange{"breaker_tripped", old.BreakerTripped != r.BreakerTripped},
 			fieldChange{"candidates", !slices.Equal(old.Candidates, r.Candidates)},
+			fieldChange{"default_target", old.DefaultTarget != r.DefaultTarget},
 			fieldChange{"empty_policy", old.EmptyPolicy != r.EmptyPolicy},
 			fieldChange{"empty_rejected", old.EmptyRejected != r.EmptyRejected},
 			fieldChange{"listen_host", old.ListenHost != r.ListenHost},
@@ -277,6 +311,7 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 			fieldChange{"rule_mode", old.RuleMode != r.RuleMode},
 			fieldChange{"strategy", old.Strategy != r.Strategy},
 			fieldChange{"strategy_options", strategyOptsChanged},
+			fieldChange{"tier_group_names", !slices.Equal(old.TierGroupNames, r.TierGroupNames)},
 			fieldChange{"type", old.Type != r.Type},
 		)
 		if len(fields) == 0 {

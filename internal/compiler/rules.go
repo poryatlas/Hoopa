@@ -186,12 +186,13 @@ func compileOrderedRules(p policy.RoutingPolicy, gfw policy.GFWListRules, rsInpu
 				rules = append(rules, CompiledRule{Source: "rules:gfwlist-proxy", MatchType: "DOMAIN-SUFFIX", Value: domain, Target: resolvedTarget})
 			}
 		case "ruleset":
-			if _, isMRS := rsInput.MRS[entry.Value]; isMRS {
+			if cfgRS, isMRS := rsInput.MRS[entry.Value]; isMRS {
 				rules = append(rules, CompiledRule{
 					Source:    "ruleset-mrs:" + entry.Value,
 					MatchType: "RULE-SET",
 					Value:     "hoopa-rs::" + entry.Value,
 					Target:    resolvedTarget,
+					NoResolve: cfgRS.Behavior == "ipcidr",
 				})
 				continue
 			}

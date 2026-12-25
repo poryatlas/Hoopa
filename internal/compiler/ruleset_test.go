@@ -164,12 +164,54 @@ gfwlist:
 		t.Fatalf("remote HTTP rule-provider MUST be rejected")
 	}
 
-	// Offline policy test honestly reports uninspected binary .mrs ruleset!
+	// Phase B ipcidr .mrs MUST emit ,no-resolve to avoid host DNS leaks.
+	ipMRSPath := filepath.Join(rsDir, "cn-ip.mrs")
+	if err := os.WriteFile(ipMRSPath, append([]byte{0x28, 0xb5, 0x2f, 0xfd}, []byte("mock-ipcidr-mrs")...), store.PrivateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.AddRuleSet(context.Background(), policy.RuleSetConfig{
+		Name: "cn-ip", Behavior: "ipcidr", Format: "mrs", SourceFile: ipMRSPath,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.AddOrderedRule(policy.PolicyRule{Type: "ruleset", Value: "cn-ip", Target: "DIRECT"}, 2); err != nil {
+		t.Fatal(err)
+	}
+	candIP := f.mustCompile()
+	var docIP struct {
+		SubRules map[string][]string `yaml:"sub-rules"`
+	}
+	if err := yaml.Unmarshal(candIP.YAML, &docIP); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(docIP.SubRules["hoopa-subrule::main"], "RULE-SET,hoopa-rs::cn-ip,DIRECT,no-resolve") {
+		t.Fatalf("expected ipcidr .mrs RULE-SET to emit ,no-resolve, got %v", docIP.SubRules["hoopa-subrule::main"])
+	}
+
+	// Offline policy test honestly reports uninspected binary .mrs rulesets!
 	resB, err := EvaluatePolicy(f.paths, "main", "api.openai.com")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resB.Source != "ruleset:ai" || !slices.Equal(resB.UninspectedRuleSets, []string{"ads-mrs"}) || !strings.Contains(resB.Note, "ads-mrs") {
+	if resB.Source != "ruleset:ai" || !slices.Equal(resB.UninspectedRuleSets, []string{"ads-mrs", "cn-ip"}) || !strings.Contains(resB.Note, "ads-mrs") {
 		t.Fatalf("expected honest uninspected .mrs disclosure, got %+v", resB)
+	}
+
+	// Behavior mismatch without refresh must fail closed during compile.
+	if _, err := mgr.UpdateRuleSet(context.Background(), "cn-ip", policy.RuleSetUpdateOptions{Behavior: "domain"}, false); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := f.paths.LockConfig(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	cache, err := store.OpenRootReadOnly(f.paths.CacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	if _, err := Compile(lock, cache, Options{Secret: DryRunSecret}); err == nil {
+		t.Fatalf("expected Compile to fail closed when cached ruleset behavior does not match config")
 	}
 }
