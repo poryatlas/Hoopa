@@ -199,6 +199,23 @@ func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file ro
 	if err := route.ValidateRoutes(file.Routes, cfg, listen, subscriptions); err != nil {
 		return err
 	}
+	poolsFile, err := route.LoadPools(lock)
+	if err != nil {
+		return err
+	}
+	if add {
+		if slices.ContainsFunc(poolsFile.Pools, func(p route.Pool) bool { return p.Name == name }) {
+			return fmt.Errorf("%w: route name %q collides with pool %q", store.ErrValidation, name, name)
+		}
+	}
+	if candidate.DefaultTarget != "" && candidate.DefaultTarget != "DIRECT" && candidate.DefaultTarget != "REJECT" && candidate.DefaultTarget != "PROXY" {
+		if !slices.ContainsFunc(poolsFile.Pools, func(p route.Pool) bool { return p.Name == candidate.DefaultTarget }) {
+			if slices.ContainsFunc(file.Routes, func(r route.Route) bool { return r.Name == candidate.DefaultTarget }) {
+				return fmt.Errorf("%w: route %q default_target cannot target route %q; declare an internal pool instead", store.ErrValidation, name, candidate.DefaultTarget)
+			}
+			return fmt.Errorf("%w: route %q default_target references undeclared pool %q", store.ErrValidation, name, candidate.DefaultTarget)
+		}
+	}
 	disk, err := openDiskRuntime(inv.Paths)
 	if err != nil {
 		return err
@@ -245,13 +262,21 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 	strategyTolerance := flags.String("strategy-tolerance", "", "url-test tolerance in milliseconds (0..5000)")
 	strategyTimeout := flags.String("strategy-timeout", "", "probe timeout in milliseconds (500..30000)")
 	strategyLazy := flags.String("strategy-lazy", "", "lazy probing (true|false)")
-	ruleModeFlag := flags.String("rule-mode", candidate.RuleMode, "custom, hybrid, or subscription (rule-routed only)")
+	ruleModeFlag := flags.String("rule-mode", candidate.RuleMode, "custom, hybrid, subscription, or rules (rule-routed only)")
 	ruleSourceFlag := flags.String("rule-source", candidate.RuleSource, "subscription providing inline rules")
-	var clearStrategyOpts, clearRuleSource bool
+	defaultTargetFlag := flags.String("default-target", candidate.DefaultTarget, "default target for rule_mode rules (DIRECT|REJECT|PROXY|<pool>)")
+	var clearStrategyOpts, clearRuleSource, clearDefaultTarget, clearTiers bool
 	if op == "update" {
 		flags.BoolVar(&clearStrategyOpts, "clear-strategy-options", false, "clear strategy_options")
 		flags.BoolVar(&clearRuleSource, "clear-rule-source", false, "clear rule_source")
+		flags.BoolVar(&clearDefaultTarget, "clear-default-target", false, "clear default_target")
+		flags.BoolVar(&clearTiers, "clear-tiers", false, "clear failover tiers")
 	}
+	var tierSpecs []string
+	flags.Func("tier", "failover tier spec (repeatable on pinned routes: sub1,sub2[;include=<re>][;exclude=<re>][;strategy=url-test|fallback|select])", func(spec string) error {
+		tierSpecs = append(tierSpecs, spec)
+		return nil
+	})
 
 	lists := []struct {
 		flag  string
@@ -260,7 +285,7 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 		items []string
 		wipe  bool
 	}{
-		{flag: "sub", dest: &candidate.Subscriptions},
+		{flag: "sub", clear: "clear-subs", dest: &candidate.Subscriptions},
 		{flag: "include", clear: "clear-include", dest: &candidate.Filter.Include},
 		{flag: "exclude", clear: "clear-exclude", dest: &candidate.Filter.Exclude},
 		{flag: "node", clear: "clear-nodes", dest: &candidate.Filter.Nodes},
@@ -371,13 +396,23 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 
 	hasRuleMode := flagPresent(flags, "rule-mode")
 	hasRuleSource := flagPresent(flags, "rule-source")
+	hasDefaultTarget := flagPresent(flags, "default-target")
 	if clearRuleSource && hasRuleSource {
 		return commandUsage("cannot combine --clear-rule-source with --rule-source", synopsis)
 	}
+	if clearDefaultTarget && hasDefaultTarget {
+		return commandUsage("cannot combine --clear-default-target with --default-target", synopsis)
+	}
+	if clearTiers && len(tierSpecs) > 0 {
+		return commandUsage("cannot combine --clear-tiers with --tier", synopsis)
+	}
 	if hasRuleMode {
 		candidate.RuleMode = *ruleModeFlag
-		if *ruleModeFlag == "custom" && !hasRuleSource {
+		if (*ruleModeFlag == "custom" || *ruleModeFlag == "rules") && !hasRuleSource {
 			candidate.RuleSource = ""
+		}
+		if *ruleModeFlag != "rules" && !hasDefaultTarget {
+			candidate.DefaultTarget = ""
 		}
 	}
 	if clearRuleSource {
@@ -386,7 +421,75 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 	if hasRuleSource {
 		candidate.RuleSource = *ruleSourceFlag
 	}
+	if clearDefaultTarget {
+		candidate.DefaultTarget = ""
+	}
+	if hasDefaultTarget {
+		switch strings.ToUpper(strings.TrimSpace(*defaultTargetFlag)) {
+		case "DIRECT", "REJECT", "PROXY":
+			candidate.DefaultTarget = strings.ToUpper(strings.TrimSpace(*defaultTargetFlag))
+		default:
+			candidate.DefaultTarget = strings.TrimSpace(*defaultTargetFlag)
+		}
+	}
+	if clearTiers {
+		candidate.Tiers = nil
+	}
+	if len(tierSpecs) > 0 {
+		tiers := make([]route.Tier, 0, len(tierSpecs))
+		for _, spec := range tierSpecs {
+			tier, err := parseTierSpec(spec)
+			if err != nil {
+				return err
+			}
+			tiers = append(tiers, tier)
+		}
+		candidate.Tiers = tiers
+	}
 	return nil
+}
+
+func parseTierSpec(spec string) (route.Tier, error) {
+	var tier route.Tier
+	for _, part := range strings.Split(spec, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		key, val, hasEq := strings.Cut(part, "=")
+		if !hasEq {
+			for _, sub := range strings.Split(part, ",") {
+				if s := strings.TrimSpace(sub); s != "" {
+					tier.Subscriptions = append(tier.Subscriptions, s)
+				}
+			}
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "sub", "subs", "subscriptions":
+			for _, sub := range strings.Split(val, ",") {
+				if s := strings.TrimSpace(sub); s != "" {
+					tier.Subscriptions = append(tier.Subscriptions, s)
+				}
+			}
+		case "name":
+			tier.Name = strings.TrimSpace(val)
+		case "include":
+			tier.Filter.Include = append(tier.Filter.Include, val)
+		case "exclude":
+			tier.Filter.Exclude = append(tier.Filter.Exclude, val)
+		case "node":
+			tier.Filter.Nodes = append(tier.Filter.Nodes, val)
+		case "strategy":
+			tier.Strategy = strings.TrimSpace(val)
+		default:
+			return route.Tier{}, fmt.Errorf("%w: unknown --tier attribute %q", store.ErrValidation, key)
+		}
+	}
+	if len(tier.Subscriptions) == 0 {
+		return route.Tier{}, fmt.Errorf("%w: --tier requires at least one subscription", store.ErrValidation)
+	}
+	return tier, nil
 }
 
 func declaredSubscriptions(config *store.Root, routes []route.Route) (map[string]struct{}, error) {
@@ -396,7 +499,7 @@ func declaredSubscriptions(config *store.Root, routes []route.Route) (map[string
 		if err := declared.Validate(); err != nil {
 			return nil, err
 		}
-		for _, name := range declared.Subscriptions {
+		for _, name := range declared.AllSubscriptions() {
 			if _, exists := found[name]; exists {
 				continue
 			}

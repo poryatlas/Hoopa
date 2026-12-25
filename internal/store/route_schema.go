@@ -12,12 +12,24 @@ type RouteDeclaration struct {
 	ListenPort      uint16                `yaml:"listen_port,omitempty" json:"listen_port,omitempty"`
 	Subscriptions   []string              `yaml:"subscriptions,omitempty" json:"subscriptions,omitempty"`
 	Filter          RouteFilter           `yaml:"filter,omitempty" json:"filter,omitzero"`
+	Tiers           []RouteTier           `yaml:"tiers,omitempty" json:"tiers,omitempty"`
 	EmptyPolicy     string                `yaml:"empty_policy,omitempty" json:"empty_policy,omitempty"`
 	Strategy        string                `yaml:"strategy,omitempty" json:"strategy,omitempty"`
 	StrategyOptions *RouteStrategyOptions `yaml:"strategy_options,omitempty" json:"strategy_options,omitempty"`
 	RuleMode        string                `yaml:"rule_mode,omitempty" json:"rule_mode,omitempty"`
 	RuleSource      string                `yaml:"rule_source,omitempty" json:"rule_source,omitempty"`
+	DefaultTarget   string                `yaml:"default_target,omitempty" json:"default_target,omitempty"`
 	NoProxy         []string              `yaml:"no_proxy,omitempty" json:"no_proxy,omitempty"`
+}
+
+// RouteTier defines one priority tier inside an isolated pinned route's
+// cross-subscription failover chain.
+type RouteTier struct {
+	Name            string                `yaml:"name,omitempty" json:"name,omitempty"`
+	Subscriptions   []string              `yaml:"subscriptions" json:"subscriptions"`
+	Filter          RouteFilter           `yaml:"filter,omitempty" json:"filter,omitzero"`
+	Strategy        string                `yaml:"strategy,omitempty" json:"strategy,omitempty"`
+	StrategyOptions *RouteStrategyOptions `yaml:"strategy_options,omitempty" json:"strategy_options,omitempty"`
 }
 
 type RouteStrategyOptions struct {

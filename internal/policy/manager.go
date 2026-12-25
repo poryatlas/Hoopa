@@ -75,6 +75,131 @@ func (m Manager) EditRule(list string, rule Rule, add bool) ([]Rule, error) {
 	return updated, nil
 }
 
+func (m Manager) ListOrderedRules() ([]PolicyRule, error) {
+	lock, err := m.Fetcher.Paths.LockConfig(false)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	routing, err := LoadRoutingPolicy(lock.Root())
+	if err != nil {
+		return nil, err
+	}
+	if routing.Rules == nil {
+		return []PolicyRule{}, nil
+	}
+	return slices.Clone(routing.Rules), nil
+}
+
+func (m Manager) AddOrderedRule(rule PolicyRule, at int) ([]PolicyRule, error) {
+	if err := rule.Normalize(); err != nil {
+		return nil, invalidf("invalid policy rule: %v", err)
+	}
+	lock, err := m.Fetcher.Paths.LockConfig(true)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	if err := ensureGlobalConfig(lock); err != nil {
+		return nil, err
+	}
+	if err := validateRuleTargetAgainstConfig(lock, rule.Target); err != nil {
+		return nil, err
+	}
+	routing, err := LoadRoutingPolicy(lock.Root())
+	if err != nil {
+		return nil, err
+	}
+	if slices.Contains(routing.Rules, rule) {
+		return slices.Clone(routing.Rules), nil
+	}
+	if at <= 0 || at > len(routing.Rules)+1 {
+		if at != 0 {
+			return nil, invalidf("position %d out of range 1..%d", at, len(routing.Rules)+1)
+		}
+		routing.Rules = append(routing.Rules, rule)
+	} else {
+		routing.Rules = slices.Insert(routing.Rules, at-1, rule)
+	}
+	if err := saveRoutingPolicy(lock.Root(), routing); err != nil {
+		return nil, err
+	}
+	return slices.Clone(routing.Rules), nil
+}
+
+func (m Manager) RemoveOrderedRule(index int) (PolicyRule, []PolicyRule, error) {
+	lock, err := m.Fetcher.Paths.LockConfig(true)
+	if err != nil {
+		return PolicyRule{}, nil, err
+	}
+	defer lock.Close()
+	routing, err := LoadRoutingPolicy(lock.Root())
+	if err != nil {
+		return PolicyRule{}, nil, err
+	}
+	if index < 1 || index > len(routing.Rules) {
+		return PolicyRule{}, nil, invalidf("rule index %d out of range 1..%d", index, len(routing.Rules))
+	}
+	removed := routing.Rules[index-1]
+	routing.Rules = slices.Delete(routing.Rules, index-1, index)
+	if err := saveRoutingPolicy(lock.Root(), routing); err != nil {
+		return PolicyRule{}, nil, err
+	}
+	return removed, slices.Clone(routing.Rules), nil
+}
+
+func (m Manager) MoveOrderedRule(from, to int) ([]PolicyRule, error) {
+	lock, err := m.Fetcher.Paths.LockConfig(true)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	routing, err := LoadRoutingPolicy(lock.Root())
+	if err != nil {
+		return nil, err
+	}
+	n := len(routing.Rules)
+	if from < 1 || from > n || to < 1 || to > n {
+		return nil, invalidf("rule indices (%d -> %d) out of range 1..%d", from, to, n)
+	}
+	if from == to {
+		return slices.Clone(routing.Rules), nil
+	}
+	item := routing.Rules[from-1]
+	routing.Rules = slices.Delete(routing.Rules, from-1, from)
+	routing.Rules = slices.Insert(routing.Rules, to-1, item)
+	if err := saveRoutingPolicy(lock.Root(), routing); err != nil {
+		return nil, err
+	}
+	return slices.Clone(routing.Rules), nil
+}
+
+func validateRuleTargetAgainstConfig(lock *store.ConfigLock, target string) error {
+	switch target {
+	case "DIRECT", "REJECT", "PROXY":
+		return nil
+	}
+	pools, err := route.LoadPools(lock)
+	if err != nil {
+		return err
+	}
+	for _, p := range pools.Pools {
+		if p.Name == target {
+			return nil
+		}
+	}
+	routes, err := route.LoadRoutes(lock)
+	if err != nil {
+		return err
+	}
+	for _, r := range routes.Routes {
+		if r.Name == target {
+			return invalidf("routing rules cannot target route %q; declare an internal pool instead", target)
+		}
+	}
+	return invalidf("routing rule target %q is not a declared pool", target)
+}
+
 func ensureGlobalConfig(lock *store.ConfigLock) error {
 	cfg, data, err := lock.LoadConfigBytes("")
 	if err != nil {

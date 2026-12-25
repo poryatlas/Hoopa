@@ -18,12 +18,21 @@ type RoutingPolicy struct {
 	Whitelist     []Rule        `yaml:"whitelist"`
 	Blacklist     []Rule        `yaml:"blacklist"`
 	Reject        []Rule        `yaml:"reject,omitempty"`
+	Rules         []PolicyRule  `yaml:"rules,omitempty"`
 	GFWList       GFWListConfig `yaml:"gfwlist"`
 }
 
 type Rule struct {
 	Type  string `yaml:"type"`
 	Value string `yaml:"value"`
+}
+
+// PolicyRule is one ordered rule entry used by rule-routed listeners with
+// rule_mode: rules. Target must be DIRECT, REJECT, PROXY, or a declared pool.
+type PolicyRule struct {
+	Type   string `yaml:"type" json:"type"`
+	Value  string `yaml:"value,omitempty" json:"value,omitempty"`
+	Target string `yaml:"target" json:"target"`
 }
 
 type GFWListConfig struct {
@@ -147,6 +156,11 @@ func ParseRoutingPolicy(data []byte) (RoutingPolicy, error) {
 			}
 		}
 	}
+	for i := range p.Rules {
+		if err := p.Rules[i].Normalize(); err != nil {
+			return RoutingPolicy{}, invalidf("invalid routing.yaml rules[%d]: %v", i, err)
+		}
+	}
 	return p, nil
 }
 
@@ -183,6 +197,37 @@ func (r *Rule) normalize() bool {
 		return geoSiteToken.MatchString(r.Value)
 	default:
 		return false
+	}
+}
+
+// Normalize validates and normalizes an ordered PolicyRule entry.
+func (r *PolicyRule) Normalize() error {
+	r.Type = strings.ToLower(strings.TrimSpace(r.Type))
+	r.Value = strings.TrimSpace(r.Value)
+	r.Target = strings.TrimSpace(r.Target)
+	switch strings.ToUpper(r.Target) {
+	case "DIRECT", "REJECT", "PROXY":
+		r.Target = strings.ToUpper(r.Target)
+	case "PASS", "COMPATIBLE":
+		return fmt.Errorf("reserved target %q is not allowed", r.Target)
+	default:
+		if err := store.ValidateRouteName(r.Target); err != nil {
+			return fmt.Errorf("target must be DIRECT, REJECT, PROXY, or a valid pool name")
+		}
+	}
+	switch r.Type {
+	case "whitelist", "reject", "blacklist", "gfwlist":
+		if r.Value != "" {
+			return fmt.Errorf("built-in set rule %q does not accept a value", r.Type)
+		}
+		return nil
+	default:
+		atomic := Rule{Type: r.Type, Value: r.Value}
+		if !atomic.normalize() {
+			return fmt.Errorf("invalid rule type %q or value %q", r.Type, r.Value)
+		}
+		r.Value = atomic.Value
+		return nil
 	}
 }
 

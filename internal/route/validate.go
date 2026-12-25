@@ -60,14 +60,16 @@ func ValidateNamespacedNode(node string) error {
 	return nil
 }
 
-// ValidateSelectionNode verifies that a persisted route selection targets
-// either a namespaced remote node or a managed auto group ("hoopa-auto::<route>").
+// ValidateSelectionNode verifies that a persisted route or pool selection targets
+// either a namespaced remote node or a managed auto/pool group.
 func ValidateSelectionNode(node string) error {
-	if routeName, ok := strings.CutPrefix(node, "hoopa-auto::"); ok {
-		if err := store.ValidateRouteName(routeName); err != nil {
-			return invalidf("node %q must reference a valid route auto group", node)
+	for _, prefix := range []string{"hoopa-auto::", "hoopa-pool::", "hoopa-pool-auto::"} {
+		if target, ok := strings.CutPrefix(node, prefix); ok {
+			if err := store.ValidateRouteName(target); err != nil {
+				return invalidf("node %q must reference a valid managed group", node)
+			}
+			return nil
 		}
-		return nil
 	}
 	return ValidateNamespacedNode(node)
 }
@@ -78,10 +80,10 @@ func (r Route) Validate() error {
 	}
 	switch r.Type {
 	case External:
-		if r.ListenHost != "" || r.ListenPort != 0 || len(r.Subscriptions) != 0 ||
+		if r.ListenHost != "" || r.ListenPort != 0 || len(r.Subscriptions) != 0 || len(r.Tiers) != 0 ||
 			len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 ||
 			r.EmptyPolicy != "" || r.Strategy != "" || r.StrategyOptions != nil ||
-			r.RuleMode != "" || r.RuleSource != "" {
+			r.RuleMode != "" || r.RuleSource != "" || r.DefaultTarget != "" {
 			return invalidf("external route %q has managed-only fields", r.Name)
 		}
 		return ValidateExternalURL(r.ProxyURL)
@@ -106,61 +108,65 @@ func (r Route) validateManaged() error {
 	default:
 		return invalidf("route %q empty_policy must be block or reject", r.Name)
 	}
-	if len(r.Subscriptions) == 0 {
-		return invalidf("route %q requires at least one subscription", r.Name)
-	}
-	for _, sub := range r.Subscriptions {
-		if !subscriptionName.MatchString(sub) || strings.HasPrefix(sub, "hoopa-") {
-			return invalidf("route %q has an invalid subscription name", r.Name)
+	if len(r.Tiers) > 0 {
+		if r.Type != Pinned {
+			return invalidf("route %q tiers are only supported on pinned routes", r.Name)
 		}
-	}
-	for _, patterns := range [][]string{r.Filter.Include, r.Filter.Exclude} {
-		for _, pattern := range patterns {
-			if _, err := regexp.Compile(pattern); err != nil {
-				return invalidf("route %q has an invalid filter regexp", r.Name)
+		if len(r.Tiers) > 8 {
+			return invalidf("route %q supports at most 8 failover tiers", r.Name)
+		}
+		if len(r.Subscriptions) != 0 || len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 {
+			return invalidf("route %q tiers cannot be combined with top-level subscriptions or filter", r.Name)
+		}
+		if r.Strategy != "" && r.Strategy != "fallback" {
+			return invalidf("tiered pinned route %q strategy must be omitted or fallback", r.Name)
+		}
+		if err := validateStrategy(fmt.Sprintf("route %q", r.Name), "fallback", r.StrategyOptions); err != nil {
+			return err
+		}
+		for i, tier := range r.Tiers {
+			owner := fmt.Sprintf("route %q tier %d", r.Name, i+1)
+			if len(tier.Subscriptions) == 0 {
+				return invalidf("%s requires at least one subscription", owner)
 			}
-		}
-	}
-	for _, node := range r.Filter.Nodes {
-		sub, raw, ok := strings.Cut(node, "::")
-		if !ok || strings.TrimSpace(raw) == "" || !slices.Contains(r.Subscriptions, sub) {
-			return invalidf("route %q filter.nodes requires <subscription>::<node> in a declared route subscription", r.Name)
-		}
-	}
-	strategy := r.EffectiveStrategy()
-	switch strategy {
-	case "select":
-		if r.StrategyOptions != nil {
-			return invalidf("route %q strategy_options is not allowed when strategy is select", r.Name)
-		}
-	case "url-test", "fallback":
-		if opts := r.StrategyOptions; opts != nil {
-			if opts.URL != "" {
-				if err := store.ValidateProbeURL(opts.URL); err != nil {
-					return invalidf("route %q strategy_options.url must be an HTTP or HTTPS URL without userinfo", r.Name)
+			for _, sub := range tier.Subscriptions {
+				if !subscriptionName.MatchString(sub) || strings.HasPrefix(sub, "hoopa-") {
+					return invalidf("%s has an invalid subscription name", owner)
 				}
 			}
-			if opts.Interval != nil && (*opts.Interval < 15 || *opts.Interval > 86400) {
-				return invalidf("route %q strategy_options.interval must be between 15 and 86400", r.Name)
+			if err := validateFilter(owner, tier.Filter, tier.Subscriptions); err != nil {
+				return err
 			}
-			if opts.Tolerance != nil {
-				if strategy != "url-test" {
-					return invalidf("route %q strategy_options.tolerance is only valid for url-test strategy", r.Name)
-				}
-				if *opts.Tolerance < 0 || *opts.Tolerance > 5000 {
-					return invalidf("route %q strategy_options.tolerance must be between 0 and 5000", r.Name)
-				}
-			}
-			if opts.Timeout != nil && (*opts.Timeout < 500 || *opts.Timeout > 30000) {
-				return invalidf("route %q strategy_options.timeout must be between 500 and 30000", r.Name)
+			if err := validateStrategy(owner, EffectiveTierStrategy(tier), tier.StrategyOptions); err != nil {
+				return err
 			}
 		}
-	default:
-		return invalidf("route %q strategy must be select, url-test, or fallback", r.Name)
+	} else {
+		pureDispatcher := r.IsPureDispatcher()
+		if len(r.Subscriptions) == 0 && !pureDispatcher {
+			return invalidf("route %q requires at least one subscription", r.Name)
+		}
+		if pureDispatcher {
+			if len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 ||
+				(r.Strategy != "" && r.Strategy != "select") || r.StrategyOptions != nil {
+				return invalidf("pure-dispatcher route %q without subscriptions cannot configure filter or failover strategy", r.Name)
+			}
+		}
+		for _, sub := range r.Subscriptions {
+			if !subscriptionName.MatchString(sub) || strings.HasPrefix(sub, "hoopa-") {
+				return invalidf("route %q has an invalid subscription name", r.Name)
+			}
+		}
+		if err := validateFilter(fmt.Sprintf("route %q", r.Name), r.Filter, r.Subscriptions); err != nil {
+			return err
+		}
+		if err := validateStrategy(fmt.Sprintf("route %q", r.Name), r.EffectiveStrategy(), r.StrategyOptions); err != nil {
+			return err
+		}
 	}
 	if r.Type == Pinned {
-		if r.RuleMode != "" || r.RuleSource != "" {
-			return invalidf("pinned route %q cannot configure rule_mode or rule_source", r.Name)
+		if r.RuleMode != "" || r.RuleSource != "" || r.DefaultTarget != "" {
+			return invalidf("pinned route %q cannot configure rule_mode, rule_source, or default_target", r.Name)
 		}
 		return nil
 	}
@@ -169,7 +175,13 @@ func (r Route) validateManaged() error {
 		if r.RuleSource != "" {
 			return invalidf("route %q rule_source requires rule_mode hybrid or subscription", r.Name)
 		}
+		if r.DefaultTarget != "" {
+			return invalidf("route %q default_target requires rule_mode rules", r.Name)
+		}
 	case "hybrid", "subscription":
+		if r.DefaultTarget != "" {
+			return invalidf("route %q default_target requires rule_mode rules", r.Name)
+		}
 		if r.RuleSource != "" {
 			if !subscriptionName.MatchString(r.RuleSource) || strings.HasPrefix(r.RuleSource, "hoopa-") ||
 				!slices.Contains(r.Subscriptions, r.RuleSource) {
@@ -178,8 +190,25 @@ func (r Route) validateManaged() error {
 		} else if len(r.Subscriptions) != 1 {
 			return invalidf("route %q rule_source is required when binding multiple subscriptions", r.Name)
 		}
+	case "rules":
+		if r.RuleSource != "" {
+			return invalidf("route %q rule_source is not allowed when rule_mode is rules", r.Name)
+		}
+		if r.DefaultTarget != "" {
+			switch r.DefaultTarget {
+			case "DIRECT", "REJECT":
+			case "PROXY":
+				if len(r.Subscriptions) == 0 {
+					return invalidf("route %q default_target PROXY requires route subscriptions", r.Name)
+				}
+			default:
+				if err := store.ValidateRouteName(r.DefaultTarget); err != nil || isReservedTargetName(r.DefaultTarget) {
+					return invalidf("route %q default_target must be DIRECT, REJECT, PROXY, or a pool name", r.Name)
+				}
+			}
+		}
 	default:
-		return invalidf("route %q rule_mode must be custom, hybrid, or subscription", r.Name)
+		return invalidf("route %q rule_mode must be custom, hybrid, subscription, or rules", r.Name)
 	}
 	return nil
 }
@@ -187,24 +216,7 @@ func (r Route) validateManaged() error {
 // FilterCandidates applies a validated route's ordering and regex filters to
 // namespaced nodes in subscription order. Unknown and repeated names are ignored.
 func (r Route) FilterCandidates(available []string) []string {
-	remaining := make(map[string]bool, len(available))
-	for _, name := range available {
-		remaining[name] = true
-	}
-	ordered := available
-	if len(r.Filter.Nodes) > 0 {
-		ordered = r.Filter.Nodes
-	}
-	include := compileRegexps(r.Filter.Include)
-	exclude := compileRegexps(r.Filter.Exclude)
-	candidates := []string{}
-	for _, name := range ordered {
-		if remaining[name] && (len(include) == 0 || matchesOne(include, name)) && !matchesOne(exclude, name) {
-			candidates = append(candidates, name)
-			delete(remaining, name)
-		}
-	}
-	return candidates
+	return filterOrderedCandidates(r.Filter, available)
 }
 
 func compileRegexps(patterns []string) []*regexp.Regexp {
@@ -262,7 +274,7 @@ func ValidateRoutes(routes []Route, cfg store.Config, daemonListen string, subsc
 			return invalidf("route %q shares listen port %d with %q", r.Name, r.ListenPort, other)
 		}
 		ports[r.ListenPort] = r.Name
-		for _, sub := range r.Subscriptions {
+		for _, sub := range r.AllSubscriptions() {
 			if _, exists := subscriptions[sub]; !exists {
 				return invalidf("route %q references undeclared subscription %q", r.Name, sub)
 			}
