@@ -1,5 +1,6 @@
 {
+  "direct_domain_count": 1,
   "fetched_at": "2025-01-02T03:04:05Z",
-  "sha256": "945810e75ec4ad6de0098e5552f9c4f2b3a6b711d7b84529aa1c9a03011278cc",
-  "skipped_lines": 7
+  "sha256": "6131bcb002359e8fc4401b6be9961f18d78691b9cce418cf7b83156323abc565",
+  "skipped_lines": 6
 }

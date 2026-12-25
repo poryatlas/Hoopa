@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/netip"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -25,10 +26,59 @@ type Rule struct {
 }
 
 type GFWListConfig struct {
-	Enabled    bool              `yaml:"enabled"`
-	SourceURL  string            `yaml:"source_url"`
-	SourceFile string            `yaml:"source_file"`
-	Fetch      store.FetchConfig `yaml:"fetch"`
+	Enabled    bool                  `yaml:"enabled"`
+	SourceURL  string                `yaml:"source_url"`
+	SourceFile string                `yaml:"source_file"`
+	URLFile    string                `yaml:"url_file,omitempty"`
+	Fetch      store.FetchConfig     `yaml:"fetch"`
+	Refresh    *GFWListRefreshConfig `yaml:"refresh,omitempty"`
+}
+
+type GFWListRefreshConfig struct {
+	Enabled     *bool `yaml:"enabled,omitempty" json:"enabled"`
+	IntervalSec *int  `yaml:"interval_sec,omitempty" json:"interval_sec"`
+	AutoApply   *bool `yaml:"auto_apply,omitempty" json:"auto_apply"`
+}
+
+type EffectiveGFWListRefreshConfig struct {
+	Enabled     bool `json:"enabled"`
+	IntervalSec int  `json:"interval_sec"`
+	AutoApply   bool `json:"auto_apply"`
+}
+
+func (c GFWListConfig) EffectiveRefresh() EffectiveGFWListRefreshConfig {
+	eff := EffectiveGFWListRefreshConfig{
+		Enabled:     false,
+		IntervalSec: 86400,
+		AutoApply:   false,
+	}
+	if c.Refresh == nil {
+		return eff
+	}
+	if c.Refresh.Enabled != nil {
+		eff.Enabled = *c.Refresh.Enabled
+	}
+	if c.Refresh.IntervalSec != nil {
+		eff.IntervalSec = *c.Refresh.IntervalSec
+	}
+	if c.Refresh.AutoApply != nil {
+		eff.AutoApply = *c.Refresh.AutoApply
+	}
+	return eff
+}
+
+func (c GFWListConfig) HasRefreshSource() bool {
+	count := 0
+	if c.SourceURL != "" {
+		count++
+	}
+	if c.SourceFile != "" {
+		count++
+	}
+	if c.URLFile != "" {
+		count++
+	}
+	return count == 1
 }
 
 func invalidf(format string, args ...any) error {
@@ -62,6 +112,29 @@ func ParseRoutingPolicy(data []byte) (RoutingPolicy, error) {
 	}
 	if p.GFWList.SourceURL != "" && store.ValidateFetchURL(p.GFWList.SourceURL) != nil {
 		return RoutingPolicy{}, invalidf("gfwlist.source_url must be an HTTP or HTTPS URL")
+	}
+	if p.GFWList.SourceFile != "" && strings.ContainsRune(p.GFWList.SourceFile, 0) {
+		return RoutingPolicy{}, invalidf("gfwlist.source_file must be a valid path")
+	}
+	if p.GFWList.URLFile != "" && (!filepath.IsAbs(p.GFWList.URLFile) || strings.ContainsRune(p.GFWList.URLFile, 0)) {
+		return RoutingPolicy{}, invalidf("gfwlist.url_file must be an absolute path")
+	}
+	sources := 0
+	if p.GFWList.SourceURL != "" {
+		sources++
+	}
+	if p.GFWList.SourceFile != "" {
+		sources++
+	}
+	if p.GFWList.URLFile != "" {
+		sources++
+	}
+	if sources > 1 {
+		return RoutingPolicy{}, invalidf("gfwlist may configure at most one of source_url, source_file, or url_file")
+	}
+	refresh := p.GFWList.EffectiveRefresh()
+	if refresh.IntervalSec < 300 || refresh.IntervalSec > 604800 {
+		return RoutingPolicy{}, invalidf("gfwlist.refresh.interval_sec must be between 300 and 604800")
 	}
 	for _, list := range []struct {
 		name  string
@@ -140,52 +213,63 @@ func (r Rule) MihomoRule(target string) string {
 
 // LoadGFWList verifies the content-addressed domain file read under the
 // caller's config lock. It never fetches data or writes to the cache.
-func LoadGFWList(cache *store.Root, enabled bool) ([]string, error) {
+func LoadGFWList(cache *store.Root, enabled bool) (GFWListRules, error) {
 	if !enabled {
-		return nil, nil
+		return GFWListRules{}, nil
 	}
-	_, domains, err := readGFWListCache(cache)
-	if err == nil && len(domains) == 0 {
+	_, rules, err := readGFWListCache(cache)
+	if err == nil && len(rules.ProxyDomains) == 0 {
 		err = invalidf("gfwlist.enabled requires a valid cached domain list")
 	}
-	return domains, err
+	return rules, err
 }
 
-func readGFWListCache(cache *store.Root) (gfwListMeta, []string, error) {
+func readGFWListCache(cache *store.Root) (gfwListMeta, GFWListRules, error) {
 	var meta gfwListMeta
 	if err := cache.ReadJSON(gfwListMetaName, &meta); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return gfwListMeta{}, nil, nil
+			return gfwListMeta{}, GFWListRules{}, nil
 		}
-		return gfwListMeta{}, nil, err
+		return gfwListMeta{}, GFWListRules{}, err
 	}
 	if !store.IsSHA256(meta.SHA256) {
-		return gfwListMeta{}, nil, invalidf("invalid GFWList cache digest")
+		return gfwListMeta{}, GFWListRules{}, invalidf("invalid GFWList cache digest")
 	}
 	data, err := cache.ReadFile(gfwListPayloadName(meta.SHA256))
 	if errors.Is(err, fs.ErrNotExist) {
-		return gfwListMeta{}, nil, invalidf("cached GFWList domain list is missing")
+		return gfwListMeta{}, GFWListRules{}, invalidf("cached GFWList domain list is missing")
 	}
 	if err != nil {
-		return gfwListMeta{}, nil, err
+		return gfwListMeta{}, GFWListRules{}, err
 	}
 	if store.SHA256Hex(data) != meta.SHA256 {
-		return gfwListMeta{}, nil, invalidf("cached GFWList domain list has a digest mismatch")
+		return gfwListMeta{}, GFWListRules{}, invalidf("cached GFWList domain list has a digest mismatch")
 	}
-	var domains []string
+	var proxyDomains, directDomains []string
 	for line := range strings.Lines(string(data)) {
-		domain := strings.ToLower(strings.TrimSpace(line))
-		if domain == "" {
+		entry := strings.ToLower(strings.TrimSpace(line))
+		if entry == "" {
 			continue
 		}
-		if !validDomain(domain) {
-			return gfwListMeta{}, nil, invalidf("cached GFWList contains an invalid domain")
+		if domain, isDirect := strings.CutPrefix(entry, "!"); isDirect {
+			if !validDomain(domain) {
+				return gfwListMeta{}, GFWListRules{}, invalidf("cached GFWList contains an invalid domain")
+			}
+			directDomains = append(directDomains, domain)
+			continue
 		}
-		domains = append(domains, domain)
+		if !validDomain(entry) {
+			return gfwListMeta{}, GFWListRules{}, invalidf("cached GFWList contains an invalid domain")
+		}
+		proxyDomains = append(proxyDomains, entry)
 	}
-	if len(domains) == 0 {
-		return gfwListMeta{}, nil, invalidf("cached GFWList domain list must be non-empty")
+	if len(proxyDomains) == 0 {
+		return gfwListMeta{}, GFWListRules{}, invalidf("cached GFWList domain list must be non-empty")
 	}
-	slices.Sort(domains)
-	return meta, slices.Compact(domains), nil
+	slices.Sort(proxyDomains)
+	slices.Sort(directDomains)
+	return meta, GFWListRules{
+		ProxyDomains:  slices.Compact(proxyDomains),
+		DirectDomains: slices.Compact(directDomains),
+	}, nil
 }

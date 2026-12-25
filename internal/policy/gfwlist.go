@@ -10,26 +10,104 @@ import (
 	"unicode/utf8"
 )
 
-func parseGFWList(data []byte) (domains []string, skipped int, err error) {
+type GFWListRules struct {
+	ProxyDomains  []string
+	DirectDomains []string
+}
+
+func parseGFWList(data []byte) (rules GFWListRules, skipped int, err error) {
 	if decoded, err := base64.StdEncoding.DecodeString(string(bytes.TrimSpace(data))); err == nil &&
 		bytes.HasPrefix(decoded, []byte("[AutoProxy")) {
 		data = decoded
 	}
 	if !utf8.Valid(data) {
-		return nil, 0, invalidf("GFWList input must be UTF-8 text or base64 AutoProxy text")
+		return GFWListRules{}, 0, invalidf("GFWList input must be UTF-8 text or base64 AutoProxy text")
 	}
-	seen := make(map[string]struct{})
+	proxySeen := make(map[string]struct{})
+	directSeen := make(map[string]struct{})
 	for line := range strings.Lines(strings.TrimPrefix(string(data), "\ufeff")) {
-		if domain := gfwListDomain(strings.TrimSpace(line)); domain != "" {
-			seen[domain] = struct{}{}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "@@") {
+			if domain := gfwListDirectException(trimmed); domain != "" {
+				directSeen[domain] = struct{}{}
+			} else {
+				skipped++
+			}
+			continue
+		}
+		if domain := gfwListDomain(trimmed); domain != "" {
+			proxySeen[domain] = struct{}{}
 		} else {
 			skipped++
 		}
 	}
-	if len(seen) == 0 {
-		return nil, skipped, invalidf("GFWList contains no valid positive domains")
+	if len(proxySeen) == 0 {
+		return GFWListRules{}, skipped, invalidf("GFWList contains no valid positive domains")
 	}
-	return slices.Sorted(maps.Keys(seen)), skipped, nil
+	return GFWListRules{
+		ProxyDomains:  slices.Sorted(maps.Keys(proxySeen)),
+		DirectDomains: slices.Sorted(maps.Keys(directSeen)),
+	}, skipped, nil
+}
+
+func serializeGFWListCache(rules GFWListRules) []byte {
+	lines := make([]string, 0, len(rules.DirectDomains)+len(rules.ProxyDomains))
+	for _, domain := range rules.DirectDomains {
+		lines = append(lines, "!"+domain)
+	}
+	lines = append(lines, rules.ProxyDomains...)
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+// gfwListDirectException conservatively accepts only pure domain-level @@
+// exceptions (no non-root path, query, fragment, port, userinfo, wildcard, or
+// regex) so path-scoped exceptions never bypass proxy routing for a whole host.
+func gfwListDirectException(line string) string {
+	rest, ok := strings.CutPrefix(line, "@@")
+	if !ok || rest == "" || strings.HasPrefix(rest, "/") || strings.ContainsAny(rest, "*?#@ \t") {
+		return ""
+	}
+	switch {
+	case strings.HasPrefix(rest, "||"):
+		host := strings.TrimSuffix(rest[2:], "/")
+		if strings.ContainsAny(host, "/:") {
+			return ""
+		}
+		domain := strings.ToLower(strings.Trim(host, "."))
+		if !validDomain(domain) {
+			return ""
+		}
+		return domain
+	case strings.HasPrefix(rest, "|"):
+		rawURL := rest[1:]
+		u, err := url.Parse(rawURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+			u.User != nil || u.Port() != "" || u.RawQuery != "" || u.Fragment != "" {
+			return ""
+		}
+		if u.Path != "" && u.Path != "/" {
+			return ""
+		}
+		hostname := u.Hostname()
+		if hostname == "" || u.Host != hostname {
+			return ""
+		}
+		domain := strings.ToLower(strings.TrimSuffix(hostname, "."))
+		if !validDomain(domain) {
+			return ""
+		}
+		return domain
+	default:
+		host := strings.TrimSuffix(rest, "/")
+		if strings.ContainsAny(host, "/:") {
+			return ""
+		}
+		domain := strings.ToLower(strings.Trim(host, "."))
+		if !validDomain(domain) {
+			return ""
+		}
+		return domain
+	}
 }
 
 func gfwListDomain(line string) string {

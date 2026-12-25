@@ -361,15 +361,18 @@ func checkDialerClosure(routeName string, candidates []string, eligible map[stri
 	return nil
 }
 
-func splitRules(p policy.RoutingPolicy, domains []string, target string) []string {
-	rules := make([]string, 0, len(p.Whitelist)+len(p.Blacklist)+len(domains)+1)
+func splitRules(p policy.RoutingPolicy, gfw policy.GFWListRules, target string) []string {
+	rules := make([]string, 0, len(p.Whitelist)+len(p.Blacklist)+len(gfw.DirectDomains)+len(gfw.ProxyDomains)+1)
 	for _, entry := range p.Whitelist {
 		rules = append(rules, entry.MihomoRule("DIRECT"))
 	}
 	for _, entry := range p.Blacklist {
 		rules = append(rules, entry.MihomoRule(target))
 	}
-	for _, domain := range domains {
+	for _, domain := range gfw.DirectDomains {
+		rules = append(rules, policy.Rule{Type: "domain_suffix", Value: domain}.MihomoRule("DIRECT"))
+	}
+	for _, domain := range gfw.ProxyDomains {
 		rules = append(rules, policy.Rule{Type: "domain_suffix", Value: domain}.MihomoRule(target))
 	}
 	seen := make(map[string]struct{}, len(rules))
