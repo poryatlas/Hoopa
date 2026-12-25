@@ -59,15 +59,26 @@ func readSelections(state *store.Root) (ManualSelections, error) {
 }
 
 // ExpectedSelection derives the active selection from the committed candidate
-// order. The persisted effective value is a cache of this calculation.
+// order and optional route auto group. The persisted effective value is a cache
+// of this calculation.
 func ExpectedSelection(desiredNode string, r store.SnapshotRoute) (string, bool) {
 	if r.EmptyRejected || len(r.Candidates) == 0 {
 		return "", false
 	}
-	if desiredNode != "" && slices.Contains(r.Candidates, desiredNode) {
+	defaultChoice := r.Candidates[0]
+	if r.AutoGroupName != "" {
+		defaultChoice = r.AutoGroupName
+	}
+	if desiredNode == "" {
+		return defaultChoice, false
+	}
+	if r.AutoGroupName != "" && desiredNode == r.AutoGroupName {
+		return r.AutoGroupName, false
+	}
+	if slices.Contains(r.Candidates, desiredNode) {
 		return desiredNode, false
 	}
-	return r.Candidates[0], desiredNode != ""
+	return defaultChoice, true
 }
 
 func (m ManualSelections) expected(r store.SnapshotRoute) RouteSelection {

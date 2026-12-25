@@ -1101,3 +1101,123 @@ func TestUnitCompilerValidateExecErrorDistinctFromConfigRejection(t *testing.T) 
 		t.Fatalf("wrong-format executable error=%v, want ErrValidateExec without ErrValidation", err)
 	}
 }
+
+func TestUnitCompilerFailoverStrategiesAndDiff(t *testing.T) {
+	f := newCompilerFixture(t)
+	f.write(f.cfg, "routes.yaml", []byte(`schema_version: v1
+routes:
+  - name: auto-ut
+    type: pinned
+    listen_port: 28101
+    subscriptions: [sub-a]
+    strategy: url-test
+    strategy_options:
+      url: https://probe.invalid/generate_204
+      interval: 120
+      tolerance: 0
+      timeout: 3000
+      lazy: false
+  - name: auto-fb
+    type: rule-routed
+    listen_port: 28102
+    subscriptions: [sub-b]
+    strategy: fallback
+  - name: empty-auto
+    type: pinned
+    listen_port: 28103
+    subscriptions: [sub-a]
+    filter:
+      include: ['^never$']
+    empty_policy: reject
+    strategy: url-test
+`))
+	first := f.mustCompile()
+	topo, err := checkTopology(first.YAML, first.Manifest.Routes)
+	if err != nil {
+		t.Fatalf("checkTopology failed: %v", err)
+	}
+	byName := make(map[string]store.SnapshotRoute, len(first.Manifest.Routes))
+	for _, r := range first.Manifest.Routes {
+		byName[r.Name] = r
+	}
+	ut := byName["auto-ut"]
+	if ut.Strategy != "url-test" || ut.AutoGroupName != "hoopa-auto::auto-ut" ||
+		slices.Contains(ut.Candidates, ut.AutoGroupName) || len(ut.Candidates) != 3 {
+		t.Fatalf("unexpected url-test snapshot route: %+v", ut)
+	}
+	fb := byName["auto-fb"]
+	if fb.Strategy != "fallback" || fb.AutoGroupName != "hoopa-auto::auto-fb" ||
+		slices.Contains(fb.Candidates, fb.AutoGroupName) || len(fb.Candidates) != 3 {
+		t.Fatalf("unexpected fallback snapshot route: %+v", fb)
+	}
+	emptyAuto := byName["empty-auto"]
+	if !emptyAuto.EmptyRejected || emptyAuto.AutoGroupName != "" || emptyAuto.Strategy != "url-test" {
+		t.Fatalf("unexpected empty-auto snapshot route: %+v", emptyAuto)
+	}
+	groups := selectorByName(topo.Groups)
+	utAuto := groups["hoopa-auto::auto-ut"]
+	if utAuto.Type != "url-test" || utAuto.URL != "https://probe.invalid/generate_204" ||
+		utAuto.Interval != 120 || utAuto.Tolerance == nil || *utAuto.Tolerance != 0 ||
+		utAuto.Timeout != 3000 || utAuto.Lazy == nil || *utAuto.Lazy {
+		t.Fatalf("unexpected url-test auto group: %+v", utAuto)
+	}
+	utOuter := groups["hoopa-route::auto-ut"]
+	if utOuter.Type != "select" || utOuter.Proxies[0] != "hoopa-auto::auto-ut" || !slices.Equal(utOuter.Proxies[1:], ut.Candidates) {
+		t.Fatalf("unexpected url-test outer selector: %+v", utOuter)
+	}
+	fbAuto := groups["hoopa-auto::auto-fb"]
+	if fbAuto.Type != "fallback" || fbAuto.Tolerance != nil || fbAuto.Interval != 300 ||
+		fbAuto.Lazy == nil || !*fbAuto.Lazy {
+		t.Fatalf("unexpected fallback auto group: %+v", fbAuto)
+	}
+
+	// Tampering with tolerance on fallback or dropping outer auto ref must fail checkTopology.
+	tampered := bytes.Replace(first.YAML, []byte("name: hoopa-auto::auto-ut\n"), []byte("name: hoopa-auto::wrong\n"), 1)
+	if _, err := checkTopology(tampered, first.Manifest.Routes); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("tampered auto group name passed checkTopology: %v", err)
+	}
+
+	// Modifying strategy_options (interval) is surfaced in compareSnapshots.
+	f.write(f.cfg, "routes.yaml", []byte(`schema_version: v1
+routes:
+  - name: auto-ut
+    type: pinned
+    listen_port: 28101
+    subscriptions: [sub-a]
+    strategy: url-test
+    strategy_options:
+      url: https://probe.invalid/generate_204
+      interval: 180
+      tolerance: 0
+      timeout: 3000
+      lazy: false
+  - name: auto-fb
+    type: rule-routed
+    listen_port: 28102
+    subscriptions: [sub-b]
+    strategy: select
+  - name: empty-auto
+    type: pinned
+    listen_port: 28103
+    subscriptions: [sub-a]
+    filter:
+      include: ['^never$']
+    empty_policy: reject
+    strategy: url-test
+`))
+	second := f.mustCompile()
+	diff, err := compareSnapshots(first.SnapshotBundle, second.SnapshotBundle)
+	if err != nil {
+		t.Fatalf("compareSnapshots: %v", err)
+	}
+	changed := make(map[string][]string, len(diff.Changed))
+	for _, ch := range diff.Changed {
+		changed[ch.Name] = ch.Fields
+	}
+	if !slices.Equal(changed["auto-ut"], []string{"strategy_options"}) {
+		t.Fatalf("auto-ut diff = %v, want [strategy_options]", changed["auto-ut"])
+	}
+	if !slices.Equal(changed["auto-fb"], []string{"auto_group_name", "strategy"}) {
+		t.Fatalf("auto-fb diff = %v, want [auto_group_name strategy]", changed["auto-fb"])
+	}
+}

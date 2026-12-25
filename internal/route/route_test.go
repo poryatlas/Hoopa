@@ -609,3 +609,135 @@ func writeRouteJSON(t *testing.T, root *store.Root, name string, value any) {
 		t.Fatal(err)
 	}
 }
+
+func TestUnitRouteStrategyValidation(t *testing.T) {
+	cfg := store.DefaultConfig()
+	subs := map[string]struct{}{"sub-a": {}}
+	base := route.Route{Name: "sample", Type: route.Pinned, ListenPort: 10808, Subscriptions: []string{"sub-a"}}
+
+	intPtr := func(v int) *int { return &v }
+	boolPtr := func(v bool) *bool { return &v }
+
+	// Valid strategies & options.
+	for _, tc := range []struct {
+		name string
+		edit func(*route.Route)
+	}{
+		{"default select", func(r *route.Route) {}},
+		{"explicit select", func(r *route.Route) { r.Strategy = "select" }},
+		{"url-test defaults", func(r *route.Route) { r.Strategy = "url-test" }},
+		{"url-test with options", func(r *route.Route) {
+			r.Strategy = "url-test"
+			r.StrategyOptions = &route.StrategyOptions{
+				URL: "https://probe.invalid/204", Interval: intPtr(60), Tolerance: intPtr(0), Timeout: intPtr(3000), Lazy: boolPtr(false),
+			}
+		}},
+		{"fallback with options", func(r *route.Route) {
+			r.Strategy = "fallback"
+			r.StrategyOptions = &route.StrategyOptions{
+				URL: "http://probe.invalid/204", Interval: intPtr(15), Timeout: intPtr(500), Lazy: boolPtr(true),
+			}
+		}},
+	} {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			r := base
+			tc.edit(&r)
+			if err := route.ValidateRoutes([]route.Route{r}, cfg, "", subs); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+
+	// EffectiveStrategyOptions defaults.
+	eff := base.EffectiveStrategyOptions(cfg)
+	if eff.URL != cfg.Probe.URL || eff.Interval != 300 || eff.Tolerance != 50 || eff.Timeout != cfg.Probe.TimeoutMS || !eff.Lazy {
+		t.Fatalf("unexpected default strategy options: %+v", eff)
+	}
+
+	// Invalid strategy configs.
+	for _, tc := range []struct {
+		name string
+		r    route.Route
+	}{
+		{"unknown strategy", func() route.Route { r := base; r.Strategy = "load-balance"; return r }()},
+		{"select with options", func() route.Route {
+			r := base
+			r.Strategy = "select"
+			r.StrategyOptions = &route.StrategyOptions{Interval: intPtr(60)}
+			return r
+		}()},
+		{"default select with options", func() route.Route {
+			r := base
+			r.StrategyOptions = &route.StrategyOptions{Interval: intPtr(60)}
+			return r
+		}()},
+		{"external with strategy", route.Route{Name: "ext", Type: route.External, ProxyURL: "http://127.0.0.1:8080", Strategy: "url-test"}},
+		{"external with options", route.Route{Name: "ext", Type: route.External, ProxyURL: "http://127.0.0.1:8080", StrategyOptions: &route.StrategyOptions{Interval: intPtr(60)}}},
+		{"fallback with tolerance", func() route.Route {
+			r := base
+			r.Strategy = "fallback"
+			r.StrategyOptions = &route.StrategyOptions{Tolerance: intPtr(50)}
+			return r
+		}()},
+		{"interval too low", func() route.Route {
+			r := base
+			r.Strategy = "url-test"
+			r.StrategyOptions = &route.StrategyOptions{Interval: intPtr(14)}
+			return r
+		}()},
+		{"interval too high", func() route.Route {
+			r := base
+			r.Strategy = "url-test"
+			r.StrategyOptions = &route.StrategyOptions{Interval: intPtr(86401)}
+			return r
+		}()},
+		{"tolerance negative", func() route.Route {
+			r := base
+			r.Strategy = "url-test"
+			r.StrategyOptions = &route.StrategyOptions{Tolerance: intPtr(-1)}
+			return r
+		}()},
+		{"tolerance too high", func() route.Route {
+			r := base
+			r.Strategy = "url-test"
+			r.StrategyOptions = &route.StrategyOptions{Tolerance: intPtr(5001)}
+			return r
+		}()},
+		{"timeout too low", func() route.Route {
+			r := base
+			r.Strategy = "fallback"
+			r.StrategyOptions = &route.StrategyOptions{Timeout: intPtr(499)}
+			return r
+		}()},
+		{"timeout too high", func() route.Route {
+			r := base
+			r.Strategy = "fallback"
+			r.StrategyOptions = &route.StrategyOptions{Timeout: intPtr(30001)}
+			return r
+		}()},
+		{"bad probe url", func() route.Route {
+			r := base
+			r.Strategy = "url-test"
+			r.StrategyOptions = &route.StrategyOptions{URL: "http://user:pass@probe.invalid/204"}
+			return r
+		}()},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if err := route.ValidateRoutes([]route.Route{tc.r}, cfg, "", subs); cli.ExitCode(err) != 3 {
+				t.Fatalf("expected exit 3 validation error, got %v", err)
+			}
+		})
+	}
+
+	// ValidateSelectionNode accepts namespaced nodes and valid hoopa-auto::<route>.
+	for _, valid := range []string{"sub-a::HK-01", "hoopa-auto::overseas", "hoopa-auto::pin-us"} {
+		if err := route.ValidateSelectionNode(valid); err != nil {
+			t.Fatalf("ValidateSelectionNode(%q) failed: %v", valid, err)
+		}
+	}
+	for _, bad := range []string{"HK-01", "hoopa-route::overseas", "hoopa-auto::", "hoopa-auto::direct", "hoopa-auto::BAD"} {
+		if err := route.ValidateSelectionNode(bad); err == nil {
+			t.Fatalf("ValidateSelectionNode(%q) unexpectedly passed", bad)
+		}
+	}
+}

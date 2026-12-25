@@ -63,8 +63,11 @@ type SnapshotRoute struct {
 	ProxyURL      string   `json:"proxy_url"`
 	NoProxy       []string `json:"no_proxy"`
 	GroupName     string   `json:"group_name"`
+	AutoGroupName string   `json:"auto_group_name,omitempty"`
+	Strategy      string   `json:"strategy,omitempty"`
 	ListenerName  string   `json:"listener_name"`
 	SubruleName   string   `json:"subrule_name,omitempty"`
+	RuleMode      string   `json:"rule_mode,omitempty"`
 	EmptyPolicy   string   `json:"empty_policy"`
 	EmptyRejected bool     `json:"empty_rejected"`
 	Candidates    []string `json:"candidates"`

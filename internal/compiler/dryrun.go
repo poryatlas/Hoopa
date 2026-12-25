@@ -186,10 +186,32 @@ func openReadOnlyRole(path string) (*store.Root, error) {
 }
 
 type diffConfig struct {
-	LogLevel string              `yaml:"log-level"`
-	Proxies  []any               `yaml:"proxies"`
-	SubRules map[string][]string `yaml:"sub-rules"`
-	Extra    map[string]any      `yaml:",inline"`
+	LogLevel    string              `yaml:"log-level"`
+	Proxies     []any               `yaml:"proxies"`
+	ProxyGroups []selector          `yaml:"proxy-groups"`
+	SubRules    map[string][]string `yaml:"sub-rules"`
+	Extra       map[string]any      `yaml:",inline"`
+}
+
+func selectorByName(groups []selector) map[string]selector {
+	out := make(map[string]selector, len(groups))
+	for _, g := range groups {
+		out[g.Name] = g
+	}
+	return out
+}
+
+func autoGroupOptionsEqual(a, b selector) bool {
+	if a.Type != b.Type || a.URL != b.URL || a.Interval != b.Interval || a.Timeout != b.Timeout {
+		return false
+	}
+	if (a.Tolerance == nil) != (b.Tolerance == nil) || (a.Tolerance != nil && *a.Tolerance != *b.Tolerance) {
+		return false
+	}
+	if (a.Lazy == nil) != (b.Lazy == nil) || (a.Lazy != nil && *a.Lazy != *b.Lazy) {
+		return false
+	}
+	return true
 }
 
 func diffConfigFor(config []byte) (diffConfig, error) {
@@ -226,6 +248,8 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 			fieldChange{"proxy_definitions", !slices.EqualFunc(oldConfig.Proxies, newConfig.Proxies, reflect.DeepEqual)},
 		)
 	}
+	oldGroups := selectorByName(oldConfig.ProxyGroups)
+	newGroups := selectorByName(newConfig.ProxyGroups)
 	for _, r := range prior.Manifest.Routes {
 		oldRoutes[r.Name] = r
 	}
@@ -236,7 +260,10 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 			continue
 		}
 		delete(oldRoutes, r.Name)
+		strategyOptsChanged := old.AutoGroupName != "" && r.AutoGroupName != "" &&
+			!autoGroupOptionsEqual(oldGroups[old.AutoGroupName], newGroups[r.AutoGroupName])
 		fields := changedFields(
+			fieldChange{"auto_group_name", old.AutoGroupName != r.AutoGroupName},
 			fieldChange{"candidates", !slices.Equal(old.Candidates, r.Candidates)},
 			fieldChange{"empty_policy", old.EmptyPolicy != r.EmptyPolicy},
 			fieldChange{"empty_rejected", old.EmptyRejected != r.EmptyRejected},
@@ -244,6 +271,9 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 			fieldChange{"listen_port", old.ListenPort != r.ListenPort},
 			fieldChange{"no_proxy", !slices.Equal(old.NoProxy, r.NoProxy)},
 			fieldChange{"policy_rules", !slices.Equal(oldConfig.SubRules[old.SubruleName], newConfig.SubRules[r.SubruleName])},
+			fieldChange{"rule_mode", old.RuleMode != r.RuleMode},
+			fieldChange{"strategy", old.Strategy != r.Strategy},
+			fieldChange{"strategy_options", strategyOptsChanged},
 			fieldChange{"type", old.Type != r.Type},
 		)
 		if len(fields) == 0 {
