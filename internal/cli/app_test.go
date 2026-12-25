@@ -76,7 +76,7 @@ func TestAppVersionAndUsage(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	app := App{Stdout: &stdout, Stderr: &stderr}
 	if code := app.Run([]string{"version"}); code != ExitOK || stderr.Len() != 0 ||
-		stdout.String() != "hoopa 0.2.1 (compiler hoopa-compiler/v1, schema v1)\n" {
+		stdout.String() != "hoopa 0.2.2 (compiler hoopa-compiler/v1, schema v1)\n" {
 		t.Fatalf("version: exit %d, stdout=%q, stderr=%q", code, &stdout, &stderr)
 	}
 	stdout.Reset()

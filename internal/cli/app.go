@@ -22,7 +22,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
-const Version = "0.2.1"
+const Version = "0.2.2"
 
 type Invocation struct {
 	Paths  store.Paths

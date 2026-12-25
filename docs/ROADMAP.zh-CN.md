@@ -13,6 +13,7 @@
 | **v0.1** | 核心控制面与日常终端体验 | Linux SSH |
 | **v0.2** | 精准用量计量、订阅健康与主动告警 | Linux SSH |
 | **v0.2.1** | 日常主力场景实用增强（订阅兼容、GFWList、路由故障转移与规则模式） | Linux SSH |
+| **v0.2.2** | 单端口多目标分流、命名出口池（DAG）、受控规则集与双向流量风控 | Linux SSH |
 | **v0.3** | 通用扩展配置、分层诊断与用户态 Tailscale | Linux SSH |
 | **v1.0** | 跨平台完整体与平滑迁移 | Linux / macOS / Windows |
 | **Future** | 按需扩展的可插拔前端与生态集成 | 跨平台 |
@@ -92,6 +93,34 @@
 ### 版本验收标准
 - 混排内置伪节点与第三方规则的真实订阅可安全导入，同时严格守住 Fail-Closed 校验边界。
 - 默认 `select` / `custom` 配置编译结果与 `v0.2.0` 快照保持字节级一致，全部 `v1` 契约回归金标通过。
+
+---
+
+## v0.2.2 — 单端口多目标分流、命名出口池、受控规则集与流量风控
+
+**目标**：在不破坏 Hoopa `pinned` 专口强隔离、零默认外联与 `v1` 向后兼容底线的前提下，同时支持类 Clash 单端口多目标分流、无端口命名出口池、跨订阅分层主备、受控开源规则集托管以及双向异常流量风控。
+
+### 核心交付
+- **Quick Wins、拒绝规则与日常运维闭环**：
+  - `hoopa groups` 递归穿透展示嵌套自动组/出口池/分层主备下的真实叶子节点与缓存延迟（`resolved_node`、`resolved_chain`、`resolved_delay_ms`）。
+  - 持久化本地 `hoopa policy reject`（`custom`/`hybrid` 模式遵循 `whitelist -> reject -> blacklist -> gfwlist/sub -> MATCH`）及纯离线零外联规则模拟 `hoopa policy test <host-or-ip> [--route <name>]`。
+  - GeoData opt-in 定时自动更新（`hoopa core geodata refresh`）、核心日志过滤（`--level`、`--match`、`--direct-errors`）、`hoopa service render systemd` 与 `hoopa daemon stop --with-core`。
+  - 升级 `hoopa usage` 终端视图（默认可读单位、`UP / DOWN / TOTAL / CONNS` 拆列、`--raw-bytes`、`--top`、`--tz utc|local`、`--trend hourly|daily`、`--export-csv` 与最长 93 天小时桶保留，同时保持 `--json` `v1` 原始字节契约不变）。
+- **命名出口池（DAG）、跨订阅分层主备与单端口多目标分流**：
+  - 独立 `config/pools.yaml` 与 `hoopa pool <add|update|remove|list|show>`，支持无端口叶子池与有界无环组合池（最大 3 层，`select`/`url-test`/`fallback`），与路由共享防重命名空间并无缝复用 `groups`/`nodes`/`select`/`best`/`delay`/`pick`。
+  - `pinned` 路由支持内联 `--tier` 跨订阅分层主备（保持完全独立选择器）；`rule-routed` 路由支持 `rule_mode: rules`，消费 `config/routing.yaml` 全局有序 `rules:`（`hoopa policy rule`），支持 `--default-target` 与纯分发入口（省略自身 `subscriptions`），同时严禁分流规则指向独立 `pinned` 路由。
+  - 将 Pool 纳入 `health status --pool` 与 `pool_outage` 全灭检测，新增 `hoopa usage by-pool` 出口策略组归因及 `hoopa conns list --pool` 过滤。
+- **受控开源规则集、漏网直连发现与双向流量风控**：
+  - 双轨受控规则集（`hoopa policy ruleset <add|update|remove|list|show|refresh>`）：Phase A 支持 `domain`/`ipcidr`/`classical` 文本与 YAML（控制面显式 `--direct`/`--route` 拉取、白名单清洗、SHA256 缓存并内联进 `sub-rules` 实现热重载）；Phase B 支持 `.mrs` 二进制校验固化至 `state/ruleset-blobs/` 并经只读 `mihomo-home/rulesets/` 作为本地 `type: file` `rule-providers` 挂载（绝不透传远端 HTTP `rule-providers`）。
+  - 在 `hoopa core logs --direct-errors` 与 `hoopa doctor` 中聚合近期 `DIRECT` 拨号超时/重置/EOF 域名，辅助定位漏网海外域名。
+  - 可选双向异常流量风控（默认 `metering.guardrails.enabled: false`、`action: alert`）：支持本地月预算、滚动窗口总流量/上行突增告警、单连接大流量审计以及显式 opt-in Fail-Closed 熔断（`action: reject`：多目标分流保留 `DIRECT` 仅熔断超限 Pool/代理目标，`pinned` 专口整口切 `REJECT` 并断开活跃连接、留存 Top 域名/进程快照，支持 TTL 自动恢复与 `hoopa breaker list|reset` 手动解除）。
+
+> **后续队列（`v0.2.x` / `v0.3`）**：`hoopa env status` 全终端代理体检、`hoopa-env on/switch --target <profile>`、`doctor` opt-in 多目标对比探测、Shell 补全、ops 命令默认路由回退、`config show/set` 与 Tailscale 共存预设保留在下一轮 SSH 交互体验迭代中交付。
+
+### 版本验收标准
+- 单端口多目标路由按有序规则准确分发至命名出口池、`DIRECT` 与 `REJECT`，同时 `pinned` 专口保持独立选择器与严格 Fail-Closed 语义。
+- 受控文本/YAML 规则集通过内联 `sub-rules` 零断流热重载，`.mrs` 规则集仅通过本地只读 `type: file` provider 挂载且零远端 URL 透传。
+- 可选流量风控默认关闭/仅告警，Fail-Closed 熔断绝不回退 `DIRECT`，且既有 `v1` 配置编译与全部 `v1`/`v2`/`v3` 契约回归测试保持 100% 兼容。
 
 ---
 

@@ -21,7 +21,7 @@
 
 ---
 
-> **Project status** — This branch includes the Linux `v0.2.1` practical readiness enhancements on top of `v0.2`, plus unreleased `v0.3` extensible launch profiles and layered `doctor` diagnostics. A single Go binary provides the standalone CLI, user daemon, and authenticated loopback Control API. In addition to managing routes, you can track usage, estimate subscription quotas, check health, diagnose routing layers, and receive alerts.
+> **Project status** — This branch includes the Linux `v0.2.2` multi-target routing, named outbound pools, controlled rule-sets, and bidirectional traffic guardrail enhancements on top of `v0.2.1`, plus unreleased `v0.3` extensible launch profiles and layered `doctor` diagnostics. A single Go binary provides the standalone CLI, user daemon, and authenticated loopback Control API. In addition to managing routes and pools, you can track usage, estimate subscription quotas, check health, diagnose routing layers, and receive alerts.
 
 ## Why Hoopa?
 
@@ -44,7 +44,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 ./bin/hoopa --version
 ```
 
-The CLI reports `0.2.1`. The configuration schema, compiler, and Control API remain at `v1`.
+The CLI reports `0.2.2`. The configuration schema, compiler, and Control API remain at `v1`.
 
 The [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) covers core setup and testing. The [v0.2 quickstart](specs/002-metering-health-alerts/quickstart.md) covers metering and alerts. Use the [v0.3 M1 validation guide](specs/003-nvim-agents-diagnostics/quickstart.md) for diagnostics test commands and evidence checks.
 
@@ -88,41 +88,59 @@ supported inline `rules:` entries are sanitized for optional route-level reuse.
 `hoopa sub update --all` refreshes the cache without reloading Mihomo. Remote
 refreshes connect directly by default and accept `--route <name>` to use a specific
 proxy route. Manage persistent local rules separately with commands such as
-`hoopa policy blacklist add --type domain_suffix example.org`, update GFWList with
+`hoopa policy whitelist add ...`, `hoopa policy reject add --type domain_suffix telemetry.example`,
+and `hoopa policy blacklist add --type domain_suffix example.org`, update GFWList with
 `hoopa policy gfwlist update [--file | --url | --url-file]` (including conservative
 domain-level `@@` direct exceptions), and optionally configure scheduled GFWList
-refreshes with `hoopa policy gfwlist refresh`.
+refreshes with `hoopa policy gfwlist refresh`. For third-party open-source rule-sets,
+use `hoopa policy ruleset <add|update|remove|list|show|refresh>`: Hoopa fetches text/YAML
+(`domain`/`ipcidr`/`classical`) rule-sets via an explicit `--direct` or `--route <name>`
+policy, sanitizes and caches them by SHA256, and inlines them into `sub-rules` for
+zero-drop hot reload; `.mrs` binary rule-sets are validated and pinned locally under the
+read-only `mihomo-home/rulesets/` directory via local `type: file` `rule-providers`
+(Hoopa never passes uncontrolled remote HTTP `rule-providers` to Mihomo). Test any
+host or IP offline against the compiled rule stack with
+`hoopa policy test <host-or-ip> [--route <name>] [--json]`.
 
-For a managed route, use `hoopa route add overseas-us --type pinned --port 28089 --sub primary --include US`.
-Managed routes support optional failover strategies via `--strategy select|url-test|fallback`
-(with `--strategy-url`, `--strategy-interval`, `--strategy-tolerance`, `--strategy-timeout`,
-and `--strategy-lazy`), and `rule-routed` routes support `--rule-mode custom|hybrid|subscription`
-(with optional `--rule-source <sub-name>`) to combine local whitelist/blacklist rules
-with sanitized inline subscription rules. Run `hoopa apply --dry-run` to preview changes.
-Start `hoopa daemon run` in a separate terminal, then run `hoopa apply` to publish.
-Use `hoopa daemon status`, `hoopa status`, or `hoopa status --offline` to inspect state
-and `hoopa rollback` to restore the last known good snapshot. `hoopa daemon stop` stops
-the control daemon and leaves Mihomo running.
+Define portless named outbound pools in `config/pools.yaml` with
+`hoopa pool <add|update|remove|list|show>` — either leaf pools (`--sub` + filters +
+`--strategy select|url-test|fallback`) or bounded acyclic composite pools (`--pool`, up
+to 3 levels, e.g., cross-subscription `fallback` across `url-test` pools or a top-level
+`select` across regional pools). Pool names share a collision-free namespace with routes.
+For a managed route, use `hoopa route add overseas-us --type pinned --port 28089 --sub primary --include US`
+(or repeatable `--tier` flags on `pinned` routes for isolated cross-subscription failover
+tiers without sharing selectors with pools). Managed routes support optional failover strategies
+via `--strategy select|url-test|fallback` (with `--strategy-url`, `--strategy-interval`,
+`--strategy-tolerance`, `--strategy-timeout`, and `--strategy-lazy`), and `rule-routed`
+routes support `--rule-mode custom|hybrid|subscription|rules` (with `--rule-source <sub-name>`
+or `--default-target <DIRECT|REJECT|PROXY|pool>`). In `rule_mode: rules`, global ordered
+rules managed via `hoopa policy rule <add|remove|list|move>` can dispatch traffic from a
+single port to `DIRECT`, `REJECT`, `PROXY`, or named pools (and omit route `subscriptions`
+for pure dispatchers), while strictly forbidding rules from targeting isolated `pinned`
+routes. Run `hoopa apply --dry-run` to preview changes. Start `hoopa daemon run` (or render
+a `systemd --user` unit with `hoopa service render systemd`), then run `hoopa apply` to
+publish. Use `hoopa daemon status`, `hoopa status`, or `hoopa status --offline` to inspect
+state and `hoopa rollback` to restore the last known good snapshot. `hoopa daemon stop`
+stops the control daemon and leaves Mihomo running; pass `--with-core` to stop Mihomo first.
 
-Use `hoopa groups` to see live selections and route strategies, `hoopa nodes overseas-us`
-to list indexed candidates, and `hoopa select overseas-us 2` to select the second
-candidate (or `hoopa select overseas-us auto` on `url-test`/`fallback` routes to
-return to automatic failover). Use `hoopa best overseas-us` to probe candidates and
-switch to the fastest reachable node (pass `--dry-run` to preview without switching;
-fails closed if zero nodes are reachable). `hoopa pick overseas-us --delay` checks
-the displayed nodes before prompting for a selection. Use `hoopa delay overseas-us 2`
-to probe one node, or press Ctrl-C to stop waiting and cancel queued probes. Use
-`hoopa conns list` to inspect connections and `hoopa conns close-all --route overseas-us`
-to close the connections on that route. `hoopa watch --route overseas-us --json`
-streams versioned snapshots as NDJSON.
+Use `hoopa groups` to see live selections, strategies, and recursively resolved leaf nodes
+with cached delays (e.g., `auto -> primary::US-01 (42ms)`) across both routes and named pools.
+`hoopa nodes <route-or-pool>`, `hoopa select <route-or-pool> <idx|auto>`, `hoopa best <route-or-pool>`
+(with `--dry-run`, failing closed when zero nodes are reachable), `hoopa pick <route-or-pool> --delay`,
+and cancelable `hoopa delay <route-or-pool> <idx>` operate seamlessly on both routes and pools.
+Use `hoopa conns list [--route <name>] [--pool <name>]` to inspect active connections and
+their attributed pool, and `hoopa conns close-all --route overseas-us` to close connections.
+`hoopa watch --route overseas-us --json` streams versioned snapshots as NDJSON.
 
 Use `hoopa core start`, `hoopa core status`, `hoopa core restart`, and
 `hoopa core stop` to manage Mihomo through the daemon. Start uses the retained
 last known good snapshot when available.
-`hoopa core logs --lines 100 --follow` streams recent and new redacted logs.
+`hoopa core logs --lines 100 [--level debug|info|warning|error] [--match <substr>] [--follow]`
+streams filtered redacted logs, and `--direct-errors [--top N]` aggregates recent `DIRECT`
+dial timeouts/resets/EOFs (also surfaced in `hoopa doctor`) to help uncover unproxied domains.
 `hoopa core geodata check` works with the daemon offline. Configure the source
 URLs in `core.geodata_sources` before running `hoopa core geodata download`
-to refresh the cache for a future apply.
+or enabling opt-in scheduled refreshes with `hoopa core geodata refresh`.
 
 ## Extensible launch profiles and layered diagnostics
 
@@ -187,11 +205,13 @@ Inspect an alert with `hoopa events show <event-id> --json`. Its `diagnostic_com
 The [v0.2 CLI contract](specs/002-metering-health-alerts/contracts/cli-and-exit-codes-v2.md) defines these commands.
 
 ```text
-hoopa usage [summary | by-route | by-sub | by-node | by-process | by-domain]
-  [--window day|week|month] [--compare] [--offline] [--json]
+hoopa usage [summary | by-route | by-pool | by-sub | by-node | by-process | by-domain]
+  [--window day|week|month] [--compare] [--tz utc|local] [--top <n>]
+  [--trend hourly|daily] [--raw-bytes] [--export-csv] [--offline] [--json]
 hoopa quota [list | show <sub-name>] [--offline] [--json]
-hoopa health [status] [--sub <name>] [--route <name>] [--offline] [--json]
+hoopa health [status] [--sub <name>] [--route <name>] [--pool <name>] [--offline] [--json]
 hoopa health check [--sub <name> | --all] [--outage] [--json]
+hoopa breaker [list [--offline] | reset <target>] [--json]
 hoopa events [list | show <event-id>] [--offline] [--json]
 hoopa notify channels [--json]
 hoopa notify test <channel-name> [--json]
@@ -199,21 +219,21 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
   [--direct | --route <name>] [--shared true|false|unknown] [--json]
 ```
 
-Usage windows follow UTC calendar days, Monday-start weeks, and calendar months. `--compare` compares the two most recently completed periods of the selected kind. Custom ranges via `--from` and `--to` are outside the v0.2 CLI contract.
+Usage windows follow UTC calendar days, Monday-start weeks, and calendar months by default; `--tz local` aggregates local calendar boundaries using hourly buckets (configurable up to `93` days via `metering.retention_hourly_days`, transparently noting UTC daily fallback outside hourly retention). `--compare` compares the two most recently completed periods of the selected kind. Custom ranges via `--from` and `--to` are outside the v0.2 CLI contract.
 
 With `--offline`, usage, quota, health status, and event queries read the published `state/telemetry-ro.db` snapshot with zero reader filesystem writes. `health check`, `notify channels`, and `notify test` require a running daemon.
 
 ### Defaults and outbound requests
 
-- **Scheduled external monitoring is opt-in.** An unchanged `v0.1` home starts local metering and event recording with zero unsolicited external network requests. Scheduled subscription refresh, outage detection, and scheduled GFWList refresh default to `health.refresh.enabled: false`, `health.outage.enabled: false`, and `gfwlist.refresh.enabled: false` (with `gfwlist.refresh.auto_apply: false`).
+- **Scheduled external monitoring and traffic guardrails are opt-in.** An unchanged `v0.1` home starts local metering and event recording with zero unsolicited external network requests. Scheduled subscription refresh, outage detection, GFWList refresh, GeoData refresh, rule-set refresh, and bidirectional traffic guardrails all default to disabled (`health.refresh.enabled: false`, `health.outage.enabled: false`, `gfwlist.refresh.enabled: false`, `core.geodata_sources.refresh.enabled: false`, rule-set `refresh.enabled: false`, `auto_apply: false`, and `metering.guardrails.enabled: false` with default `action: alert`). Opt-in Fail-Closed circuit breaking (`action: reject`) rejects only the tripped pool/proxy target on multi-target routes (preserving `DIRECT`) or the tripped `pinned` route plus active connection close, records a top domain/process evidence snapshot, never falls back to `DIRECT`, and supports TTL expiry or manual `hoopa breaker reset <target>`.
 - **Outage checks require at least two independent probe targets.** Both scheduled checks and manual `health check --outage` rounds require direct HTTP `200` or `204` responses from at least two independent targets before probing route candidates. Direct checks follow zero redirects. With `health.outage.allow_loopback_targets: false` (the default), Hoopa rejects loopback targets and rejects loopback or unspecified peer IPs at dial time. Loopback targets can be enabled explicitly for local fixtures.
 - **External webhook channels are opt-in.** The `0600` file `config/notify.yaml` stores only references for webhook URLs, signing secrets, and headers. Use `url_file`, `secret_file`, and `headers_file` as applicable to point to separate, owner-only `0600` files. Both alert deliveries and test sends follow zero redirects and redact secrets from stdout, stderr, logs, and event history. See the [configuration schema](specs/002-metering-health-alerts/contracts/config-schemas-v2.md).
 
 ### What the reports measure
 
-- **Usage** totals come from cumulative Mihomo byte counters and separate proxied, `DIRECT`, and unattributed traffic. External routes report `unknown` with reason `external_route`. Core replacement and daemon downtime are recorded as explicit gaps such as `core_replaced_tail` and `daemon_downtime`. A window that overlaps only part of a gap reports its measured subtotal and incomplete coverage, with zero prorating at UTC midnight or other window boundaries.
-- **Quota** estimates keep provider-reported usage separate from `raw_local_delta_bytes`. Unknown sharing status (the default) and explicit `hoopa sub add --shared true` both yield `local_delta_is_lower_bound: true`. Use `--shared false` to declare single-device use.
-- **Health** reports plan quota, subscription refresh health, and live node availability independently. Without qualifying probe evidence, node availability is `unknown` with reason `no_probe_evidence`. A failed refresh preserves the last valid cached subscription.
+- **Usage** totals come from cumulative Mihomo byte counters and separate proxied, `DIRECT`, and unattributed traffic. `by-route` keeps inbound entry-route attribution while `by-pool` attributes outbound strategy groups (`hoopa-pool::*` / `hoopa-route::*` / `DIRECT`). Terminal output defaults to human-readable units (`KiB`/`MiB`/`GiB`) with `UP / DOWN / TOTAL / CONNS` (`observed_conns` sampled from observed connections; pass `--raw-bytes` for exact integers, while `--json` preserves the `v1` raw-byte contract). External routes report `unknown` with reason `external_route`. Core replacement and daemon downtime are recorded as explicit gaps such as `core_replaced_tail` and `daemon_downtime`. A window that overlaps only part of a gap reports its measured subtotal and incomplete coverage, with zero prorating at UTC midnight or other window boundaries.
+- **Quota** estimates keep provider-reported usage separate from `raw_local_delta_bytes`. Unknown sharing status (the default) and explicit `hoopa sub add --shared true` both yield `local_delta_is_lower_bound: true`. Use `--shared false` to declare single-device use. When provider `Subscription-Userinfo` is unavailable, optional local monthly budgets under `metering.guardrails.local_monthly_budgets` can provide warning/critical alerts.
+- **Health** reports plan quota, subscription refresh health, and live node availability independently across subscriptions, routes, and named pools (`pool_outage`). Without qualifying probe evidence, node availability is `unknown` with reason `no_probe_evidence`. A failed refresh preserves the last valid cached subscription.
 
 ## Architecture
 
@@ -221,8 +241,8 @@ With `--offline`, usage, quota, health status, and event queries read the publis
   [Upstream Sources]     Multiple Mihomo Subscriptions  +  External Proxies  +  (Planned) Tailscale
           │
           ▼
-  [Policy Compiler]      Local Whitelist/Blacklist + GFWList + Route Rules
-                         (mihomo -t validation · Fail-Closed · Atomic Rollback)
+  [Policy Compiler]      Local Whitelist/Reject/Blacklist + GFWList + Controlled Rule-Sets
+                         Named Pool DAG + Multi-Target & Pinned Rules (mihomo -t · Fail-Closed · Rollback)
           │
           ▼
   [Data Plane]           Official Unmodified Mihomo (Rule & Pinned Listeners)

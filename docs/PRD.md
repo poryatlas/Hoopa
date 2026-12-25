@@ -55,8 +55,10 @@ Hoopa explicitly distinguishes **three route semantics** (crucial because Mihomo
 | Route Type | Illustrative Example | Behavior & Guarantee |
 | --- | --- | --- |
 | **External Proxy Route** | `domestic` → `http://127.0.0.1:10802` | Points to a pre-existing external proxy. Hoopa manages route mapping, client env injection, and basic reachability/exit probes, without managing the upstream process. |
-| **Rule-Routed Exit** | `overseas` → Mihomo `10808` | Supports `custom` (local whitelist `DIRECT`, blacklist proxy group, and optional GFWList with conservative `@@` direct exceptions), `hybrid` (local whitelist/blacklist ahead of sanitized subscription inline rules), and `subscription` rule modes; unmatched traffic falls back to `DIRECT` unless the subscription rules specify `MATCH`. Covers everyday split-tunnel workstation traffic. |
-| **Pinned / Strict Exit** | `overseas-us`, `sub-backup` → dedicated Mihomo `listener` | Forces all non-loopback traffic entering that listener through a bound subscription/group. Enforces **Fail-Closed**: if a subscription refresh empties the bound group, compilation blocks activation or binds explicitly to `REJECT`. |
+| **Rule-Routed Exit** | `overseas` → Mihomo `10808` | Supports `custom` (local whitelist `DIRECT`, local `reject` `REJECT`, blacklist proxy group, and optional GFWList with conservative `@@` direct exceptions), `hybrid` (local whitelist/reject/blacklist ahead of sanitized subscription inline rules), `subscription`, and ordered multi-target `rules` mode (dispatching traffic to `DIRECT`, `REJECT`, `PROXY`, or portless named outbound pools while forbidding targets on isolated `pinned` routes). Covers everyday single-port split-tunnel workstation traffic. |
+| **Pinned / Strict Exit** | `overseas-us`, `sub-backup` → dedicated Mihomo `listener` | Forces all non-loopback traffic entering that listener through a bound subscription/group or isolated inline failover `tiers:`. Enforces **Fail-Closed**: if a subscription refresh empties the bound group or an opt-in circuit breaker trips, compilation blocks activation or binds explicitly to `REJECT`. |
+
+Portless **Named Outbound Pools** (`config/pools.yaml`) complement routes as internal strategy groups (leaf pools or bounded acyclic composite DAGs up to 3 levels supporting `select`, `url-test`, and `fallback`) referenced by multi-target `rule-routed` policies without occupying extra local ports or sharing selectors with `pinned` routes.
 
 ### On-Demand Userspace Tailscale Gate (`Gates` — Ingress, Planned)
 A symmetric, strictly optional control-plane abstraction for **time-bounded inbound access** to loopback services on headless workstations:
@@ -72,9 +74,9 @@ A symmetric, strictly optional control-plane abstraction for **time-bounded inbo
 - **Multi-Subscription Coexistence**: Cache and validate multiple subscriptions offline, isolate node names via subscription namespaces, safely skip built-in non-remote pseudo-nodes (`direct`, `reject`, `reject-drop`, `pass`, `compatible`), sanitize supported inline subscription `rules:`, and compile them into one official Mihomo runtime configuration so different routes can use different subscriptions concurrently.
 - **Layered Enhancement Pipeline** (inspired by Clash Verge Rev):
   1. Raw subscription caches + external proxy declarations (+ planned local Tailscale outbound declarations);
-  2. Local routing policy (whitelist, blacklist, optional GFWList with conservative domain-level `@@` direct exceptions and opt-in scheduled refresh) preserved across all refreshes;
-  3. Logical route definitions (rule-routed listeners with `custom`/`hybrid`/`subscription` rule modes, pinned Fail-Closed listeners, and optional route-level `select`/`url-test`/`fallback` failover strategies with manual override and `auto` return);
-  4. Machine runtime settings (bind addresses, controller API, DNS, GeoData paths) + optional validated override escape hatch.
+  2. Local routing policy (whitelist, reject, blacklist, optional GFWList with conservative domain-level `@@` direct exceptions, controlled open-source rule-sets fetched/sanitized by the control plane as inlined text/YAML or pinned local-only `.mrs` `type: file` providers, and ordered multi-target `rules:`) preserved across all refreshes, verifiable offline via `policy test`;
+  3. Named outbound pools (portless leaf and bounded DAG composite pools) and logical route definitions (rule-routed listeners with `custom`/`hybrid`/`subscription`/`rules` modes, pinned Fail-Closed listeners with optional inline failover `tiers:`, and route/pool-level `select`/`url-test`/`fallback` failover strategies with manual override and `auto` return);
+  4. Machine runtime settings (bind addresses, controller API, DNS, GeoData paths with opt-in scheduled refresh) + optional validated override escape hatch.
 - **Safe Activation & Rollback**: All changes run through pre-apply validation (`mihomo -t` + semantic checks for empty groups/missing targets), atomic daemon-owned publication, and automatic rollback to the last runtime-verified snapshot upon activation failure.
 - **Core Operations**: Official Mihomo start/stop/restart/logs, GeoData check & download, group/node listing and switching (including `best` fastest-node selection and `select <route> auto`), cancelable latency tests, and active connection inspection/closing.
 
@@ -113,14 +115,15 @@ Hoopa strictly separates three distinct signals so users can diagnose issues imm
 - **Accurate Local Metering Architecture**
   - **Do not rely solely on low-frequency polling of `/connections`**, which drops short-lived requests (API calls, quick TLS handshakes).
   - Anchor totals on persisted **cumulative core byte counters** in SQLite, segmented across core restarts, with explicit gap markers whenever telemetry collection is interrupted. Rate integration is treated as secondary estimation only.
-  - Attribute traffic by route, subscription, application/process, domain, and node where telemetry exists; separate `DIRECT` and unattributed bytes in rule-routed mode; mark external proxies without telemetry as `unknown`.
+  - Attribute traffic by inbound route (`by-route`), outbound strategy group/pool (`by-pool`), subscription, application/process, domain, and node where telemetry exists; separate `DIRECT` and unattributed bytes in rule-routed mode; mark external proxies without telemetry as `unknown`.
+  - Support opt-in bidirectional traffic guardrails (`metering.guardrails`, default disabled / `action: alert`) covering local monthly budgets, rolling-window total/upload burst alerts, single-connection large-transfer audits, and optional Fail-Closed circuit breaking (`action: reject`, never falling back to `DIRECT`).
 - **Subscription Health & All-Node Outage Detection**
   - **Subscription Validity Checks**: Verify HTTP reachability, parseable YAML with non-empty nodes, expiry countdown thresholds, and estimated remaining quota thresholds. When refresh fails, **keep serving the last valid cached subscription** and report *"subscription update failed"* separately from *"cached nodes still operational"*.
-  - **Anti-False-Positive Outage Detection**: Before raising an outage alert, rule out local host network loss and single probe-target failures, then run rate-limited batched re-probes. Distinguish **Route Outage** (all candidates of one route fail consecutively in a window) from **Subscription Outage** (all nodes of a subscription fail).
+  - **Anti-False-Positive Outage Detection**: Before raising an outage alert, rule out local host network loss and single probe-target failures, then run rate-limited batched re-probes. Distinguish **Route Outage**, **Pool Outage**, and **Subscription Outage**.
 
 ### 4.4 Layered Diagnostics (`doctor`)
 - **Evidence-Tiered `doctor`**:
-  - **Layer 1 (Ingress & Probe)**: Route availability, local listener ownership and reachability, active subscription snapshot & age, three-signal health status, and optional explicitly requested probe-observed exit IP/region.
+  - **Layer 1 (Ingress & Probe)**: Route availability, local listener ownership and reachability, active subscription snapshot & age, three-signal health status, recent `DIRECT` dial-error domain aggregation from redacted core logs, and optional explicitly requested probe-observed exit IP/region.
   - **Layer 2 (Client Path Attribution)**: Correlate a bounded foreground child's live TCP socket to the target managed listener and proxy records; whenever telemetry cannot prove the path, explicitly display *"client path unknown"*.
   - **Layer 3 (Anti-Leak Self-Check)**: Run a trusted, repeatable challenge-response adapter against the route and against a reserved, guaranteed-closed local proxy port; if the closed-port run still produces a fresh reply, report bypass risk (`NO_PROXY`, ambient overrides, or resident process reuse).
 - Application-level API checks (such as comparing AI provider model catalogs or streaming endpoints across routes) remain outside Hoopa's scope; callers needing them can invoke `hoopa run <route> -- <command>` from external scripts or upper-layer tools.
@@ -139,7 +142,7 @@ Hoopa strictly separates three distinct signals so users can diagnose issues imm
   - Event-driven subscriptions scoped by **route/subscription, event type, and severity**.
   - **Async, deduplicated delivery**: coalesce repeated failures, include affected scope plus a suggested `doctor` command, and emit a follow-up **recovery notification** when healthy again.
   - **Channels**: Terminal/Log, **DingTalk Webhook**, Generic Webhook (Feishu / Slack / Telegram / custom receivers), and optional local desktop notifications.
-  - **Key Events**: Subscription refresh failure, automatic config rollback, expiry/quota warning, route or subscription outage, optional high-transfer threshold alerts, and Tailscale Gate lifecycle notices (opened / expiring / closed).
+  - **Key Events**: Subscription refresh failure, automatic config rollback, expiry/quota warning, route/pool/subscription outage, opt-in traffic guardrail alerts & Fail-Closed circuit-breaker notices (local monthly budget, rolling burst, large connection, breaker trip/reset/expiry), and Tailscale Gate lifecycle notices (opened / expiring / closed).
 
 ---
 

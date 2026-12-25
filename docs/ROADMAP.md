@@ -13,6 +13,7 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 | **v0.1** | Core Control Plane & Daily Terminal Workflow | Linux SSH |
 | **v0.2** | Accurate Metering, Subscription Health & Proactive Alerts | Linux SSH |
 | **v0.2.1** | Practical Daily-Use Readiness (Subscription Compatibility, GFWList, Route Failover & Rule Modes) | Linux SSH |
+| **v0.2.2** | Multi-Target Routing, Named Outbound Pools, Controlled Rule-Sets & Traffic Guardrails | Linux SSH |
 | **v0.3** | Extensible Profiles, Layered Diagnostics & Userspace Tailscale | Linux SSH |
 | **v1.0** | Cross-Platform Support & Smooth Migration | Linux / macOS / Windows |
 | **Future** | Optional Pluggable Frontends & Ecosystem Extensions | Cross-platform |
@@ -92,6 +93,34 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 ### Exit Criteria
 - Real-world subscriptions mixing pseudo-nodes and third-party rules import cleanly without losing Fail-Closed safety guarantees.
 - Default `select` / `custom` configurations compile byte-for-byte identically to `v0.2.0` snapshots and pass all `v1` contract regression goldens.
+
+---
+
+## v0.2.2 — Multi-Target Routing, Named Outbound Pools, Controlled Rule-Sets & Traffic Guardrails
+
+**Goal**: Combine Clash-style single-port multi-target split routing, portless named outbound pools, cross-subscription failover tiers, controlled open-source rule-sets, and bidirectional traffic guardrails with Hoopa's strict `pinned` port isolation, zero unsolicited outbound network defaults, and `v1` backward compatibility.
+
+### Deliverables
+- **Quick Wins, Reject Rules & Daily Operations**:
+  - Recursive live leaf-node & cached-delay resolution in `hoopa groups` (`resolved_node`, `resolved_chain`, `resolved_delay_ms`) across nested auto/pool/tier groups.
+  - Persistent local `hoopa policy reject` (`whitelist -> reject -> blacklist -> gfwlist/sub -> MATCH` in `custom`/`hybrid`) and zero-network offline rule simulator `hoopa policy test <host-or-ip> [--route <name>]`.
+  - Opt-in GeoData scheduled refresh (`hoopa core geodata refresh`), filtered core logs (`--level`, `--match`, `--direct-errors`), `hoopa service render systemd`, and `hoopa daemon stop --with-core`.
+  - Upgraded `hoopa usage` terminal views (human-readable units, `UP / DOWN / TOTAL / CONNS`, `--raw-bytes`, `--top`, `--tz utc|local`, `--trend hourly|daily`, `--export-csv`, and hourly retention up to 93 days while keeping `--json` `v1` raw-byte compatibility).
+- **Named Outbound Pools (DAG), Tiered Failover & Single-Port Multi-Target Routing**:
+  - Separate `config/pools.yaml` + `hoopa pool <add|update|remove|list|show>` for portless leaf and bounded acyclic composite pools (max depth 3, `select`/`url-test`/`fallback`), sharing a collision-free namespace with routes across `groups`/`nodes`/`select`/`best`/`delay`/`pick`.
+  - Inline `--tier` cross-subscription failover on `pinned` routes (strictly isolated selectors) and `rule_mode: rules` on `rule-routed` routes consuming ordered global `rules:` in `config/routing.yaml` (`hoopa policy rule`), supporting `--default-target` and pure-dispatcher routes without route subscriptions while forbidding rules from targeting `pinned` routes.
+  - Pool-level `health status --pool` and `pool_outage` detection, `hoopa usage by-pool` outbound strategy attribution, and `hoopa conns list --pool` filtering.
+- **Controlled Open-Source Rule-Sets, `DIRECT` Error Discovery & Bidirectional Traffic Guardrails**:
+  - Dual-track controlled rule-sets (`hoopa policy ruleset <add|update|remove|list|show|refresh>`): Phase A `domain`/`ipcidr`/`classical` (`text`/`yaml`) fetched via explicit `--direct`/`--route`, sanitized, SHA256-cached, and inlined into `sub-rules` for hot reload; Phase B validated `.mrs` binaries pinned in `state/ruleset-blobs/` and mounted read-only under `mihomo-home/rulesets/` as local `type: file` `rule-providers` (never remote HTTP `rule-providers`).
+  - Recent `DIRECT` dial timeout/reset/EOF domain aggregation in `hoopa core logs --direct-errors` and `hoopa doctor`.
+  - Opt-in bidirectional traffic guardrails (`metering.guardrails.enabled: false`, default `action: alert`): local monthly budgets, rolling-window total/upload burst alerts, single-connection large-transfer audits, and opt-in Fail-Closed circuit breaker (`action: reject`, preserving `DIRECT` on multi-target routes, isolating `pinned` routes + closing active connections, recording top domain/process snapshots, with TTL expiry and `hoopa breaker list|reset`).
+
+> **Queued follow-up (`v0.2.x` / `v0.3`)**: Ambient terminal proxy inspection in `hoopa env status`, `hoopa-env on/switch --target <profile>`, opt-in multi-target `doctor` comparison probes, shell completion, `default_route` fallbacks, `config show/set`, and Tailscale coexistence presets remain queued for the next SSH ergonomics iteration.
+
+### Exit Criteria
+- Multi-target single-port routes dispatch to named pools, `DIRECT`, and `REJECT` while `pinned` routes keep isolated selectors and strict Fail-Closed semantics.
+- Controlled text/YAML rule-sets hot-reload cleanly via inlined `sub-rules` and `.mrs` rule-sets mount strictly via local read-only `type: file` providers with zero remote `rule-providers` URLs.
+- Opt-in guardrails default to disabled/alert-only, Fail-Closed breakers never fall back to `DIRECT`, and unchanged `v1` configurations remain 100% compatible with existing `v1`/`v2`/`v3` contract regressions.
 
 ---
 
