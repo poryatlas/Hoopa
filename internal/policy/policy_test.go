@@ -455,3 +455,94 @@ func TestUnitPolicyGFWListExplicitFetchAndUsage(t *testing.T) {
 		t.Fatal("failed fetch replaced the last valid GFWList pointer")
 	}
 }
+
+func TestUnitPolicyRejectAndOfflineTest(t *testing.T) {
+	c := policyCLI{t: t, home: t.TempDir()}
+	subFile := policyInput(t, "sub.yaml", []byte(`proxies:
+  - {name: HK-01, type: http, server: 127.0.0.1, port: 8080}
+rules:
+  - DOMAIN-SUFFIX,sub-direct.example,DIRECT
+  - DOMAIN-SUFFIX,sub-proxy.example,Proxy
+  - MATCH,Proxy
+`))
+	c.run(0, "sub", "add", "primary", "--file", subFile)
+	c.run(0, "route", "add", "split", "--type", "rule-routed", "--port", "28401", "--sub", "primary")
+	c.run(0, "route", "add", "hybrid", "--type", "rule-routed", "--port", "28402", "--sub", "primary", "--rule-mode", "hybrid")
+	c.run(0, "route", "add", "strict", "--type", "pinned", "--port", "28403", "--sub", "primary")
+	c.run(0, "route", "add", "corp", "--type", "external", "--url", "http://127.0.0.1:28409")
+	c.run(0, "route", "default", "set", "split")
+
+	// Reject list CRUD & normalization.
+	c.run(0, "policy", "reject", "add", "--type", "domain_suffix", ".Ads.Example.")
+	c.run(0, "policy", "reject", "add", "--type", "domain_suffix", "ads.example")
+	c.run(0, "policy", "reject", "add", "--type", "ip_cidr", "198.51.100.7/24")
+	data, _ := c.run(0, "policy", "reject", "list")
+	var listed struct {
+		List  string        `json:"list"`
+		Rules []policy.Rule `json:"rules"`
+	}
+	listed = policyData[struct {
+		List  string        `json:"list"`
+		Rules []policy.Rule `json:"rules"`
+	}](t, data)
+	wantReject := []policy.Rule{
+		{Type: "domain_suffix", Value: "ads.example"},
+		{Type: "ip_cidr", Value: "198.51.100.0/24"},
+	}
+	if listed.List != "reject" || !slices.Equal(listed.Rules, wantReject) {
+		t.Fatalf("unexpected reject list: %+v", listed)
+	}
+
+	// Whitelist beats reject, reject beats blacklist, blacklist beats GFWList/MATCH.
+	c.run(0, "policy", "whitelist", "add", "--type", "domain", "allow.ads.example")
+	c.run(0, "policy", "blacklist", "add", "--type", "domain_suffix", "ads.example")
+	c.run(0, "policy", "blacklist", "add", "--type", "domain_suffix", "blocked.example")
+
+	gfwFile := policyInput(t, "gfw.txt", []byte("||gfw.example\n@@||dl.gfw.example\n"))
+	c.run(0, "policy", "gfwlist", "update", "--file", gfwFile)
+	c.run(0, "policy", "gfwlist", "enable")
+
+	type testView struct {
+		Input     string `json:"input"`
+		InputKind string `json:"input_kind"`
+		Route     string `json:"route"`
+		RouteType string `json:"route_type"`
+		RuleMode  string `json:"rule_mode"`
+		Matched   bool   `json:"matched"`
+		Source    string `json:"source"`
+		Rule      string `json:"rule"`
+		Target    string `json:"target"`
+		Action    string `json:"action"`
+	}
+	check := func(args []string, wantSource, wantTarget, wantAction string) {
+		t.Helper()
+		raw, _ := c.run(0, append([]string{"policy", "test"}, args...)...)
+		got := policyData[testView](t, raw)
+		if !got.Matched || got.Source != wantSource || got.Target != wantTarget || got.Action != wantAction {
+			t.Fatalf("policy test %v = %+v, want source=%q target=%q action=%q", args, got, wantSource, wantTarget, wantAction)
+		}
+	}
+
+	// Uses default route ("split") when --route is omitted; also supports flag before/after target.
+	check([]string{"allow.ads.example"}, "whitelist", "DIRECT", "direct")
+	check([]string{"tracker.ads.example"}, "reject", "REJECT", "reject")
+	check([]string{"198.51.100.42"}, "reject", "REJECT", "reject")
+	check([]string{"api.blocked.example"}, "blacklist", "hoopa-route::split", "proxy")
+	check([]string{"dl.gfw.example"}, "gfwlist-direct", "DIRECT", "direct")
+	check([]string{"news.gfw.example"}, "gfwlist-proxy", "hoopa-route::split", "proxy")
+	check([]string{"unmatched.example"}, "match", "DIRECT", "direct")
+	check([]string{"--route", "hybrid", "sub-direct.example"}, "subscription", "DIRECT", "direct")
+	check([]string{"sub-proxy.example", "--route", "hybrid"}, "subscription", "hoopa-route::hybrid", "proxy")
+	check([]string{"unmatched.example", "--route", "hybrid"}, "subscription", "hoopa-route::hybrid", "proxy")
+	check([]string{"tracker.ads.example", "--route", "strict"}, "pinned", "hoopa-route::strict", "proxy")
+	check([]string{"example.org", "--route", "corp"}, "external", "http://127.0.0.1:28409", "external")
+
+	// Reject removal works cleanly.
+	c.run(0, "policy", "reject", "remove", "--type", "domain_suffix", "ads.example")
+	check([]string{"tracker.ads.example"}, "blacklist", "hoopa-route::split", "proxy")
+
+	// Invalid inputs fail cleanly with exit 3 or 2.
+	c.run(2, "policy", "test")
+	c.run(3, "policy", "test", "not a host")
+	c.run(6, "policy", "test", "example.org", "--route", "missing")
+}

@@ -92,8 +92,10 @@ func rulesFor(policy *RoutingPolicy, list string) (*[]Rule, error) {
 		return &policy.Whitelist, nil
 	case "blacklist":
 		return &policy.Blacklist, nil
+	case "reject":
+		return &policy.Reject, nil
 	default:
-		return nil, invalidf("policy list must be whitelist or blacklist")
+		return nil, invalidf("policy list must be whitelist, blacklist, or reject")
 	}
 }
 

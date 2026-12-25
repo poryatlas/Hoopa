@@ -1,0 +1,376 @@
+package compiler
+
+import (
+	"errors"
+	"io/fs"
+	"net/netip"
+	"slices"
+	"strings"
+
+	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/policy"
+	"github.com/poryatlas/hoopa/internal/route"
+	"github.com/poryatlas/hoopa/internal/store"
+	"github.com/poryatlas/hoopa/internal/sub"
+)
+
+// CompiledRule represents one ordered Mihomo routing rule with provenance for
+// both YAML emission and offline policy simulation.
+type CompiledRule struct {
+	Source    string
+	MatchType string
+	Value     string
+	Target    string
+	NoResolve bool
+}
+
+func (r CompiledRule) MihomoRule() string {
+	if r.MatchType == "MATCH" {
+		return "MATCH," + r.Target
+	}
+	rule := r.MatchType + "," + r.Value + "," + r.Target
+	if r.NoResolve {
+		rule += ",no-resolve"
+	}
+	return rule
+}
+
+func compiledFromPolicyRule(source string, entry policy.Rule, target string) CompiledRule {
+	matchType := strings.ReplaceAll(strings.ToUpper(entry.Type), "_", "-")
+	noResolve := entry.Type == "ip_cidr" || entry.Type == "ip_cidr6" || entry.Type == "geoip"
+	return CompiledRule{
+		Source:    source,
+		MatchType: matchType,
+		Value:     entry.Value,
+		Target:    target,
+		NoResolve: noResolve,
+	}
+}
+
+func compiledFromSubRule(entry sub.SubRule, target string) CompiledRule {
+	resolved := target
+	switch entry.Action {
+	case "direct":
+		resolved = "DIRECT"
+	case "reject":
+		resolved = "REJECT"
+	}
+	return CompiledRule{
+		Source:    "subscription",
+		MatchType: entry.MatchType,
+		Value:     entry.Value,
+		Target:    resolved,
+		NoResolve: entry.NoResolve,
+	}
+}
+
+// compileSplitRules produces the ordered, deduplicated rule stack for a
+// rule-routed listener. In custom and hybrid modes, local priority is
+// whitelist -> reject -> blacklist -> gfwlist/subscription -> MATCH.
+func compileSplitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string) []CompiledRule {
+	rules := make([]CompiledRule, 0, len(p.Whitelist)+len(p.Reject)+len(p.Blacklist)+len(gfw.DirectDomains)+len(gfw.ProxyDomains)+len(subRules)+1)
+	terminal := CompiledRule{Source: "match", MatchType: "MATCH", Target: "DIRECT"}
+	switch mode {
+	case "", "custom":
+		for _, entry := range p.Whitelist {
+			rules = append(rules, compiledFromPolicyRule("whitelist", entry, "DIRECT"))
+		}
+		for _, entry := range p.Reject {
+			rules = append(rules, compiledFromPolicyRule("reject", entry, "REJECT"))
+		}
+		for _, entry := range p.Blacklist {
+			rules = append(rules, compiledFromPolicyRule("blacklist", entry, target))
+		}
+		for _, domain := range gfw.DirectDomains {
+			rules = append(rules, CompiledRule{Source: "gfwlist-direct", MatchType: "DOMAIN-SUFFIX", Value: domain, Target: "DIRECT"})
+		}
+		for _, domain := range gfw.ProxyDomains {
+			rules = append(rules, CompiledRule{Source: "gfwlist-proxy", MatchType: "DOMAIN-SUFFIX", Value: domain, Target: target})
+		}
+	case "hybrid":
+		for _, entry := range p.Whitelist {
+			rules = append(rules, compiledFromPolicyRule("whitelist", entry, "DIRECT"))
+		}
+		for _, entry := range p.Reject {
+			rules = append(rules, compiledFromPolicyRule("reject", entry, "REJECT"))
+		}
+		for _, entry := range p.Blacklist {
+			rules = append(rules, compiledFromPolicyRule("blacklist", entry, target))
+		}
+		for _, entry := range subRules {
+			if entry.MatchType == "MATCH" {
+				terminal = compiledFromSubRule(entry, target)
+				break
+			}
+			rules = append(rules, compiledFromSubRule(entry, target))
+		}
+	case "subscription":
+		for _, entry := range subRules {
+			if entry.MatchType == "MATCH" {
+				terminal = compiledFromSubRule(entry, target)
+				break
+			}
+			rules = append(rules, compiledFromSubRule(entry, target))
+		}
+	}
+	seen := make(map[string]struct{}, len(rules))
+	unique := rules[:0]
+	for _, entry := range rules {
+		rendered := entry.MihomoRule()
+		if _, exists := seen[rendered]; !exists {
+			unique = append(unique, entry)
+			seen[rendered] = struct{}{}
+		}
+	}
+	return append(unique, terminal)
+}
+
+func splitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string) []string {
+	compiled := compileSplitRules(mode, p, gfw, subRules, target)
+	rendered := make([]string, len(compiled))
+	for i, rule := range compiled {
+		rendered[i] = rule.MihomoRule()
+	}
+	return rendered
+}
+
+// PolicyTestResult describes the deterministic offline rule evaluation outcome
+// for a single domain or IP address on a declared route.
+type PolicyTestResult struct {
+	Input     string `json:"input"`
+	InputKind string `json:"input_kind"`
+	Route     string `json:"route"`
+	RouteType string `json:"route_type"`
+	RuleMode  string `json:"rule_mode,omitempty"`
+	Matched   bool   `json:"matched"`
+	Source    string `json:"source"`
+	MatchType string `json:"match_type,omitempty"`
+	RuleValue string `json:"rule_value,omitempty"`
+	Rule      string `json:"rule"`
+	Target    string `json:"target"`
+	Action    string `json:"action"`
+	RuleIndex int    `json:"rule_index,omitempty"`
+}
+
+// EvaluatePolicy simulates routing policy matching completely offline without
+// modifying state or making external network requests.
+func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestResult, error) {
+	inputKind, normalizedInput, addr, err := parsePolicyTestInput(rawInput)
+	if err != nil {
+		return PolicyTestResult{}, err
+	}
+	lock, err := paths.LockConfig(false)
+	if err != nil {
+		return PolicyTestResult{}, err
+	}
+	defer lock.Close()
+	cfg, err := lock.LoadConfig()
+	if err != nil {
+		return PolicyTestResult{}, err
+	}
+	routesFile, err := route.LoadRoutes(lock)
+	if err != nil {
+		return PolicyTestResult{}, err
+	}
+	selected, err := selectRouteForPolicyTest(routesFile.Routes, cfg.DefaultRoute, routeName)
+	if err != nil {
+		return PolicyTestResult{}, err
+	}
+	if err := selected.Validate(); err != nil {
+		return PolicyTestResult{}, err
+	}
+	base := PolicyTestResult{
+		Input:     normalizedInput,
+		InputKind: inputKind,
+		Route:     selected.Name,
+		RouteType: string(selected.Type),
+	}
+	switch selected.Type {
+	case route.External:
+		base.Matched = true
+		base.Source = "external"
+		base.Rule = "EXTERNAL"
+		base.Target = selected.ProxyURL
+		base.Action = "external"
+		return base, nil
+	case route.Pinned:
+		base.Matched = true
+		base.Source = "pinned"
+		base.Rule = "PINNED"
+		base.Target = "hoopa-route::" + selected.Name
+		base.Action = "proxy"
+		return base, nil
+	}
+
+	cache, err := openReadOnlyRole(paths.CacheDir)
+	if err != nil {
+		return PolicyTestResult{}, err
+	}
+	if cache != nil {
+		defer cache.Close()
+	}
+	routing, err := policy.LoadRoutingPolicy(lock.Root())
+	if err != nil {
+		return PolicyTestResult{}, err
+	}
+	gfwlist, err := policy.LoadGFWList(cache, routing.GFWList.Enabled)
+	if err != nil {
+		return PolicyTestResult{}, err
+	}
+	ruleMode := selected.EffectiveRuleMode()
+	base.RuleMode = ruleMode
+	var subRules []sub.SubRule
+	if src := selected.EffectiveRuleSource(); src != "" {
+		if _, err := sub.LoadSource(lock.Root(), src); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return PolicyTestResult{}, invalidf("route %q references undeclared subscription %q", selected.Name, src)
+			}
+			return PolicyTestResult{}, err
+		}
+		cached, err := sub.LoadCached(cache, src)
+		if err != nil {
+			return PolicyTestResult{}, err
+		}
+		subRules = cached.Rules
+	}
+	target := "hoopa-route::" + selected.Name
+	compiled := compileSplitRules(ruleMode, routing, gfwlist, subRules, target)
+
+	var geoSiteData, geoIPData []byte
+	var geoSiteLoaded, geoIPLoaded bool
+	for idx, rule := range compiled {
+		matched, err := matchCompiledRule(rule, inputKind, normalizedInput, addr, func() ([]byte, error) {
+			if !geoSiteLoaded {
+				var readErr error
+				geoSiteData, _, readErr = core.ReadGeoData(cache, cfg.Core.GeoDataDir, core.GeoSiteFile)
+				if readErr != nil {
+					return nil, invalidf("required %s is unreadable: %v", core.GeoSiteFile, store.Redact(readErr.Error()))
+				}
+				geoSiteLoaded = true
+			}
+			return geoSiteData, nil
+		}, func() ([]byte, error) {
+			if !geoIPLoaded {
+				var readErr error
+				geoIPData, _, readErr = core.ReadGeoData(cache, cfg.Core.GeoDataDir, core.GeoIPFile)
+				if readErr != nil {
+					return nil, invalidf("required %s is unreadable: %v", core.GeoIPFile, store.Redact(readErr.Error()))
+				}
+				geoIPLoaded = true
+			}
+			return geoIPData, nil
+		})
+		if err != nil {
+			return PolicyTestResult{}, err
+		}
+		if matched {
+			base.Matched = true
+			base.Source = rule.Source
+			base.MatchType = rule.MatchType
+			base.RuleValue = rule.Value
+			base.Rule = rule.MihomoRule()
+			base.Target = rule.Target
+			base.Action = actionForTarget(rule.Target)
+			base.RuleIndex = idx + 1
+			return base, nil
+		}
+	}
+	return base, nil
+}
+
+func parsePolicyTestInput(raw string) (kind, normalized string, addr netip.Addr, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n/,") {
+		return "", "", netip.Addr{}, invalidf("policy test target must be a valid domain or IP address")
+	}
+	if parsed, parseErr := netip.ParseAddr(trimmed); parseErr == nil {
+		parsed = parsed.Unmap()
+		return "ip", parsed.String(), parsed, nil
+	}
+	domain := strings.ToLower(strings.TrimSuffix(trimmed, "."))
+	if !policy.ValidDomain(domain) {
+		return "", "", netip.Addr{}, invalidf("policy test target must be a valid domain or IP address")
+	}
+	return "domain", domain, netip.Addr{}, nil
+}
+
+func selectRouteForPolicyTest(routes []route.Route, defaultRoute, requested string) (route.Route, error) {
+	if requested != "" {
+		idx := slices.IndexFunc(routes, func(r route.Route) bool { return r.Name == requested })
+		if idx < 0 {
+			return route.Route{}, &route.UnavailableError{Route: requested, Code: "route_not_found"}
+		}
+		return routes[idx], nil
+	}
+	if defaultRoute != "" {
+		if idx := slices.IndexFunc(routes, func(r route.Route) bool { return r.Name == defaultRoute }); idx >= 0 {
+			return routes[idx], nil
+		}
+	}
+	var ruleRouted []route.Route
+	for _, r := range routes {
+		if r.Type == route.RuleRouted {
+			ruleRouted = append(ruleRouted, r)
+		}
+	}
+	if len(ruleRouted) == 1 {
+		return ruleRouted[0], nil
+	}
+	if len(routes) == 0 {
+		return route.Route{}, invalidf("no routes declared; add a route or specify --route")
+	}
+	return route.Route{}, invalidf("specify --route <name> or set a default route")
+}
+
+func matchCompiledRule(rule CompiledRule, inputKind, domain string, addr netip.Addr, loadGeoSite, loadGeoIP func() ([]byte, error)) (bool, error) {
+	switch rule.MatchType {
+	case "MATCH":
+		return true, nil
+	case "DOMAIN":
+		return inputKind == "domain" && domain == rule.Value, nil
+	case "DOMAIN-SUFFIX":
+		return inputKind == "domain" && (domain == rule.Value || strings.HasSuffix(domain, "."+rule.Value)), nil
+	case "DOMAIN-KEYWORD":
+		return inputKind == "domain" && strings.Contains(domain, rule.Value), nil
+	case "GEOSITE":
+		if inputKind != "domain" {
+			return false, nil
+		}
+		data, err := loadGeoSite()
+		if err != nil {
+			return false, err
+		}
+		return core.MatchGeoSite(data, rule.Value, domain)
+	case "IP-CIDR", "IP-CIDR6":
+		if inputKind != "ip" {
+			return false, nil
+		}
+		prefix, err := netip.ParsePrefix(rule.Value)
+		if err != nil {
+			return false, nil
+		}
+		return prefix.Addr().Is4() == addr.Is4() && prefix.Contains(addr), nil
+	case "GEOIP":
+		if inputKind != "ip" {
+			return false, nil
+		}
+		data, err := loadGeoIP()
+		if err != nil {
+			return false, err
+		}
+		return core.MatchGeoIP(data, rule.Value, addr)
+	default:
+		return false, nil
+	}
+}
+
+func actionForTarget(target string) string {
+	switch target {
+	case "DIRECT":
+		return "direct"
+	case "REJECT":
+		return "reject"
+	default:
+		return "proxy"
+	}
+}

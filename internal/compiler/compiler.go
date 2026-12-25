@@ -394,57 +394,6 @@ func checkDialerClosure(routeName string, candidates []string, eligible map[stri
 	return nil
 }
 
-func splitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string) []string {
-	rules := make([]string, 0, len(p.Whitelist)+len(p.Blacklist)+len(gfw.DirectDomains)+len(gfw.ProxyDomains)+len(subRules)+1)
-	terminal := "MATCH,DIRECT"
-	switch mode {
-	case "", "custom":
-		for _, entry := range p.Whitelist {
-			rules = append(rules, entry.MihomoRule("DIRECT"))
-		}
-		for _, entry := range p.Blacklist {
-			rules = append(rules, entry.MihomoRule(target))
-		}
-		for _, domain := range gfw.DirectDomains {
-			rules = append(rules, policy.Rule{Type: "domain_suffix", Value: domain}.MihomoRule("DIRECT"))
-		}
-		for _, domain := range gfw.ProxyDomains {
-			rules = append(rules, policy.Rule{Type: "domain_suffix", Value: domain}.MihomoRule(target))
-		}
-	case "hybrid":
-		for _, entry := range p.Whitelist {
-			rules = append(rules, entry.MihomoRule("DIRECT"))
-		}
-		for _, entry := range p.Blacklist {
-			rules = append(rules, entry.MihomoRule(target))
-		}
-		for _, entry := range subRules {
-			if entry.MatchType == "MATCH" {
-				terminal = entry.MihomoRule(target)
-				break
-			}
-			rules = append(rules, entry.MihomoRule(target))
-		}
-	case "subscription":
-		for _, entry := range subRules {
-			if entry.MatchType == "MATCH" {
-				terminal = entry.MihomoRule(target)
-				break
-			}
-			rules = append(rules, entry.MihomoRule(target))
-		}
-	}
-	seen := make(map[string]struct{}, len(rules))
-	unique := rules[:0]
-	for _, entry := range rules {
-		if _, exists := seen[entry]; !exists {
-			unique = append(unique, entry)
-			seen[entry] = struct{}{}
-		}
-	}
-	return append(unique, terminal)
-}
-
 type yamlField struct {
 	key   string
 	value any
