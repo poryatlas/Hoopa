@@ -32,6 +32,13 @@ type ProvenanceRoute struct {
 	EligibleCandidates []string `json:"eligible_candidates"`
 }
 
+type ProvenancePool struct {
+	Name               string   `json:"name"`
+	Kind               string   `json:"kind"`
+	EmptyRejected      bool     `json:"empty_rejected"`
+	EligibleCandidates []string `json:"eligible_candidates"`
+}
+
 // PublicationProvenance captures content-addressed subscription registration
 // and route-candidate provenance independently of v0.1's content-only snapshot_id.
 type PublicationProvenance struct {
@@ -39,6 +46,7 @@ type PublicationProvenance struct {
 	SnapshotID    string                   `json:"snapshot_id"`
 	Subscriptions []ProvenanceSubscription `json:"subscriptions"`
 	Routes        []ProvenanceRoute        `json:"routes"`
+	Pools         []ProvenancePool         `json:"pools,omitempty"`
 }
 
 func (p PublicationProvenance) Canonical() (PublicationProvenance, []byte, string, error) {
@@ -76,6 +84,20 @@ func (p PublicationProvenance) Canonical() (PublicationProvenance, []byte, strin
 	slices.SortFunc(norm.Routes, func(a, b ProvenanceRoute) int {
 		return strings.Compare(a.Name, b.Name)
 	})
+	if len(p.Pools) > 0 {
+		norm.Pools = make([]ProvenancePool, len(p.Pools))
+		for i, pool := range p.Pools {
+			norm.Pools[i] = ProvenancePool{
+				Name:               pool.Name,
+				Kind:               pool.Kind,
+				EmptyRejected:      pool.EmptyRejected,
+				EligibleCandidates: slices.Clone(nonNilSlice(pool.EligibleCandidates)),
+			}
+		}
+		slices.SortFunc(norm.Pools, func(a, b ProvenancePool) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+	}
 	raw, err := CanonicalJSON(norm)
 	if err != nil {
 		return PublicationProvenance{}, nil, "", err

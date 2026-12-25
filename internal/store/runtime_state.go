@@ -53,24 +53,41 @@ type RuntimeSnapshot struct {
 	SubscriptionDigests map[string]string `json:"subscription_digests"`
 	GeoDataDigests      map[string]string `json:"geodata_digests"`
 	Routes              []SnapshotRoute   `json:"routes"`
+	Pools               []SnapshotPool    `json:"pools,omitempty"`
 }
 
 type SnapshotRoute struct {
+	Name           string   `json:"name"`
+	Type           string   `json:"type"`
+	ListenHost     string   `json:"listen_host"`
+	ListenPort     uint16   `json:"listen_port"`
+	ProxyURL       string   `json:"proxy_url"`
+	NoProxy        []string `json:"no_proxy"`
+	GroupName      string   `json:"group_name"`
+	AutoGroupName  string   `json:"auto_group_name,omitempty"`
+	TierGroupNames []string `json:"tier_group_names,omitempty"`
+	Strategy       string   `json:"strategy,omitempty"`
+	ListenerName   string   `json:"listener_name"`
+	SubruleName    string   `json:"subrule_name,omitempty"`
+	RuleMode       string   `json:"rule_mode,omitempty"`
+	DefaultTarget  string   `json:"default_target,omitempty"`
+	EmptyPolicy    string   `json:"empty_policy"`
+	EmptyRejected  bool     `json:"empty_rejected"`
+	Candidates     []string `json:"candidates"`
+}
+
+// SnapshotPool records one compiled portless outbound pool inside manifest.json.
+type SnapshotPool struct {
 	Name          string   `json:"name"`
-	Type          string   `json:"type"`
-	ListenHost    string   `json:"listen_host"`
-	ListenPort    uint16   `json:"listen_port"`
-	ProxyURL      string   `json:"proxy_url"`
-	NoProxy       []string `json:"no_proxy"`
+	Kind          string   `json:"kind"`
 	GroupName     string   `json:"group_name"`
 	AutoGroupName string   `json:"auto_group_name,omitempty"`
 	Strategy      string   `json:"strategy,omitempty"`
-	ListenerName  string   `json:"listener_name"`
-	SubruleName   string   `json:"subrule_name,omitempty"`
-	RuleMode      string   `json:"rule_mode,omitempty"`
 	EmptyPolicy   string   `json:"empty_policy"`
 	EmptyRejected bool     `json:"empty_rejected"`
+	Members       []string `json:"members"`
 	Candidates    []string `json:"candidates"`
+	ChildPools    []string `json:"child_pools,omitempty"`
 }
 
 type ApplyTransaction struct {
@@ -201,6 +218,13 @@ func (r SnapshotRoute) MarshalJSON() ([]byte, error) {
 	r.NoProxy = nonNilSlice(r.NoProxy)
 	r.Candidates = nonNilSlice(r.Candidates)
 	return CanonicalJSON(wire(r))
+}
+
+func (p SnapshotPool) MarshalJSON() ([]byte, error) {
+	type wire SnapshotPool
+	p.Members = nonNilSlice(p.Members)
+	p.Candidates = nonNilSlice(p.Candidates)
+	return CanonicalJSON(wire(p))
 }
 
 func (t ApplyTransaction) MarshalJSON() ([]byte, error) {

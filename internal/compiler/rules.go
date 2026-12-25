@@ -125,13 +125,85 @@ func compileSplitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRu
 	return append(unique, terminal)
 }
 
-func splitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string) []string {
-	compiled := compileSplitRules(mode, p, gfw, subRules, target)
+func resolveRuleTarget(raw, routeTarget string, poolTargets map[string]string, routeNames map[string]struct{}) (string, error) {
+	switch raw {
+	case "DIRECT", "REJECT":
+		return raw, nil
+	case "PROXY":
+		if routeTarget == "" {
+			return "", invalidf("rule target PROXY requires route subscriptions")
+		}
+		return routeTarget, nil
+	default:
+		if group, ok := poolTargets[raw]; ok {
+			return group, nil
+		}
+		if _, isRoute := routeNames[raw]; isRoute {
+			return "", invalidf("routing rules cannot target route %q; declare an internal pool instead", raw)
+		}
+		return "", invalidf("routing rule references undeclared pool %q", raw)
+	}
+}
+
+// compileOrderedRules builds the Mihomo sub-rule sequence for rule_mode: rules
+// using routing.yaml's global ordered rules: list and the route's default_target.
+func compileOrderedRules(p policy.RoutingPolicy, gfw policy.GFWListRules, routeTarget, defaultTarget string, poolTargets map[string]string, routeNames map[string]struct{}) ([]CompiledRule, error) {
+	resolvedDefault, err := resolveRuleTarget(defaultTarget, routeTarget, poolTargets, routeNames)
+	if err != nil {
+		return nil, err
+	}
+	rules := make([]CompiledRule, 0, len(p.Rules)+1)
+	for _, entry := range p.Rules {
+		resolvedTarget, err := resolveRuleTarget(entry.Target, routeTarget, poolTargets, routeNames)
+		if err != nil {
+			return nil, err
+		}
+		switch entry.Type {
+		case "whitelist":
+			for _, w := range p.Whitelist {
+				rules = append(rules, compiledFromPolicyRule("rules:whitelist", w, resolvedTarget))
+			}
+		case "reject":
+			for _, r := range p.Reject {
+				rules = append(rules, compiledFromPolicyRule("rules:reject", r, resolvedTarget))
+			}
+		case "blacklist":
+			for _, b := range p.Blacklist {
+				rules = append(rules, compiledFromPolicyRule("rules:blacklist", b, resolvedTarget))
+			}
+		case "gfwlist":
+			for _, domain := range gfw.DirectDomains {
+				rules = append(rules, CompiledRule{Source: "rules:gfwlist-direct", MatchType: "DOMAIN-SUFFIX", Value: domain, Target: "DIRECT"})
+			}
+			for _, domain := range gfw.ProxyDomains {
+				rules = append(rules, CompiledRule{Source: "rules:gfwlist-proxy", MatchType: "DOMAIN-SUFFIX", Value: domain, Target: resolvedTarget})
+			}
+		default:
+			rules = append(rules, compiledFromPolicyRule("rules", policy.Rule{Type: entry.Type, Value: entry.Value}, resolvedTarget))
+		}
+	}
+	seen := make(map[string]struct{}, len(rules))
+	unique := rules[:0]
+	for _, entry := range rules {
+		rendered := entry.MihomoRule()
+		if _, exists := seen[rendered]; !exists {
+			unique = append(unique, entry)
+			seen[rendered] = struct{}{}
+		}
+	}
+	return append(unique, CompiledRule{Source: "match", MatchType: "MATCH", Target: resolvedDefault}), nil
+}
+
+func renderCompiledRules(compiled []CompiledRule) []string {
 	rendered := make([]string, len(compiled))
 	for i, rule := range compiled {
 		rendered[i] = rule.MihomoRule()
 	}
 	return rendered
+}
+
+func splitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string) []string {
+	return renderCompiledRules(compileSplitRules(mode, p, gfw, subRules, target))
 }
 
 // PolicyTestResult describes the deterministic offline rule evaluation outcome
@@ -219,22 +291,46 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 	}
 	ruleMode := selected.EffectiveRuleMode()
 	base.RuleMode = ruleMode
-	var subRules []sub.SubRule
-	if src := selected.EffectiveRuleSource(); src != "" {
-		if _, err := sub.LoadSource(lock.Root(), src); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return PolicyTestResult{}, invalidf("route %q references undeclared subscription %q", selected.Name, src)
-			}
-			return PolicyTestResult{}, err
-		}
-		cached, err := sub.LoadCached(cache, src)
+	var compiled []CompiledRule
+	if ruleMode == "rules" {
+		poolsFile, err := route.LoadPools(lock)
 		if err != nil {
 			return PolicyTestResult{}, err
 		}
-		subRules = cached.Rules
+		poolTargets := make(map[string]string, len(poolsFile.Pools))
+		for _, p := range poolsFile.Pools {
+			poolTargets[p.Name] = "hoopa-pool::" + p.Name
+		}
+		routeNames := make(map[string]struct{}, len(routesFile.Routes))
+		for _, r := range routesFile.Routes {
+			routeNames[r.Name] = struct{}{}
+		}
+		routeTarget := ""
+		if !selected.IsPureDispatcher() {
+			routeTarget = "hoopa-route::" + selected.Name
+		}
+		compiled, err = compileOrderedRules(routing, gfwlist, routeTarget, selected.EffectiveDefaultTarget(), poolTargets, routeNames)
+		if err != nil {
+			return PolicyTestResult{}, err
+		}
+	} else {
+		var subRules []sub.SubRule
+		if src := selected.EffectiveRuleSource(); src != "" {
+			if _, err := sub.LoadSource(lock.Root(), src); err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return PolicyTestResult{}, invalidf("route %q references undeclared subscription %q", selected.Name, src)
+				}
+				return PolicyTestResult{}, err
+			}
+			cached, err := sub.LoadCached(cache, src)
+			if err != nil {
+				return PolicyTestResult{}, err
+			}
+			subRules = cached.Rules
+		}
+		target := "hoopa-route::" + selected.Name
+		compiled = compileSplitRules(ruleMode, routing, gfwlist, subRules, target)
 	}
-	target := "hoopa-route::" + selected.Name
-	compiled := compileSplitRules(ruleMode, routing, gfwlist, subRules, target)
 
 	var geoSiteData, geoIPData []byte
 	var geoSiteLoaded, geoIPLoaded bool
