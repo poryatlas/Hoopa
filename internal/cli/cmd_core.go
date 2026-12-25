@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
@@ -14,9 +16,10 @@ import (
 )
 
 const (
-	coreUsage    = "hoopa core <start|stop|restart|status|logs|geodata>"
-	coreLogUsage = "hoopa core logs [--lines N] [--follow] [--json]"
-	geoDataFlags = " [--direct | --route <name>] [--json]"
+	coreUsage          = "hoopa core <start|stop|restart|status|logs|geodata>"
+	coreLogUsage       = "hoopa core logs [--lines N] [--level debug|info|warning|error] [--match <substr>] [--follow] [--json]"
+	geoDataFlags       = " [--direct | --route <name>] [--json]"
+	geoDataRefreshHelp = "hoopa core geodata refresh [--enable | --disable] [--interval <sec>] [--auto-apply <true|false>] [--geoip-url <url>] [--geosite-url <url>] [--direct | --route <name>] [--json]"
 )
 
 func coreSynopsis(operation, sub string) string {
@@ -26,8 +29,11 @@ func coreSynopsis(operation, sub string) string {
 	case "logs":
 		return coreLogUsage
 	case "geodata":
+		if sub == "refresh" {
+			return geoDataRefreshHelp
+		}
 		if sub != "check" && sub != "download" {
-			sub = "<check|download>"
+			sub = "<check|download|refresh>"
 		}
 		return "hoopa core geodata " + sub + geoDataFlags
 	}
@@ -111,14 +117,33 @@ func (a App) coreLogs(inv Invocation, args []string) error {
 	flags := commandFlags("core logs")
 	lines := flags.Int("lines", core.DefaultLogLines, "number of recent lines")
 	follow := flags.Bool("follow", false, "follow new log lines")
+	level := flags.String("level", "", "minimum log level (debug|info|warning|error)")
+	match := flags.String("match", "", "case-insensitive substring filter")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *lines < 1 || *lines > core.MaxLogLines {
 		return commandUsage("Expected --lines between 1 and 5000", coreLogUsage)
+	}
+	normalizedLevel, err := core.ParseLogLevel(*level)
+	if err != nil {
+		return commandUsage(err.Error(), coreLogUsage)
+	}
+	if len(*match) > 256 {
+		return commandUsage("--match must be at most 256 bytes", coreLogUsage)
 	}
 	client, err := a.openControlClient(inv.Paths)
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/v1/core/logs?lines=%d&follow=%t", *lines, *follow)
+	query := url.Values{
+		"lines":  {strconv.Itoa(*lines)},
+		"follow": {strconv.FormatBool(*follow)},
+	}
+	if normalizedLevel != "" {
+		query.Set("level", normalizedLevel)
+	}
+	if *match != "" {
+		query.Set("match", *match)
+	}
+	path := withQuery("/v1/core/logs", query)
 	if *follow {
 		ctx, cancel := commandContext(0)
 		defer cancel()
@@ -196,10 +221,13 @@ func followCoreLogs(ctx context.Context, inv Invocation, client *controlClient, 
 }
 
 func (a App) coreGeoData(inv Invocation, args []string) error {
-	if len(args) == 0 || (args[0] != "check" && args[0] != "download") {
-		return commandUsage("Expected geodata check or download", coreSynopsis("geodata", ""))
+	if len(args) == 0 || (args[0] != "check" && args[0] != "download" && args[0] != "refresh") {
+		return commandUsage("Expected geodata check, download, or refresh", coreSynopsis("geodata", ""))
 	}
 	op := args[0]
+	if op == "refresh" {
+		return a.coreGeoDataRefresh(inv, args[1:])
+	}
 	usage := coreSynopsis("geodata", op)
 	flags := commandFlags("core geodata " + op)
 	fetchFlags := addFetchFlags(flags)
@@ -246,4 +274,90 @@ func (a App) coreGeoData(inv Invocation, args []string) error {
 		}
 	}
 	return nil
+}
+
+func (a App) coreGeoDataRefresh(inv Invocation, args []string) error {
+	if len(args) == 0 {
+		view, err := core.GetGeoDataRefresh(inv.Paths)
+		return writeGeoDataRefresh(inv, view, err)
+	}
+	flags := commandFlags("core geodata refresh")
+	enable := flags.Bool("enable", false, "enable scheduled GeoData refresh")
+	disable := flags.Bool("disable", false, "disable scheduled GeoData refresh")
+	interval := flags.String("interval", "", "refresh interval in seconds (300..2592000)")
+	autoApply := flags.String("auto-apply", "", "automatically apply when GeoData changes (true|false)")
+	geoIPURL := flags.String("geoip-url", "", "GeoIP download URL")
+	geoSiteURL := flags.String("geosite-url", "", "GeoSite download URL")
+	fetch := addFetchFlags(flags)
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		return commandUsage("Invalid GeoData refresh arguments", geoDataRefreshHelp)
+	}
+	hasEnable, hasDisable := flagPresent(flags, "enable"), flagPresent(flags, "disable")
+	if hasEnable && hasDisable {
+		return commandUsage("--enable and --disable are mutually exclusive", geoDataRefreshHelp)
+	}
+	mode, err := fetch.mode(flags, geoDataRefreshHelp)
+	if err != nil {
+		return err
+	}
+	var update core.GeoDataRefreshUpdate
+	if hasEnable && *enable {
+		v := true
+		update.Enabled = &v
+	} else if hasDisable && *disable {
+		v := false
+		update.Enabled = &v
+	}
+	if flagPresent(flags, "interval") {
+		n, err := strconv.Atoi(*interval)
+		if err != nil {
+			return commandUsage("--interval must be an integer between 300 and 2592000", geoDataRefreshHelp)
+		}
+		update.IntervalSec = &n
+	}
+	if flagPresent(flags, "auto-apply") {
+		v, err := strconv.ParseBool(*autoApply)
+		if err != nil {
+			return commandUsage("--auto-apply must be true or false", geoDataRefreshHelp)
+		}
+		update.AutoApply = &v
+	}
+	if flagPresent(flags, "geoip-url") {
+		update.SetGeoIPURL = true
+		update.GeoIPURL = *geoIPURL
+	}
+	if flagPresent(flags, "geosite-url") {
+		update.SetGeoSiteURL = true
+		update.GeoSiteURL = *geoSiteURL
+	}
+	if mode.Mode != "" {
+		update.SetFetch = true
+		update.Fetch = mode
+	}
+	view, err := core.SetGeoDataRefresh(inv.Paths, update)
+	return writeGeoDataRefresh(inv, view, err)
+}
+
+func writeGeoDataRefresh(inv Invocation, view core.GeoDataRefreshView, err error) error {
+	if err != nil {
+		return err
+	}
+	if inv.JSON {
+		return WriteSuccess(inv.Stdout, view)
+	}
+	state := "disabled"
+	if view.Enabled {
+		state = "enabled"
+	}
+	fetch := view.Fetch.Mode
+	if fetch == "route" && view.Fetch.Route != "" {
+		fetch += " " + view.Fetch.Route
+	}
+	note := ""
+	if view.AutoApply {
+		note = " (note: GeoData changes restart Mihomo)"
+	}
+	_, err = fmt.Fprintf(inv.Stdout, "GeoData refresh %s (interval %ds, auto_apply %t, fetch %s)%s\n",
+		state, view.IntervalSec, view.AutoApply, fetch, note)
+	return err
 }

@@ -20,11 +20,129 @@ const (
 	MaxLogLines     = 5000
 )
 
+// LogFilter restricts returned or streamed core log lines.
+type LogFilter struct {
+	MinLevel string
+	Match    string
+}
+
+// ParseLogLevel normalizes and validates a log level filter.
+func ParseLogLevel(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case "debug":
+		return "debug", nil
+	case "info":
+		return "info", nil
+	case "warning", "warn":
+		return "warning", nil
+	case "error", "err":
+		return "error", nil
+	default:
+		return "", fmt.Errorf("%w: invalid log level %q (expected debug, info, warning, or error)", store.ErrValidation, raw)
+	}
+}
+
+func logLevelRank(level string) int {
+	switch level {
+	case "debug":
+		return 1
+	case "info":
+		return 2
+	case "warning":
+		return 3
+	case "error":
+		return 4
+	default:
+		return 0
+	}
+}
+
+// LogLineLevel extracts the normalized Mihomo log level from a single line, if recognized.
+func LogLineLevel(line string) string {
+	lower := strings.ToLower(line)
+	for _, pair := range []struct {
+		token string
+		level string
+	}{
+		{"level=fatal", "error"},
+		{"level=\"fatal\"", "error"},
+		{"level=panic", "error"},
+		{"level=\"panic\"", "error"},
+		{"level=error", "error"},
+		{"level=\"error\"", "error"},
+		{"level=warning", "warning"},
+		{"level=\"warning\"", "warning"},
+		{"level=warn", "warning"},
+		{"level=\"warn\"", "warning"},
+		{"level=info", "info"},
+		{"level=\"info\"", "info"},
+		{"level=debug", "debug"},
+		{"level=\"debug\"", "debug"},
+		{"[fatal]", "error"},
+		{"[panic]", "error"},
+		{"[error]", "error"},
+		{"[err]", "error"},
+		{"[warning]", "warning"},
+		{"[warn]", "warning"},
+		{"[info]", "info"},
+		{"[debug]", "debug"},
+	} {
+		if strings.Contains(lower, pair.token) {
+			return pair.level
+		}
+	}
+	for _, field := range strings.Fields(line) {
+		switch strings.Trim(field, "[]():") {
+		case "FTL", "ERR", "ERROR", "FATAL":
+			return "error"
+		case "WRN", "WARN", "WARNING":
+			return "warning"
+		case "INF", "INFO":
+			return "info"
+		case "DBG", "DEBUG":
+			return "debug"
+		}
+	}
+	return ""
+}
+
+func (f LogFilter) Matches(line string) bool {
+	if f.MinLevel != "" {
+		minRank := logLevelRank(f.MinLevel)
+		if minRank > 0 {
+			lineRank := logLevelRank(LogLineLevel(line))
+			if lineRank == 0 {
+				if minRank > 1 {
+					return false
+				}
+			} else if lineRank < minRank {
+				return false
+			}
+		}
+	}
+	if f.Match != "" && !strings.Contains(strings.ToLower(line), strings.ToLower(f.Match)) {
+		return false
+	}
+	return true
+}
+
 // ReadLogs returns the last lines across the rotated and active files.
 func ReadLogs(state *store.Root, lines int) ([]string, error) {
+	return ReadLogsFiltered(state, lines, LogFilter{})
+}
+
+// ReadLogsFiltered returns the last matching lines across the rotated and active files.
+func ReadLogsFiltered(state *store.Root, lines int, filter LogFilter) ([]string, error) {
+	level, err := ParseLogLevel(filter.MinLevel)
+	if err != nil {
+		return []string{}, err
+	}
+	filter.MinLevel = level
 	var files logFiles
 	defer files.close()
-	return recentLogs(context.Background(), state, lines, false, &files)
+	return recentLogs(context.Background(), state, lines, false, &files, filter)
 }
 
 // FollowLogs emits a recent snapshot and follows both appends and rotation.
@@ -44,13 +162,24 @@ type LogFollower struct {
 	state  *store.Root
 	files  logFiles
 	recent []string
+	filter LogFilter
 }
 
 // OpenLogFollower reads the initial snapshot so callers can report errors
 // before starting a stream. The caller owns the returned follower.
 func OpenLogFollower(ctx context.Context, state *store.Root, lines int) (*LogFollower, error) {
-	f := &LogFollower{state: state}
-	recent, err := recentLogs(ctx, state, lines, true, &f.files)
+	return OpenLogFollowerFiltered(ctx, state, lines, LogFilter{})
+}
+
+// OpenLogFollowerFiltered opens a filtered log follower starting with recent matching lines.
+func OpenLogFollowerFiltered(ctx context.Context, state *store.Root, lines int, filter LogFilter) (*LogFollower, error) {
+	level, err := ParseLogLevel(filter.MinLevel)
+	if err != nil {
+		return nil, err
+	}
+	filter.MinLevel = level
+	f := &LogFollower{state: state, filter: filter}
+	recent, err := recentLogs(ctx, state, lines, true, &f.files, filter)
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -73,8 +202,17 @@ func (f *LogFollower) Follow(ctx context.Context, emit func(string) error) error
 			break
 		}
 	}
+	filteredEmit := emit
+	if f.filter.MinLevel != "" || f.filter.Match != "" {
+		filteredEmit = func(line string) error {
+			if !f.filter.Matches(line) {
+				return nil
+			}
+			return emit(line)
+		}
+	}
 	for err == nil && waitInterval(ctx, 50*time.Millisecond) {
-		err = f.files.poll(ctx, f.state, true, emit)
+		err = f.files.poll(ctx, f.state, true, filteredEmit)
 	}
 	if ctx.Err() != nil {
 		return nil
@@ -82,7 +220,7 @@ func (f *LogFollower) Follow(ctx context.Context, emit func(string) error) error
 	return err
 }
 
-func recentLogs(ctx context.Context, state *store.Root, lines int, follow bool, files *logFiles) ([]string, error) {
+func recentLogs(ctx context.Context, state *store.Root, lines int, follow bool, files *logFiles, filter LogFilter) ([]string, error) {
 	if lines == 0 {
 		lines = DefaultLogLines
 	}
@@ -92,6 +230,9 @@ func recentLogs(ctx context.Context, state *store.Root, lines int, follow bool, 
 	recent := make([]string, 0, lines)
 	oldest := 0
 	err := files.poll(ctx, state, follow, func(line string) error {
+		if !filter.Matches(line) {
+			return nil
+		}
 		if len(recent) < lines {
 			recent = append(recent, line)
 		} else {

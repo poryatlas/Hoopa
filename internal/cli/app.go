@@ -166,6 +166,8 @@ func (a App) command(name string) Command {
 		return a.runCommand
 	case "daemon":
 		return a.daemonCommand
+	case "service":
+		return a.serviceCommand
 	case "status":
 		return a.statusCommand
 	case "usage":
@@ -339,7 +341,12 @@ func helpSynopsis(command []string) string {
 		if op == "run" {
 			return daemonRunUsage
 		}
+		if op == "stop" {
+			return daemonStopUsage
+		}
 		return daemonUsage
+	case "service":
+		return serviceUsage
 	case "status":
 		return statusUsage
 	case "usage":
@@ -401,7 +408,7 @@ func helpSynopsis(command []string) string {
 }
 
 func (a App) usage() string {
-	commands := []string{"help", "version", "route", "sub", "policy", "env", "run", "daemon", "status", "apply", "rollback", "select",
+	commands := []string{"help", "version", "route", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
 		"groups", "nodes", "delay", "best", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "doctor"}
 	for name := range a.Commands {
 		if !slices.Contains(commands, name) {

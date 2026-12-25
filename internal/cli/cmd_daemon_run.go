@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	daemonUsage    = "hoopa daemon <run|status|stop>"
-	daemonRunUsage = "hoopa daemon run [--listen <addr>]"
+	daemonUsage     = "hoopa daemon <run|status|stop>"
+	daemonRunUsage  = "hoopa daemon run [--listen <addr>]"
+	daemonStopUsage = "hoopa daemon stop [--with-core]"
 )
 
 func daemonRun(inv Invocation, args []string) error {

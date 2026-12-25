@@ -13,18 +13,34 @@ import (
 )
 
 func (a App) daemonCommand(inv Invocation, args []string) error {
-	if len(args) > 0 && args[0] == "run" {
+	if len(args) == 0 {
+		return commandUsage("Expected daemon run, status or stop", daemonUsage)
+	}
+	if args[0] == "run" {
 		return daemonRun(inv, args[1:])
 	}
-	if len(args) != 1 || (args[0] != "status" && args[0] != "stop") {
+	if args[0] != "status" && args[0] != "stop" {
 		return commandUsage("Expected daemon run, status or stop", daemonUsage)
+	}
+	if args[0] == "status" {
+		if len(args) != 1 {
+			return commandUsage("Expected daemon run, status or stop", daemonUsage)
+		}
+		client, err := a.openControlClient(inv.Paths)
+		if err != nil {
+			return err
+		}
+		return a.onlineStatus(inv, client, true)
+	}
+
+	flags := commandFlags("daemon stop")
+	withCore := flags.Bool("with-core", false, "also stop the managed Mihomo core before stopping the daemon")
+	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+		return commandUsage("Invalid daemon stop arguments", daemonStopUsage)
 	}
 	client, err := a.openControlClient(inv.Paths)
 	if err != nil {
 		return err
-	}
-	if args[0] == "status" {
-		return a.onlineStatus(inv, client, true)
 	}
 
 	pidfd, err := platform.OpenVerifiedPidfd(client.identity)
@@ -32,6 +48,17 @@ func (a App) daemonCommand(inv Invocation, args []string) error {
 		return daemonOffline()
 	}
 	defer unix.Close(pidfd)
+
+	var coreData json.RawMessage
+	if *withCore {
+		coreCtx, coreCancel := commandContext(120 * time.Second)
+		coreData, err = client.call(coreCtx, http.MethodPost, "/v1/core/stop", struct{}{})
+		coreCancel()
+		if err != nil {
+			return err
+		}
+	}
+
 	ctx, cancel := commandContext(75 * time.Second)
 	defer cancel()
 	data, err := client.call(ctx, http.MethodPost, "/v1/daemon/stop", struct{}{})
@@ -44,6 +71,19 @@ func (a App) daemonCommand(inv Invocation, args []string) error {
 	}
 	if err := wait(ctx, pidfd); err != nil {
 		return fmt.Errorf("wait for daemon exit: %w", err)
+	}
+	if *withCore {
+		if inv.JSON {
+			return WriteSuccess(inv.Stdout, map[string]any{
+				"core":   coreData,
+				"daemon": data,
+			})
+		}
+		if err := printCoreResult(inv.Stdout, "stop", coreData); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(inv.Stdout, "Daemon stopped")
+		return err
 	}
 	return printControlResult(inv, data, "Daemon stopped")
 }

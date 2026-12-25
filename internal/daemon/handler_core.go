@@ -545,13 +545,13 @@ func (s *Server) settleCoreStop(ctx context.Context, tx store.ApplyTransaction, 
 }
 
 func (s *Server) handleCoreLogs(w http.ResponseWriter, r *http.Request) {
-	lines, follow, err := parseLogQuery(r.URL.RawQuery)
+	lines, follow, filter, err := parseLogQuery(r.URL.RawQuery)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	if !follow {
-		logs, err := core.ReadLogs(s.state, lines)
+		logs, err := core.ReadLogsFiltered(s.state, lines, filter)
 		prepareResponse(map[string]any{"lines": logs}, err).write(w)
 		return
 	}
@@ -563,7 +563,7 @@ func (s *Server) handleCoreLogs(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(s.shutdown.streamCtx, cancel)
 	defer stop()
-	follower, err := core.OpenLogFollower(ctx, s.state, lines)
+	follower, err := core.OpenLogFollowerFiltered(ctx, s.state, lines, filter)
 	if err != nil {
 		prepareResponse(nil, err).write(w)
 		return
@@ -595,22 +595,23 @@ func (s *Server) handleCoreLogs(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func parseLogQuery(raw string) (int, bool, error) {
+func parseLogQuery(raw string) (int, bool, core.LogFilter, error) {
 	query, err := url.ParseQuery(raw)
-	invalid := store.ControlError("invalid_request", "Expected lines=1..5000 and follow=true or false", nil)
+	invalid := store.ControlError("invalid_request", "Expected lines=1..5000, follow=true|false, optional level=debug|info|warning|error, optional match", nil)
 	if err != nil {
-		return 0, false, invalid
+		return 0, false, core.LogFilter{}, invalid
 	}
 	lines, follow := core.DefaultLogLines, false
+	var filter core.LogFilter
 	for key, values := range query {
 		if len(values) != 1 {
-			return 0, false, invalid
+			return 0, false, core.LogFilter{}, invalid
 		}
 		switch key {
 		case "lines":
 			lines, err = strconv.Atoi(values[0])
 			if err != nil || lines < 1 || lines > core.MaxLogLines {
-				return 0, false, invalid
+				return 0, false, core.LogFilter{}, invalid
 			}
 		case "follow":
 			switch values[0] {
@@ -618,11 +619,22 @@ func parseLogQuery(raw string) (int, bool, error) {
 				follow = true
 			case "false":
 			default:
-				return 0, false, invalid
+				return 0, false, core.LogFilter{}, invalid
 			}
+		case "level":
+			level, err := core.ParseLogLevel(values[0])
+			if err != nil {
+				return 0, false, core.LogFilter{}, invalid
+			}
+			filter.MinLevel = level
+		case "match":
+			if len(values[0]) > 256 {
+				return 0, false, core.LogFilter{}, invalid
+			}
+			filter.Match = values[0]
 		default:
-			return 0, false, invalid
+			return 0, false, core.LogFilter{}, invalid
 		}
 	}
-	return lines, follow, nil
+	return lines, follow, filter, nil
 }
