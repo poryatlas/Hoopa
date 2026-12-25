@@ -15,6 +15,7 @@ func TestUnitGeodataDirectDialErrors(t *testing.T) {
 		`time="2026-12-25T10:00:02Z" level=warning msg="[TCP] dial DIRECT (match Match/) 127.0.0.1:50002 --> api.openai.com:443 error: dial tcp 104.18.1.1:443: i/o timeout"`,
 		`time="2026-12-25T10:00:05Z" level=warning msg="[TCP] dial DIRECT (match Match/) 127.0.0.1:50003 --> API.OPENAI.COM:443 error: read: connection reset by peer"`,
 		`time="2026-12-25T10:00:06Z" level=warning msg="[TCP] dial DIRECT 127.0.0.1:50004 --> claude.ai:443 error: unexpected EOF"`,
+		`time="2026-12-25T10:00:06Z" level=info msg="[TCP] dial DIRECT 127.0.0.1:50006 --> geofence.example:443 connected"`,
 		`time="2026-12-25T10:00:07Z" level=warning msg="[TCP] dial hoopa-route::work 127.0.0.1:50005 --> ignored.proxy:443 error: i/o timeout"`,
 	}
 	got := AnalyzeDirectDialErrors(lines, 10)

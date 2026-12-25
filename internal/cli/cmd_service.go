@@ -35,6 +35,9 @@ func (a App) serviceCommand(inv Invocation, args []string) error {
 	if err != nil || strings.TrimSpace(exePath) == "" {
 		exePath = "hoopa"
 	}
+	if strings.ContainsAny(exePath, "\r\n\x00") || strings.ContainsAny(inv.Paths.Root, "\r\n\x00") || strings.ContainsAny(*listen, "\r\n\x00") {
+		return &store.ErrorInfo{Code: "validation_failed", Message: "Rendered systemd arguments cannot contain control characters", ExitCode: ExitValidation}
+	}
 
 	execParts := []string{systemdQuoteArg(exePath)}
 	if inv.Paths.Root != "" {
@@ -102,6 +105,8 @@ func systemdQuoteArg(arg string) string {
 			b.WriteRune(r)
 		case '%':
 			b.WriteString("%%")
+		case '$':
+			b.WriteString("$$")
 		default:
 			b.WriteRune(r)
 		}

@@ -2,7 +2,9 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net/http"
 	"net/url"
@@ -50,16 +52,26 @@ func (a App) breakerCommand(inv Invocation, args []string) error {
 		if *offline {
 			state, err := store.OpenRootReadOnly(inv.Paths.StateDir)
 			var st store.BreakerState
-			if err == nil {
+			switch {
+			case err == nil:
 				st, err = store.ReadBreakers(state)
 				state.Close()
-			}
-			if err != nil {
+				if err != nil {
+					return err
+				}
+			case errors.Is(err, fs.ErrNotExist):
 				st = store.BreakerState{SchemaVersion: store.SchemaVersion, Breakers: map[string]store.ActiveBreaker{}}
+			default:
+				return err
 			}
+			now := time.Now().UTC()
 			payload.Breakers = make([]store.ActiveBreaker, 0, len(st.Breakers))
 			for _, k := range slices.Sorted(maps.Keys(st.Breakers)) {
-				payload.Breakers = append(payload.Breakers, st.Breakers[k])
+				b := st.Breakers[k]
+				if !b.ExpiresAt.IsZero() && !now.Before(b.ExpiresAt) {
+					continue
+				}
+				payload.Breakers = append(payload.Breakers, b)
 			}
 			if inv.JSON {
 				return WriteSuccess(inv.Stdout, payload)

@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -47,6 +48,8 @@ func (a App) usageCommand(inv Invocation, args []string) error {
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return commandUsage("Invalid usage arguments", usageSynopsis)
 	}
+	topSet := false
+	flags.Visit(func(f *flag.Flag) { topSet = topSet || f.Name == "top" })
 	switch *window {
 	case "day", "week", "month":
 	default:
@@ -64,7 +67,7 @@ func (a App) usageCommand(inv Invocation, args []string) error {
 	default:
 		return commandUsage("Expected --trend hourly or daily", usageSynopsis)
 	}
-	if *top < 0 || *top > 10000 {
+	if (topSet && *top < 1) || *top < 0 || *top > 10000 {
 		return commandUsage("Expected --top between 1 and 10000", usageSynopsis)
 	}
 	if *exportCSV && inv.JSON {
