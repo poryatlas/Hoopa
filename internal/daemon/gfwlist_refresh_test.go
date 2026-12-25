@@ -16,7 +16,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
-func TestUnitDaemonGFWListScheduledRefresh(t *testing.T) {
+func TestContractRegressionGFWListScheduledRefresh(t *testing.T) {
 	var body atomic.Value
 	body.Store("||initial.example\n")
 	var failStatus atomic.Int32

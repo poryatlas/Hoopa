@@ -67,7 +67,7 @@ func TestUnitDaemonSelectorUnconfirmedWriteStaysTainted(t *testing.T) {
 	}
 }
 
-func TestUnitDaemonExpectedSelectionAutoGroup(t *testing.T) {
+func TestContractRegressionExpectedSelectionAutoGroup(t *testing.T) {
 	candidates := []string{"sub-a::HK-01", "sub-a::US-01"}
 	autoRoute := store.SnapshotRoute{
 		Name:          "overseas",
@@ -106,7 +106,7 @@ func TestUnitDaemonExpectedSelectionAutoGroup(t *testing.T) {
 	}
 }
 
-func TestUnitDaemonAutoGroupControlAPI(t *testing.T) {
+func TestContractRegressionAutoGroupControlAPI(t *testing.T) {
 	f := newContractLifecycle(t)
 	ports := us1Ports(t, 2)
 	autoRoute := route.Route{
