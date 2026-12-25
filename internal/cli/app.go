@@ -154,6 +154,8 @@ func (a App) command(name string) Command {
 	switch name {
 	case "route":
 		return routeCommand
+	case "pool":
+		return poolCommand
 	case "sub":
 		return a.subCommand
 	case "policy":
@@ -307,6 +309,8 @@ func helpSynopsis(command []string) string {
 			return routeDefaultUsage
 		}
 		return routeUsage
+	case "pool":
+		return poolSynopsis(op)
 	case "sub":
 		return subSynopsis(op)
 	case "policy":
@@ -408,7 +412,7 @@ func helpSynopsis(command []string) string {
 }
 
 func (a App) usage() string {
-	commands := []string{"help", "version", "route", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
+	commands := []string{"help", "version", "route", "pool", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
 		"groups", "nodes", "delay", "best", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "doctor"}
 	for name := range a.Commands {
 		if !slices.Contains(commands, name) {

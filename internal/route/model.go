@@ -24,6 +24,8 @@ type Filter = store.RouteFilter
 
 type StrategyOptions = store.RouteStrategyOptions
 
+type Tier = store.RouteTier
+
 type EffectiveStrategyOptions struct {
 	URL       string
 	Interval  int
@@ -83,6 +85,36 @@ func (r Route) EffectiveStrategy() string {
 	return r.Strategy
 }
 
+func (r Route) HasTiers() bool { return len(r.Tiers) > 0 }
+
+func (r Route) IsPureDispatcher() bool {
+	return r.Type == RuleRouted && r.EffectiveRuleMode() == "rules" && len(r.Subscriptions) == 0
+}
+
+func (r Route) AllSubscriptions() []string {
+	if !r.HasTiers() {
+		return r.Subscriptions
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, tier := range r.Tiers {
+		for _, s := range tier.Subscriptions {
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func (r Route) EffectiveDefaultTarget() string {
+	if r.DefaultTarget == "" {
+		return "DIRECT"
+	}
+	return r.DefaultTarget
+}
+
 func (r Route) EffectiveRuleMode() string {
 	if r.RuleMode == "" {
 		return "custom"
@@ -91,7 +123,7 @@ func (r Route) EffectiveRuleMode() string {
 }
 
 func (r Route) EffectiveRuleSource() string {
-	if r.Type != RuleRouted || r.EffectiveRuleMode() == "custom" {
+	if r.Type != RuleRouted || r.EffectiveRuleMode() == "custom" || r.EffectiveRuleMode() == "rules" {
 		return ""
 	}
 	if r.RuleSource != "" {
@@ -104,32 +136,22 @@ func (r Route) EffectiveRuleSource() string {
 }
 
 func (r Route) EffectiveStrategyOptions(cfg store.Config) EffectiveStrategyOptions {
-	eff := EffectiveStrategyOptions{
-		URL:       cfg.Probe.URL,
-		Interval:  300,
-		Tolerance: 50,
-		Timeout:   cfg.Probe.TimeoutMS,
-		Lazy:      true,
+	return effectiveStrategyOptions(r.StrategyOptions, cfg)
+}
+
+func EffectiveTierStrategy(t Tier) string {
+	if t.Strategy == "" {
+		return "url-test"
 	}
-	if r.StrategyOptions == nil {
-		return eff
-	}
-	if r.StrategyOptions.URL != "" {
-		eff.URL = r.StrategyOptions.URL
-	}
-	if r.StrategyOptions.Interval != nil {
-		eff.Interval = *r.StrategyOptions.Interval
-	}
-	if r.StrategyOptions.Tolerance != nil {
-		eff.Tolerance = *r.StrategyOptions.Tolerance
-	}
-	if r.StrategyOptions.Timeout != nil {
-		eff.Timeout = *r.StrategyOptions.Timeout
-	}
-	if r.StrategyOptions.Lazy != nil {
-		eff.Lazy = *r.StrategyOptions.Lazy
-	}
-	return eff
+	return t.Strategy
+}
+
+func EffectiveTierStrategyOptions(t Tier, cfg store.Config) EffectiveStrategyOptions {
+	return effectiveStrategyOptions(t.StrategyOptions, cfg)
+}
+
+func FilterTierCandidates(t Tier, available []string) []string {
+	return filterOrderedCandidates(t.Filter, available)
 }
 
 func ListenProxyURL(host string, port uint16) string {

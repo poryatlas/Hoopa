@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	policyUsage        = "hoopa policy <whitelist|blacklist|reject|gfwlist|override|test> <operation> [args...]"
+	policyUsage        = "hoopa policy <whitelist|blacklist|reject|rule|gfwlist|override|test> <operation> [args...]"
 	policyTypes        = "domain|domain_suffix|domain_keyword|ip_cidr|ip_cidr6|geoip|geosite"
+	policyRuleTypes    = "domain|domain_suffix|domain_keyword|ip_cidr|ip_cidr6|geoip|geosite|whitelist|reject|blacklist|gfwlist"
 	policyTestUsage    = "hoopa policy test <host-or-ip> [--route <name>] [--json]"
 	gfwListUpdateHelp  = "hoopa policy gfwlist update [--file <path> | --url <url> | --url-file <path>] [--direct | --route <name>]"
 	gfwListRefreshHelp = "hoopa policy gfwlist refresh [--enable | --disable] [--interval <sec>] [--auto-apply <true|false>] [--url-file <path> | --url <url> | --file <path>] [--direct | --route <name>]"
@@ -33,6 +34,19 @@ func policySynopsis(group, op string) string {
 			return prefix + op
 		default:
 			return prefix + "<add|remove|list> [args...]"
+		}
+	case "rule":
+		switch op {
+		case "add":
+			return "hoopa policy rule add --type <" + policyRuleTypes + "> [value] --target <DIRECT|REJECT|PROXY|pool> [--at <index>]"
+		case "remove":
+			return "hoopa policy rule remove <index>"
+		case "move":
+			return "hoopa policy rule move <from> <to>"
+		case "list":
+			return "hoopa policy rule list"
+		default:
+			return "hoopa policy rule <add|remove|move|list> [args...]"
 		}
 	case "test":
 		return policyTestUsage
@@ -79,6 +93,8 @@ func (a App) policyCommand(inv Invocation, args []string) error {
 	switch group {
 	case "whitelist", "blacklist", "reject":
 		return policyRules(inv, mgr, group, op, args)
+	case "rule":
+		return policyOrderedRules(inv, mgr, op, args)
 	case "gfwlist":
 		return policyGFWList(inv, mgr, op, args)
 	case "override":
@@ -135,6 +151,133 @@ func policyTest(inv Invocation, args []string) error {
 	_, err = fmt.Fprintf(inv.Stdout, "%s on route %s%s -> %s [%s: %s]\n",
 		opsCell(result.Input), opsCell(result.Route), mode, opsCell(result.Target), opsCell(result.Source), opsCell(result.Rule))
 	return err
+}
+
+func policyOrderedRules(inv Invocation, mgr policy.Manager, op string, args []string) error {
+	usage := policySynopsis("rule", op)
+	switch op {
+	case "list":
+		if len(args) != 0 {
+			return commandUsage("policy rule list takes no arguments", usage)
+		}
+		rules, err := mgr.ListOrderedRules()
+		if err != nil {
+			return err
+		}
+		if inv.JSON {
+			return WriteSuccess(inv.Stdout, map[string]any{"rules": rules})
+		}
+		if len(rules) == 0 {
+			_, err = fmt.Fprintln(inv.Stdout, "No ordered routing rules configured")
+			return err
+		}
+		tw := opsTable(inv.Stdout)
+		fmt.Fprintln(tw, "#\tTYPE\tVALUE\tTARGET")
+		for i, r := range rules {
+			val := r.Value
+			if val == "" {
+				val = "-"
+			}
+			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\n", i+1, r.Type, opsCell(val), opsCell(r.Target))
+		}
+		return tw.Flush()
+	case "add":
+		var ruleType, target, value string
+		var at int
+		for i := 0; i < len(args); i++ {
+			arg := args[i]
+			switch {
+			case arg == "--type":
+				if i+1 >= len(args) {
+					return commandUsage("--type requires a value", usage)
+				}
+				i++
+				ruleType = args[i]
+			case strings.HasPrefix(arg, "--type="):
+				ruleType = strings.TrimPrefix(arg, "--type=")
+			case arg == "--target":
+				if i+1 >= len(args) {
+					return commandUsage("--target requires a value", usage)
+				}
+				i++
+				target = args[i]
+			case strings.HasPrefix(arg, "--target="):
+				target = strings.TrimPrefix(arg, "--target=")
+			case arg == "--at":
+				if i+1 >= len(args) {
+					return commandUsage("--at requires an integer", usage)
+				}
+				i++
+				n, err := strconv.Atoi(args[i])
+				if err != nil || n < 1 {
+					return commandUsage("--at must be a positive integer", usage)
+				}
+				at = n
+			case strings.HasPrefix(arg, "--at="):
+				n, err := strconv.Atoi(strings.TrimPrefix(arg, "--at="))
+				if err != nil || n < 1 {
+					return commandUsage("--at must be a positive integer", usage)
+				}
+				at = n
+			case strings.HasPrefix(arg, "-"):
+				return commandUsage("invalid policy rule add flag", usage)
+			default:
+				if value != "" {
+					return commandUsage("policy rule add accepts at most one value", usage)
+				}
+				value = arg
+			}
+		}
+		if ruleType == "" || target == "" {
+			return commandUsage("--type and --target are required", usage)
+		}
+		rules, err := mgr.AddOrderedRule(policy.PolicyRule{Type: ruleType, Value: value, Target: target}, at)
+		if err != nil {
+			return err
+		}
+		if inv.JSON {
+			return WriteSuccess(inv.Stdout, map[string]any{"rules": rules})
+		}
+		_, err = fmt.Fprintf(inv.Stdout, "Ordered routing rules now have %d entries\n", len(rules))
+		return err
+	case "remove":
+		if len(args) != 1 {
+			return commandUsage("policy rule remove requires a 1-based index", usage)
+		}
+		idx, err := strconv.Atoi(args[0])
+		if err != nil || idx < 1 {
+			return commandUsage("policy rule remove index must be a positive integer", usage)
+		}
+		removed, rules, err := mgr.RemoveOrderedRule(idx)
+		if err != nil {
+			return err
+		}
+		if inv.JSON {
+			return WriteSuccess(inv.Stdout, map[string]any{"removed": removed, "rules": rules})
+		}
+		_, err = fmt.Fprintf(inv.Stdout, "Removed rule #%d (%s -> %s)\n", idx, removed.Type, opsCell(removed.Target))
+		return err
+	case "move":
+		if len(args) != 2 {
+			return commandUsage("policy rule move requires <from> <to>", usage)
+		}
+		from, err1 := strconv.Atoi(args[0])
+		to, err2 := strconv.Atoi(args[1])
+		if err1 != nil || err2 != nil || from < 1 || to < 1 {
+			return commandUsage("policy rule move indices must be positive integers", usage)
+		}
+		rules, err := mgr.MoveOrderedRule(from, to)
+		if err != nil {
+			return err
+		}
+		if inv.JSON {
+			return WriteSuccess(inv.Stdout, map[string]any{"rules": rules})
+		}
+		_, err = fmt.Fprintf(inv.Stdout, "Moved rule #%d to #%d\n", from, to)
+		return err
+	default:
+		return commandUsage("unknown policy rule operation", policySynopsis("rule", ""))
+	}
 }
 
 func policyRules(inv Invocation, mgr policy.Manager, group, op string, args []string) error {

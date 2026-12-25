@@ -530,8 +530,17 @@ func (m Manager) Remove(name string) error {
 		return err
 	}
 	for _, r := range file.Routes {
-		if slices.Contains(r.Subscriptions, name) {
+		if slices.Contains(r.AllSubscriptions(), name) {
 			return invalidf("subscription %q is referenced by route %q", name, r.Name)
+		}
+	}
+	poolsFile, err := route.LoadPools(lock)
+	if err != nil {
+		return err
+	}
+	for _, p := range poolsFile.Pools {
+		if slices.Contains(p.Subscriptions, name) {
+			return invalidf("subscription %q is referenced by pool %q", name, p.Name)
 		}
 	}
 	source, err := LoadSource(lock.Root(), name)
