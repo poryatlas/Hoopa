@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS usage_hourly (
 	registration_id TEXT NOT NULL,
 	upload_bytes INTEGER NOT NULL,
 	download_bytes INTEGER NOT NULL,
+	conn_count INTEGER NOT NULL DEFAULT 0,
 	sampling_ambiguous INTEGER NOT NULL DEFAULT 0 CHECK (sampling_ambiguous IN (0, 1)),
 	PRIMARY KEY (bucket_hour, dimension, dim_key, traffic_class, registration_id)
 );
@@ -175,6 +176,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 	registration_id TEXT NOT NULL,
 	upload_bytes INTEGER NOT NULL,
 	download_bytes INTEGER NOT NULL,
+	conn_count INTEGER NOT NULL DEFAULT 0,
 	sampling_ambiguous INTEGER NOT NULL DEFAULT 0 CHECK (sampling_ambiguous IN (0, 1)),
 	overflow_truncated INTEGER NOT NULL DEFAULT 0 CHECK (overflow_truncated IN (0, 1)),
 	PRIMARY KEY (utc_day, dimension, dim_key, traffic_class, registration_id)
@@ -344,6 +346,8 @@ var telemetryColumns = [...]struct{ table, name, definition, backfill string }{
 	{"outage_state", "last_probed_reason", "TEXT NOT NULL DEFAULT ''", `
 		UPDATE outage_state SET last_probed_reason = reason
 		WHERE last_probe_at IS NOT NULL AND availability_state IN ('healthy', 'outage', 'indeterminate')`},
+	{"usage_hourly", "conn_count", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"usage_daily", "conn_count", "INTEGER NOT NULL DEFAULT 0", ""},
 }
 
 const repairOpenedExpiry = `

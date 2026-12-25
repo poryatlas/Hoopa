@@ -15,6 +15,10 @@ type UsageQueryOptions struct {
 	Window                   string
 	By                       string
 	Compare                  bool
+	Timezone                 string
+	Location                 *time.Location
+	Top                      int
+	Trend                    string
 	Now                      time.Time
 	Source                   string
 	DaemonState              string
@@ -25,18 +29,19 @@ type UsageQueryOptions struct {
 
 // UsageResponse is the shared data payload for live and offline usage views.
 type UsageResponse struct {
-	Source           string           `json:"source"`
-	DaemonState      string           `json:"daemon_state"`
-	CommitSeq        *uint64          `json:"commit_seq"`
-	HasObservations  bool             `json:"has_observations"`
-	LatestObservedAt *string          `json:"latest_observed_at"`
-	PublishedAt      *string          `json:"published_at"`
-	Window           UsageWindow      `json:"window"`
-	Totals           UsageTotals      `json:"totals"`
-	OverlappingGaps  []UsageGap       `json:"overlapping_gaps"`
-	By               string           `json:"by"`
-	Items            []UsageItem      `json:"items"`
-	Comparison       *UsageComparison `json:"comparison"`
+	Source           string            `json:"source"`
+	DaemonState      string            `json:"daemon_state"`
+	CommitSeq        *uint64           `json:"commit_seq"`
+	HasObservations  bool              `json:"has_observations"`
+	LatestObservedAt *string           `json:"latest_observed_at"`
+	PublishedAt      *string           `json:"published_at"`
+	Window           UsageWindow       `json:"window"`
+	Totals           UsageTotals       `json:"totals"`
+	OverlappingGaps  []UsageGap        `json:"overlapping_gaps"`
+	By               string            `json:"by"`
+	Items            []UsageItem       `json:"items"`
+	Comparison       *UsageComparison  `json:"comparison"`
+	Trend            []UsageTrendPoint `json:"trend,omitempty"`
 }
 
 type UsageWindow struct {
@@ -44,6 +49,7 @@ type UsageWindow struct {
 	StartAt           string `json:"start_at"`
 	EndAt             string `json:"end_at"`
 	Timezone          string `json:"timezone"`
+	TimezoneFallback  string `json:"timezone_fallback,omitempty"`
 	Coverage          string `json:"coverage"`
 	HasGap            bool   `json:"has_gap"`
 	SamplingAmbiguous bool   `json:"sampling_ambiguous"`
@@ -51,14 +57,15 @@ type UsageWindow struct {
 }
 
 type UsageTotals struct {
-	UploadBytes       int64 `json:"upload_bytes"`
-	DownloadBytes     int64 `json:"download_bytes"`
-	TotalBytes        int64 `json:"total_bytes"`
-	ProxiedBytes      int64 `json:"proxied_bytes"`
-	DirectBytes       int64 `json:"direct_bytes"`
-	UnattributedBytes int64 `json:"unattributed_bytes"`
-	GapIncludedBytes  int64 `json:"gap_included_bytes"`
-	UnseenTailUnknown bool  `json:"unseen_tail_unknown"`
+	UploadBytes       int64  `json:"upload_bytes"`
+	DownloadBytes     int64  `json:"download_bytes"`
+	TotalBytes        int64  `json:"total_bytes"`
+	ProxiedBytes      int64  `json:"proxied_bytes"`
+	DirectBytes       int64  `json:"direct_bytes"`
+	UnattributedBytes int64  `json:"unattributed_bytes"`
+	GapIncludedBytes  int64  `json:"gap_included_bytes"`
+	UnseenTailUnknown bool   `json:"unseen_tail_unknown"`
+	ObservedConns     *int64 `json:"observed_conns,omitempty"`
 }
 
 type UsageGap struct {
@@ -82,8 +89,19 @@ type UsageItem struct {
 	UploadBytes     *int64 `json:"upload_bytes"`
 	DownloadBytes   *int64 `json:"download_bytes"`
 	TotalBytes      *int64 `json:"total_bytes"`
+	ObservedConns   *int64 `json:"observed_conns,omitempty"`
 	TelemetryStatus string `json:"telemetry_status"`
 	Reason          string `json:"reason,omitempty"`
+}
+
+type UsageTrendPoint struct {
+	Bucket        string `json:"bucket"`
+	UploadBytes   int64  `json:"upload_bytes"`
+	DownloadBytes int64  `json:"download_bytes"`
+	TotalBytes    int64  `json:"total_bytes"`
+	ProxiedBytes  int64  `json:"proxied_bytes"`
+	DirectBytes   int64  `json:"direct_bytes"`
+	ObservedConns *int64 `json:"observed_conns,omitempty"`
 }
 
 type UsageCompletedPeriod struct {
@@ -106,17 +124,120 @@ type UsageComparison struct {
 type calendarPeriod struct{ start, end time.Time }
 
 func calendarStart(kind string, now time.Time) time.Time {
-	now = now.UTC()
-	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	return calendarStartIn(kind, now, time.UTC)
+}
+
+func calendarStartIn(kind string, now time.Time, loc *time.Location) time.Time {
+	if loc == nil {
+		loc = time.UTC
+	}
+	now = now.In(loc)
+	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	switch kind {
 	case "week":
 		daysFromMonday := (int(day.Weekday()) + 6) % 7
 		return day.AddDate(0, 0, -daysFromMonday)
 	case "month":
-		return time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, time.UTC)
+		return time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, loc)
 	default:
 		return day
 	}
+}
+
+func wholeHourUTC(t time.Time) bool {
+	u := t.UTC()
+	return u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0
+}
+
+func formatPeriodTimestamp(t time.Time, loc *time.Location) string {
+	if loc == nil || loc == time.UTC {
+		return FormatWireTimestamp(t)
+	}
+	return t.In(loc).Format(time.RFC3339Nano)
+}
+
+func timezoneLabel(t time.Time, loc *time.Location) string {
+	if loc == nil || loc == time.UTC {
+		return "UTC"
+	}
+	if name := loc.String(); name != "" && name != "Local" {
+		return name
+	}
+	local := t.In(loc)
+	zone, _ := local.Zone()
+	offset := local.Format("-07:00")
+	if zone != "" && zone != offset {
+		return fmt.Sprintf("%s (%s)", zone, offset)
+	}
+	return offset
+}
+
+type usageCalendar struct {
+	loc       *time.Location
+	useHourly bool
+	fallback  string
+	start     time.Time
+	primary   calendarPeriod
+	current   calendarPeriod
+	previous  calendarPeriod
+}
+
+func resolveUsageCalendar(opts UsageQueryOptions, detailFloor sql.NullString) usageCalendar {
+	utcStart := calendarStartIn(opts.Window, opts.Now, time.UTC)
+	utcCur, utcPrev := completePeriods(opts.Window, utcStart)
+	utcCal := usageCalendar{
+		loc:      time.UTC,
+		start:    utcStart,
+		primary:  calendarPeriod{utcStart, calendarShift(opts.Window, utcStart, 1)},
+		current:  utcCur,
+		previous: utcPrev,
+	}
+	if opts.Timezone != "local" {
+		return utcCal
+	}
+	loc := opts.Location
+	if loc == nil {
+		loc = time.Local
+	}
+	localStart := calendarStartIn(opts.Window, opts.Now, loc)
+	localEnd := calendarShift(opts.Window, localStart, 1)
+	localCur, localPrev := completePeriods(opts.Window, localStart)
+
+	_, startOff := localStart.Zone()
+	_, endOff := localEnd.Zone()
+	earliest := localStart
+	boundaries := []time.Time{localStart, localEnd}
+	if opts.Compare {
+		earliest = localPrev.start
+		boundaries = append(boundaries, localCur.start, localCur.end, localPrev.start, localPrev.end)
+	}
+	wholeHours := true
+	allZeroOffset := startOff == 0 && endOff == 0
+	for _, b := range boundaries {
+		if !wholeHourUTC(b) {
+			wholeHours = false
+		}
+		_, off := b.Zone()
+		if off != 0 {
+			allZeroOffset = false
+		}
+	}
+	if allZeroOffset {
+		return utcCal
+	}
+	hourlyCovered := !detailFloor.Valid || FormatTimestamp(earliest.UTC()) >= detailFloor.String
+	if wholeHours && hourlyCovered {
+		return usageCalendar{
+			loc:       loc,
+			useHourly: true,
+			start:     localStart,
+			primary:   calendarPeriod{localStart, localEnd},
+			current:   localCur,
+			previous:  localPrev,
+		}
+	}
+	utcCal.fallback = "utc_daily_fallback"
+	return utcCal
 }
 
 func calendarShift(kind string, start time.Time, periods int) time.Time {
@@ -142,6 +263,9 @@ func usageDefaults(opts UsageQueryOptions) UsageQueryOptions {
 	if opts.By == "" {
 		opts.By = "summary"
 	}
+	if opts.Timezone == "" {
+		opts.Timezone = "utc"
+	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
@@ -157,17 +281,21 @@ func usageDefaults(opts UsageQueryOptions) UsageQueryOptions {
 	return opts
 }
 
-func usageWindow(kind string, period calendarPeriod) UsageWindow {
+func usageWindow(kind string, period calendarPeriod, loc *time.Location, fallback string) UsageWindow {
 	return UsageWindow{
-		Kind: kind, Timezone: "UTC", Coverage: "incomplete",
-		StartAt: FormatWireTimestamp(period.start), EndAt: FormatWireTimestamp(period.end),
+		Kind:             kind,
+		Timezone:         timezoneLabel(period.start, loc),
+		TimezoneFallback: fallback,
+		Coverage:         "incomplete",
+		StartAt:          formatPeriodTimestamp(period.start, loc),
+		EndAt:            formatPeriodTimestamp(period.end, loc),
 	}
 }
 
-func newUsageResponse(opts UsageQueryOptions, period calendarPeriod) UsageResponse {
+func newUsageResponse(opts UsageQueryOptions, period calendarPeriod, loc *time.Location, fallback string) UsageResponse {
 	return UsageResponse{
 		Source: opts.Source, DaemonState: opts.DaemonState, By: opts.By,
-		Window: usageWindow(opts.Window, period), Items: []UsageItem{}, OverlappingGaps: []UsageGap{},
+		Window: usageWindow(opts.Window, period, loc, fallback), Items: []UsageItem{}, OverlappingGaps: []UsageGap{},
 	}
 }
 
@@ -193,11 +321,13 @@ func comparePeriods(current, previous UsageResponse) *UsageComparison {
 // QueryUsageEmpty projects an uninitialized home using the same calendar and wire schema.
 func QueryUsageEmpty(opts UsageQueryOptions) UsageResponse {
 	opts = usageDefaults(opts)
-	start := calendarStart(opts.Window, opts.Now)
-	result := newUsageResponse(opts, calendarPeriod{start, calendarShift(opts.Window, start, 1)})
+	cal := resolveUsageCalendar(opts, sql.NullString{})
+	result := newUsageResponse(opts, cal.primary, cal.loc, cal.fallback)
 	if opts.Compare {
-		current, previous := completePeriods(opts.Window, start)
-		result.Comparison = comparePeriods(newUsageResponse(opts, current), newUsageResponse(opts, previous))
+		result.Comparison = comparePeriods(
+			newUsageResponse(opts, cal.current, cal.loc, cal.fallback),
+			newUsageResponse(opts, cal.previous, cal.loc, cal.fallback),
+		)
 	}
 	return result
 }
@@ -205,7 +335,7 @@ func QueryUsageEmpty(opts UsageQueryOptions) UsageResponse {
 type usageMetadata struct {
 	commitSeq                      uint64
 	startedAt, lastAt, publishedAt sql.NullString
-	dailyFloor                     sql.NullString
+	dailyFloor, detailFloor        sql.NullString
 	enabled                        bool
 }
 
@@ -221,6 +351,19 @@ func QueryUsage(ctx context.Context, db *sql.DB, opts UsageQueryOptions) (UsageR
 	if opts.By != "summary" && !slices.Contains(dimensions[1:], opts.By) {
 		return UsageResponse{}, fmt.Errorf("invalid usage dimension %q", opts.By)
 	}
+	switch opts.Timezone {
+	case "utc", "local":
+	default:
+		return UsageResponse{}, fmt.Errorf("invalid usage timezone %q", opts.Timezone)
+	}
+	switch opts.Trend {
+	case "", "hourly", "daily":
+	default:
+		return UsageResponse{}, fmt.Errorf("invalid usage trend %q", opts.Trend)
+	}
+	if opts.Top < 0 {
+		return UsageResponse{}, fmt.Errorf("invalid usage top %d", opts.Top)
+	}
 	if db == nil {
 		return QueryUsageEmpty(opts), nil
 	}
@@ -233,14 +376,15 @@ func QueryUsage(ctx context.Context, db *sql.DB, opts UsageQueryOptions) (UsageR
 	var meta usageMetadata
 	if err := tx.QueryRowContext(ctx, `
 		SELECT commit_seq, metering_started_at, metering_last_observed_at, published_at,
-		       retention_daily_floor, COALESCE((SELECT metering_enabled FROM monitoring_config_snapshot WHERE id = 1), 1)
+		       retention_daily_floor, detail_coverage_floor,
+		       COALESCE((SELECT metering_enabled FROM monitoring_config_snapshot WHERE id = 1), 1)
 		FROM snapshot_meta WHERE id = 1
-	`).Scan(&meta.commitSeq, &meta.startedAt, &meta.lastAt, &meta.publishedAt, &meta.dailyFloor, &meta.enabled); err != nil {
+	`).Scan(&meta.commitSeq, &meta.startedAt, &meta.lastAt, &meta.publishedAt, &meta.dailyFloor, &meta.detailFloor, &meta.enabled); err != nil {
 		return UsageResponse{}, err
 	}
 
-	start := calendarStart(opts.Window, opts.Now)
-	result, err := readUsagePeriod(ctx, tx, opts, meta, calendarPeriod{start, calendarShift(opts.Window, start, 1)})
+	cal := resolveUsageCalendar(opts, meta.detailFloor)
+	result, err := readUsagePeriod(ctx, tx, opts, meta, cal, cal.primary, true)
 	if err != nil {
 		return UsageResponse{}, err
 	}
@@ -255,14 +399,15 @@ func QueryUsage(ctx context.Context, db *sql.DB, opts UsageQueryOptions) (UsageR
 		}
 	}
 	if opts.Compare {
-		current, previous := completePeriods(opts.Window, start)
 		comparisonOpts := opts
 		comparisonOpts.By = "summary"
-		currentResult, err := readUsagePeriod(ctx, tx, comparisonOpts, meta, current)
+		comparisonOpts.Top = 0
+		comparisonOpts.Trend = ""
+		currentResult, err := readUsagePeriod(ctx, tx, comparisonOpts, meta, cal, cal.current, false)
 		if err != nil {
 			return UsageResponse{}, err
 		}
-		previousResult, err := readUsagePeriod(ctx, tx, comparisonOpts, meta, previous)
+		previousResult, err := readUsagePeriod(ctx, tx, comparisonOpts, meta, cal, cal.previous, false)
 		if err != nil {
 			return UsageResponse{}, err
 		}
@@ -283,10 +428,11 @@ func wireNullableTimestamp(value sql.NullString) (*string, error) {
 	return &s, nil
 }
 
-func verifiedWindow(opts UsageQueryOptions, meta usageMetadata, period calendarPeriod) (bool, error) {
+func verifiedWindow(opts UsageQueryOptions, meta usageMetadata, period calendarPeriod, useHourly bool) (bool, error) {
 	if !meta.enabled || !meta.startedAt.Valid || !meta.lastAt.Valid ||
 		FormatTimestamp(period.start) < meta.startedAt.String ||
-		(meta.dailyFloor.Valid && FormatUTCDay(period.start) < meta.dailyFloor.String) {
+		(meta.dailyFloor.Valid && FormatUTCDay(period.start) < meta.dailyFloor.String) ||
+		(useHourly && meta.detailFloor.Valid && FormatTimestamp(period.start) < meta.detailFloor.String) {
 		return false, nil
 	}
 	latest, err := ParseTimestamp(meta.lastAt.String)
@@ -306,43 +452,63 @@ func verifiedWindow(opts UsageQueryOptions, meta usageMetadata, period calendarP
 	return opts.Now.Sub(latest) <= freshFor && !opts.LiveCollectorInterrupted && !opts.CoreStopped, nil
 }
 
-func readUsagePeriod(ctx context.Context, tx *sql.Tx, opts UsageQueryOptions, meta usageMetadata, period calendarPeriod) (UsageResponse, error) {
-	r := newUsageResponse(opts, period)
-	verified, err := verifiedWindow(opts, meta, period)
+func readUsagePeriod(ctx context.Context, tx *sql.Tx, opts UsageQueryOptions, meta usageMetadata, cal usageCalendar, period calendarPeriod, includeTrend bool) (UsageResponse, error) {
+	r := newUsageResponse(opts, period, cal.loc, cal.fallback)
+	verified, err := verifiedWindow(opts, meta, period, cal.useHourly)
 	if err != nil {
 		return r, err
 	}
 	if verified {
 		r.Window.Coverage = "complete"
 	}
-	startDay := FormatUTCDay(period.start)
-	// An empty bound keeps the final supported day in the SQLite range.
-	var endDay string
-	if period.end.Year() <= 9999 {
-		endDay = FormatUTCDay(period.end)
+	var startKey, endKey string
+	if cal.useHourly {
+		startKey = FormatHourBucket(period.start)
+		if period.end.UTC().Year() <= 9999 {
+			endKey = FormatHourBucket(period.end)
+		}
+	} else {
+		startKey = FormatUTCDay(period.start)
+		// An empty bound keeps the final supported day in the SQLite range.
+		if period.end.Year() <= 9999 {
+			endKey = FormatUTCDay(period.end)
+		}
 	}
-	if err := r.readTotals(ctx, tx, startDay, endDay); err != nil {
+	if err := r.readTotals(ctx, tx, cal.useHourly, period, startKey, endKey); err != nil {
 		return r, err
 	}
 	if err := r.readGaps(ctx, tx, period); err != nil {
 		return r, err
 	}
 	if opts.By != "summary" {
-		if err := r.readItems(ctx, tx, startDay, endDay); err != nil {
+		if err := r.readItems(ctx, tx, cal.useHourly, startKey, endKey, opts.Top); err != nil {
+			return r, err
+		}
+	}
+	if includeTrend && opts.Trend != "" {
+		if err := r.readTrend(ctx, tx, opts.Trend, cal, period); err != nil {
 			return r, err
 		}
 	}
 	return r, nil
 }
 
-func (r *UsageResponse) addTotal(up, down int64, class string, fromGap bool) error {
+func (r *UsageResponse) addTotal(up, down, conns int64, class string, fromGap bool) error {
 	t := &r.Totals
-	sum, err := (usageCounts{upload: t.UploadBytes, download: t.DownloadBytes}).add(usageCounts{upload: up, download: down})
+	var curConns int64
+	if t.ObservedConns != nil {
+		curConns = *t.ObservedConns
+	}
+	sum, err := (usageCounts{upload: t.UploadBytes, download: t.DownloadBytes, conns: curConns}).add(usageCounts{upload: up, download: down, conns: conns})
 	if err != nil {
 		return err
 	}
 	t.UploadBytes, t.DownloadBytes = sum.upload, sum.download
 	t.TotalBytes = sum.upload + sum.download
+	if sum.conns > 0 {
+		v := sum.conns
+		t.ObservedConns = &v
+	}
 	switch class {
 	case "proxied":
 		t.ProxiedBytes += up + down
@@ -357,29 +523,62 @@ func (r *UsageResponse) addTotal(up, down int64, class string, fromGap bool) err
 	return nil
 }
 
-func (r *UsageResponse) readTotals(ctx context.Context, tx *sql.Tx, startDay, endDay string) error {
-	rows, err := tx.QueryContext(ctx, `
-		SELECT traffic_class, upload_bytes, download_bytes, sampling_ambiguous, overflow_truncated
-		FROM usage_daily WHERE utc_day >= ?1 AND (?2 = '' OR utc_day < ?2) AND dimension = 'total'
-	`, startDay, endDay)
+func (r *UsageResponse) readTotals(ctx context.Context, tx *sql.Tx, useHourly bool, period calendarPeriod, startKey, endKey string) error {
+	table, col := "usage_daily", "utc_day"
+	if useHourly {
+		table, col = "usage_hourly", "bucket_hour"
+	}
+	hasConns, err := hasTelemetryColumn(ctx, tx, table, "conn_count")
+	if err != nil {
+		return err
+	}
+	connExpr := "0"
+	if hasConns {
+		connExpr = "conn_count"
+	}
+	truncExpr := "overflow_truncated"
+	if useHourly {
+		truncExpr = "0"
+	}
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT traffic_class, upload_bytes, download_bytes, %s, sampling_ambiguous, %s
+		FROM %s WHERE %s >= ?1 AND (?2 = '' OR %s < ?2) AND dimension = 'total'
+	`, connExpr, truncExpr, table, col, col), startKey, endKey)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var class string
-		var up, down int64
+		var up, down, conns int64
 		var ambiguous, truncated bool
-		if err := rows.Scan(&class, &up, &down, &ambiguous, &truncated); err != nil {
+		if err := rows.Scan(&class, &up, &down, &conns, &ambiguous, &truncated); err != nil {
 			return err
 		}
-		if err := r.addTotal(up, down, class, false); err != nil {
+		if err := r.addTotal(up, down, conns, class, false); err != nil {
 			return err
 		}
 		r.Window.SamplingAmbiguous = r.Window.SamplingAmbiguous || ambiguous
 		r.Window.OverflowTruncated = r.Window.OverflowTruncated || truncated
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if useHourly {
+		startDay := FormatUTCDay(period.start)
+		endDay := FormatUTCDay(period.end.Add(-time.Nanosecond))
+		var hasOverflow bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM usage_daily
+				WHERE utc_day >= ?1 AND utc_day <= ?2 AND dimension = 'total' AND overflow_truncated = 1
+			)
+		`, startDay, endDay).Scan(&hasOverflow); err != nil {
+			return err
+		}
+		r.Window.OverflowTruncated = r.Window.OverflowTruncated || hasOverflow
+	}
+	return nil
 }
 
 func (r *UsageResponse) readGaps(ctx context.Context, tx *sql.Tx, period calendarPeriod) error {
@@ -418,7 +617,7 @@ func (r *UsageResponse) readGaps(ctx context.Context, tx *sql.Tx, period calenda
 			if g.GapDownloadBytes != nil {
 				down = *g.GapDownloadBytes
 			}
-			if err := r.addTotal(up, down, "unattributed", true); err != nil {
+			if err := r.addTotal(up, down, 0, "unattributed", true); err != nil {
 				return err
 			}
 		}
@@ -439,8 +638,8 @@ func (r *UsageResponse) readGaps(ctx context.Context, tx *sql.Tx, period calenda
 	return rows.Err()
 }
 
-func (r *UsageResponse) readItems(ctx context.Context, tx *sql.Tx, startDay, endDay string) error {
-	byKey, err := readItemBuckets(ctx, tx, r.By, startDay, endDay)
+func (r *UsageResponse) readItems(ctx context.Context, tx *sql.Tx, useHourly bool, startKey, endKey string, top int) error {
+	byKey, err := readItemBuckets(ctx, tx, useHourly, r.By, startKey, endKey)
 	if err != nil {
 		return err
 	}
@@ -450,10 +649,15 @@ func (r *UsageResponse) readItems(ctx context.Context, tx *sql.Tx, startDay, end
 		if key.class == "unknown" {
 			status = "unknown"
 		}
-		r.Items = append(r.Items, UsageItem{
+		item := UsageItem{
 			Key: key.key, TrafficClass: key.class, UploadBytes: &counts.upload,
 			DownloadBytes: &counts.download, TotalBytes: &total, TelemetryStatus: status,
-		})
+		}
+		if counts.conns > 0 {
+			conns := counts.conns
+			item.ObservedConns = &conns
+		}
+		r.Items = append(r.Items, item)
 	}
 	if r.By == "route" {
 		rows, err := tx.QueryContext(ctx, `SELECT route_name FROM route_inventory_snapshot WHERE route_type = 'external'`)
@@ -491,14 +695,29 @@ func (r *UsageResponse) readItems(ctx context.Context, tx *sql.Tx, startDay, end
 			return strings.Compare(a.TrafficClass, b.TrafficClass)
 		}
 	})
+	if top > 0 && len(r.Items) > top {
+		r.Items = r.Items[:top]
+	}
 	return nil
 }
 
-func readItemBuckets(ctx context.Context, tx *sql.Tx, dimension, startDay, endDay string) (bucketRows, error) {
-	rows, err := tx.QueryContext(ctx, `
-		SELECT dim_key, traffic_class, upload_bytes, download_bytes
-		FROM usage_daily WHERE utc_day >= ?1 AND (?2 = '' OR utc_day < ?2) AND dimension = ?3
-	`, startDay, endDay, dimension)
+func readItemBuckets(ctx context.Context, tx *sql.Tx, useHourly bool, dimension, startKey, endKey string) (bucketRows, error) {
+	table, col := "usage_daily", "utc_day"
+	if useHourly {
+		table, col = "usage_hourly", "bucket_hour"
+	}
+	hasConns, err := hasTelemetryColumn(ctx, tx, table, "conn_count")
+	if err != nil {
+		return nil, err
+	}
+	connExpr := "0"
+	if hasConns {
+		connExpr = "conn_count"
+	}
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT dim_key, traffic_class, upload_bytes, download_bytes, %s
+		FROM %s WHERE %s >= ?1 AND (?2 = '' OR %s < ?2) AND dimension = ?3
+	`, connExpr, table, col, col), startKey, endKey, dimension)
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +726,7 @@ func readItemBuckets(ctx context.Context, tx *sql.Tx, dimension, startDay, endDa
 	for rows.Next() {
 		var key bucketKey
 		var counts usageCounts
-		if err := rows.Scan(&key.key, &key.class, &counts.upload, &counts.download); err != nil {
+		if err := rows.Scan(&key.key, &key.class, &counts.upload, &counts.download, &counts.conns); err != nil {
 			return nil, err
 		}
 		if key.key == "" || (key.key == "unknown" && (dimension == "process" || dimension == "domain" || dimension == "node")) {
@@ -518,6 +737,107 @@ func readItemBuckets(ctx context.Context, tx *sql.Tx, dimension, startDay, endDa
 		}
 	}
 	return items, rows.Err()
+}
+
+func (r *UsageResponse) readTrend(ctx context.Context, tx *sql.Tx, trend string, cal usageCalendar, period calendarPeriod) error {
+	useHourlyTable := trend == "hourly" || cal.useHourly
+	table, col := "usage_daily", "utc_day"
+	startKey := FormatUTCDay(period.start)
+	var endKey string
+	if period.end.Year() <= 9999 {
+		endKey = FormatUTCDay(period.end)
+	}
+	if useHourlyTable {
+		table, col = "usage_hourly", "bucket_hour"
+		startKey = FormatHourBucket(period.start)
+		endKey = ""
+		if period.end.UTC().Year() <= 9999 {
+			endKey = FormatHourBucket(period.end)
+		}
+	}
+	hasConns, err := hasTelemetryColumn(ctx, tx, table, "conn_count")
+	if err != nil {
+		return err
+	}
+	connExpr := "0"
+	if hasConns {
+		connExpr = "conn_count"
+	}
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT %s, traffic_class, upload_bytes, download_bytes, %s
+		FROM %s WHERE %s >= ?1 AND (?2 = '' OR %s < ?2) AND dimension = 'total'
+		ORDER BY %s
+	`, col, connExpr, table, col, col, col), startKey, endKey)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	type trendAccum struct {
+		up, down, proxied, direct, conns int64
+	}
+	byBucket := make(map[string]trendAccum)
+	for rows.Next() {
+		var rawBucket, class string
+		var up, down, conns int64
+		if err := rows.Scan(&rawBucket, &class, &up, &down, &conns); err != nil {
+			return err
+		}
+		bucket := rawBucket
+		if useHourlyTable {
+			ts, err := ParseTimestamp(rawBucket)
+			if err != nil {
+				return err
+			}
+			if trend == "daily" {
+				bucket = ts.In(cal.loc).Format("2006-01-02")
+			} else if cal.loc == nil || cal.loc == time.UTC {
+				bucket = ts.UTC().Format("2006-01-02T15:00Z")
+			} else {
+				bucket = ts.In(cal.loc).Format("2006-01-02T15:00-07:00")
+			}
+		}
+		acc := byBucket[bucket]
+		acc.up += up
+		acc.down += down
+		acc.conns += conns
+		switch class {
+		case "proxied":
+			acc.proxied += up + down
+		case "direct":
+			acc.direct += up + down
+		}
+		byBucket[bucket] = acc
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(byBucket) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(byBucket))
+	for k := range byBucket {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	r.Trend = make([]UsageTrendPoint, 0, len(keys))
+	for _, k := range keys {
+		acc := byBucket[k]
+		pt := UsageTrendPoint{
+			Bucket:        k,
+			UploadBytes:   acc.up,
+			DownloadBytes: acc.down,
+			TotalBytes:    acc.up + acc.down,
+			ProxiedBytes:  acc.proxied,
+			DirectBytes:   acc.direct,
+		}
+		if acc.conns > 0 {
+			c := acc.conns
+			pt.ObservedConns = &c
+		}
+		r.Trend = append(r.Trend, pt)
+	}
+	return nil
 }
 
 // RouteInventoryEntry is the desired or published route state captured by the daemon.
