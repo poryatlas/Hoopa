@@ -395,6 +395,7 @@ func (pin meteringPublication) attributeConnection(ctx context.Context, c core.V
 	out := meter.ObservedConnection{
 		ConnID: c.ID, ConnStart: c.Start, Upload: c.Upload, Download: c.Download,
 		RouteName:   pin.routesByPort[uint16(meta.InboundPort)],
+		PoolName:    extractTargetPool(c.Chains),
 		ProcessName: meta.Process, Domain: meta.Host, TrafficClass: "unattributed",
 	}
 	if name, ok := strings.CutPrefix(meta.InboundName, "hoopa-in::"); ok {
@@ -417,6 +418,30 @@ func (pin meteringPublication) attributeConnection(ctx context.Context, c core.V
 		}
 	}
 	return out
+}
+
+func extractExplicitPool(chains []string) string {
+	for _, hop := range chains {
+		if name, ok := strings.CutPrefix(hop, "hoopa-pool::"); ok && name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+func extractTargetPool(chains []string) string {
+	if slices.Contains(chains, "DIRECT") {
+		return "DIRECT"
+	}
+	if pool := extractExplicitPool(chains); pool != "" {
+		return pool
+	}
+	for _, hop := range chains {
+		if name, ok := strings.CutPrefix(hop, "hoopa-route::"); ok && name != "" {
+			return name
+		}
+	}
+	return ""
 }
 
 func meteringProcess(ctx context.Context, meta core.RawConnectionMetadata) string {

@@ -23,11 +23,11 @@ type CoreIdentity struct {
 
 // ObservedConnection contains the counters and resolved attribution of a live connection.
 type ObservedConnection struct {
-	ConnID, ConnStart              string
-	Upload, Download               uint64
-	RouteName, SubscriptionName    string
-	RegistrationID, ProcessName    string
-	Domain, NodeName, TrafficClass string
+	ConnID, ConnStart                     string
+	Upload, Download                      uint64
+	RouteName, SubscriptionName, PoolName string
+	RegistrationID, ProcessName           string
+	Domain, NodeName, TrafficClass        string
 }
 
 // TickInput is one validated controller sample and its collection context.
@@ -174,7 +174,7 @@ func checkConnections(input []ObservedConnection) (map[connKey]connectionCheckpo
 func loadConnectionCheckpoints(ctx context.Context, tx *sql.Tx, segmentID int64) (map[connKey]connectionCheckpoint, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT conn_id, conn_start, last_upload, last_download, route_name, subscription_name,
-		       registration_id, process_name, domain, node_name, traffic_class
+		       registration_id, process_name, domain, node_name, pool_name, traffic_class
 		FROM conn_checkpoints WHERE segment_id = ?
 	`, segmentID)
 	if err != nil {
@@ -187,7 +187,7 @@ func loadConnectionCheckpoints(ctx context.Context, tx *sql.Tx, segmentID int64)
 		var conn connectionCheckpoint
 		if err := rows.Scan(&key.id, &key.start, &conn.bytes[0], &conn.bytes[1], &conn.RouteName,
 			&conn.SubscriptionName, &conn.RegistrationID, &conn.ProcessName, &conn.Domain,
-			&conn.NodeName, &conn.TrafficClass); err != nil {
+			&conn.NodeName, &conn.PoolName, &conn.TrafficClass); err != nil {
 			return nil, err
 		}
 		conn.ConnID, conn.ConnStart = key.id, key.start
@@ -213,13 +213,14 @@ func saveConnectionCheckpoints(ctx context.Context, tx *sql.Tx, segmentID int64,
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO conn_checkpoints (
 			segment_id, conn_id, conn_start, last_upload, last_download, route_name, subscription_name,
-			registration_id, process_name, domain, node_name, traffic_class
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			registration_id, process_name, domain, node_name, pool_name, traffic_class
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(segment_id, conn_id, conn_start) DO UPDATE SET
 			last_upload = excluded.last_upload, last_download = excluded.last_download,
 			route_name = excluded.route_name, subscription_name = excluded.subscription_name,
 			registration_id = excluded.registration_id, process_name = excluded.process_name,
-			domain = excluded.domain, node_name = excluded.node_name, traffic_class = excluded.traffic_class
+			domain = excluded.domain, node_name = excluded.node_name, pool_name = excluded.pool_name,
+			traffic_class = excluded.traffic_class
 	`)
 	if err != nil {
 		return err
@@ -228,7 +229,7 @@ func saveConnectionCheckpoints(ctx context.Context, tx *sql.Tx, segmentID int64,
 	for key, c := range current {
 		if _, err := stmt.ExecContext(ctx, segmentID, key.id, key.start, c.bytes[0], c.bytes[1],
 			c.RouteName, c.SubscriptionName, c.RegistrationID, c.ProcessName, c.Domain, c.NodeName,
-			c.TrafficClass); err != nil {
+			c.PoolName, c.TrafficClass); err != nil {
 			return err
 		}
 	}
@@ -364,6 +365,9 @@ func attributeTick(coreDelta [2]int64, attributable [2]bool, current, previous m
 				}
 				if missingDimension(conn.NodeName) && !missingDimension(fresh.NodeName) {
 					conn.NodeName = fresh.NodeName
+				}
+				if missingDimension(conn.PoolName) && !missingDimension(fresh.PoolName) {
+					conn.PoolName = fresh.PoolName
 				}
 			}
 			if !rebaseline {

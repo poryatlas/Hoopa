@@ -70,6 +70,8 @@ func PruneRetention(ctx context.Context, s *Store, cfg store.EffectiveMeteringCo
 		  WHERE id = 1 AND COALESCE(detail_coverage_floor, '') < ?
 		    AND (? OR metering_started_at < ?)`, []any{tickStart, tickStart, ticksPruned, tickStart}},
 		{`DELETE FROM usage_hourly WHERE bucket_hour < ?`, []any{FormatHourBucket(hourlyCutoff)}},
+		{`DELETE FROM usage_pool_daily WHERE utc_day < ?`, []any{dailyCutoff}},
+		{`DELETE FROM usage_pool_hourly WHERE bucket_hour < ?`, []any{FormatHourBucket(hourlyCutoff)}},
 		{`DELETE FROM outage_rounds WHERE started_at < ? AND NOT EXISTS (
 			SELECT 1 FROM outage_state WHERE last_round_id = outage_rounds.round_id
 		  )`, []any{FormatTimestamp(hourlyCutoff)}},

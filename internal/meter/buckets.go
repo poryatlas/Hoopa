@@ -79,6 +79,7 @@ func (rows bucketRows) add(key bucketKey, counts usageCounts) error {
 // deltas in the reconciliation transaction. Gap bytes remain in telemetry_gaps.
 func RecordTickAggregatesTx(ctx context.Context, tx *sql.Tx, tick tickAggregates) error {
 	incoming := make(map[string]bucketRows)
+	poolIncoming := make(bucketRows)
 	registrations := make(map[string]usageCounts)
 	var unattributed usageCounts
 	for _, delta := range tick.deltas {
@@ -99,6 +100,12 @@ func RecordTickAggregatesTx(ctx context.Context, tx *sql.Tx, tick tickAggregates
 				incoming[dimension] = make(bucketRows)
 			}
 			if err := incoming[dimension].add(key, counts); err != nil {
+				return err
+			}
+		}
+		if counts.upload != 0 || counts.download != 0 || counts.conns != 0 {
+			poolKey := bucketKey{bucketPair{c.PoolName, c.RegistrationID}, c.TrafficClass}
+			if err := poolIncoming.add(poolKey, counts); err != nil {
 				return err
 			}
 		}
@@ -142,6 +149,9 @@ func RecordTickAggregatesTx(ctx context.Context, tx *sql.Tx, tick tickAggregates
 		return err
 	}
 	if err := recordUsageBuckets(ctx, tx, tick, incoming); err != nil {
+		return err
+	}
+	if err := recordPoolUsageBuckets(ctx, tx, tick, poolIncoming); err != nil {
 		return err
 	}
 
@@ -436,6 +446,220 @@ func (table bucketTable) evictPair(ctx context.Context, tx *sql.Tx, dimension st
 		AND dimension = ? AND dim_key = ? AND registration_id = ? AND traffic_class != 'overflow'`,
 		table.name, table.column)
 	args := []any{table.first, dimension, pair.key, pair.registration}
+	if table.end != "" {
+		match += " AND " + table.column + " < ?"
+		args = append(args, table.end)
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT "+table.column+", upload_bytes, download_bytes, conn_count, sampling_ambiguous"+match, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	historical := make(map[string]usageCounts)
+	for rows.Next() {
+		var bucket string
+		var counts usageCounts
+		if err := rows.Scan(&bucket, &counts.upload, &counts.download, &counts.conns, &counts.ambiguous); err != nil {
+			return nil, err
+		}
+		total, err := historical[bucket].add(counts)
+		if err != nil {
+			return nil, err
+		}
+		historical[bucket] = total
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_, err = tx.ExecContext(ctx, "DELETE"+match, args...)
+	return historical, err
+}
+
+func recordPoolUsageBuckets(ctx context.Context, tx *sql.Tx, tick tickAggregates, incoming bucketRows) error {
+	if len(incoming) == 0 {
+		return nil
+	}
+	dayStart := calendarStart("day", tick.observedAt)
+	day := FormatUTCDay(dayStart)
+	nextDay := dayStart.AddDate(0, 0, 1)
+	var endDay, endHour string
+	if nextDay.Year() <= 9999 {
+		endDay, endHour = FormatUTCDay(nextDay), FormatTimestamp(nextDay)
+	}
+	capacity := tick.cardinality
+	if capacity <= 0 {
+		capacity = (store.Config{}).EffectiveMetering().MaxCardinalityPerDay
+	}
+
+	pairs, err := rankedPoolPairs(ctx, tx, day, incoming)
+	if err != nil {
+		return err
+	}
+	var evicted []bucketPair
+	truncated := false
+	if len(pairs) > capacity {
+		truncated = true
+		losing := make(map[bucketPair]bool, len(pairs)-capacity)
+		for _, pair := range pairs[capacity:] {
+			losing[pair.key] = true
+			if pair.retained {
+				evicted = append(evicted, pair.key)
+			}
+		}
+		var folded usageCounts
+		for key, counts := range incoming {
+			if losing[key.bucketPair] {
+				folded, err = folded.add(counts)
+				if err != nil {
+					return err
+				}
+				delete(incoming, key)
+			}
+		}
+		if folded != (usageCounts{}) {
+			if err := incoming.add(overflowKey, folded); err != nil {
+				return err
+			}
+		}
+	}
+	for _, table := range []bucketTable{
+		{"usage_pool_daily", "utc_day", day, day, endDay},
+		{"usage_pool_hourly", "bucket_hour", FormatHourBucket(tick.observedAt), FormatTimestamp(dayStart), endHour},
+	} {
+		if err := table.writePool(ctx, tx, incoming, evicted); err != nil {
+			return err
+		}
+		if table.name == "usage_pool_daily" && truncated {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE usage_pool_daily SET overflow_truncated = 1 WHERE utc_day = ? AND overflow_truncated = 0
+			`, day); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func rankedPoolPairs(ctx context.Context, tx *sql.Tx, day string, incoming bucketRows) ([]rankedPair, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT dim_key, registration_id, upload_bytes, download_bytes
+		FROM usage_pool_daily WHERE utc_day = ? AND traffic_class != 'overflow'
+	`, day)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	pairs := make(map[bucketPair]rankedPair)
+	add := func(key bucketPair, up, down int64, retained bool) error {
+		pair := pairs[key]
+		delta, err := AddInt64Checked(up, down)
+		if err != nil {
+			return err
+		}
+		total, err := AddInt64Checked(pair.bytes, delta)
+		if err != nil {
+			return err
+		}
+		pairs[key] = rankedPair{key, total, retained || pair.retained}
+		return nil
+	}
+	for rows.Next() {
+		var key bucketPair
+		var up, down int64
+		if err := rows.Scan(&key.key, &key.registration, &up, &down); err != nil {
+			return nil, err
+		}
+		if err := add(key, up, down, true); err != nil {
+			return nil, err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for key, counts := range incoming {
+		if err := add(key.bucketPair, counts.upload, counts.download, false); err != nil {
+			return nil, err
+		}
+	}
+	ranked := make([]rankedPair, 0, len(pairs))
+	for _, pair := range pairs {
+		ranked = append(ranked, pair)
+	}
+	slices.SortFunc(ranked, func(a, b rankedPair) int {
+		if a.bytes > b.bytes {
+			return -1
+		}
+		if a.bytes < b.bytes {
+			return 1
+		}
+		if n := strings.Compare(a.key.key, b.key.key); n != 0 {
+			return n
+		}
+		return strings.Compare(a.key.registration, b.key.registration)
+	})
+	return ranked, nil
+}
+
+func (table bucketTable) writePool(ctx context.Context, tx *sql.Tx, incoming bucketRows, evicted []bucketPair) error {
+	if len(incoming) == 0 && len(evicted) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, fmt.Sprintf(`
+		INSERT INTO %[1]s (%[2]s, dim_key, traffic_class, registration_id,
+			upload_bytes, download_bytes, conn_count, sampling_ambiguous) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (%[2]s, dim_key, traffic_class, registration_id) DO UPDATE SET
+			upload_bytes = %[1]s.upload_bytes + excluded.upload_bytes,
+			download_bytes = %[1]s.download_bytes + excluded.download_bytes,
+			conn_count = %[1]s.conn_count + excluded.conn_count,
+			sampling_ambiguous = %[1]s.sampling_ambiguous OR excluded.sampling_ambiguous
+		WHERE %[1]s.upload_bytes <= ? - %[1]s.download_bytes
+			AND %[1]s.conn_count <= ?
+	`, table.name, table.column))
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	write := func(bucket string, key bucketKey, counts usageCounts) error {
+		volume, err := AddInt64Checked(counts.upload, counts.download)
+		if err != nil {
+			return err
+		}
+		res, err := stmt.ExecContext(ctx, bucket, key.key, key.class, key.registration,
+			counts.upload, counts.download, counts.conns, counts.ambiguous, math.MaxInt64-volume, math.MaxInt64-counts.conns)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err == nil && n == 0 {
+			return ErrCounterOverflow
+		}
+		return err
+	}
+	for _, pair := range evicted {
+		historical, err := table.evictPoolPair(ctx, tx, pair)
+		if err != nil {
+			return err
+		}
+		for bucket, counts := range historical {
+			if err := write(bucket, overflowKey, counts); err != nil {
+				return err
+			}
+		}
+	}
+	for key, counts := range incoming {
+		if err := write(table.bucket, key, counts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (table bucketTable) evictPoolPair(ctx context.Context, tx *sql.Tx, pair bucketPair) (map[string]usageCounts, error) {
+	match := fmt.Sprintf(` FROM %s WHERE %s >= ?
+		AND dim_key = ? AND registration_id = ? AND traffic_class != 'overflow'`,
+		table.name, table.column)
+	args := []any{table.first, pair.key, pair.registration}
 	if table.end != "" {
 		match += " AND " + table.column + " < ?"
 		args = append(args, table.end)

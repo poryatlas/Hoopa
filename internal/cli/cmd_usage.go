@@ -18,14 +18,14 @@ import (
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
-const usageSynopsis = "hoopa usage [summary|by-route|by-sub|by-process|by-domain|by-node] [--window day|week|month] [--compare] [--tz utc|local] [--top <n>] [--trend hourly|daily] [--raw-bytes] [--export-csv] [--offline] [--json]"
+const usageSynopsis = "hoopa usage [summary|by-route|by-pool|by-sub|by-process|by-domain|by-node] [--window day|week|month] [--compare] [--tz utc|local] [--top <n>] [--trend hourly|daily] [--raw-bytes] [--export-csv] [--offline] [--json]"
 
 func (a App) usageCommand(inv Invocation, args []string) error {
 	by := "summary"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
 		case "summary":
-		case "by-route", "by-process", "by-domain", "by-node":
+		case "by-route", "by-pool", "by-process", "by-domain", "by-node":
 			by = strings.TrimPrefix(args[0], "by-")
 		case "by-sub":
 			by = "subscription"
