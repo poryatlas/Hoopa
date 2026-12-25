@@ -1,6 +1,6 @@
 # Phase 0 Research: Hoopa v0.3 M1
 
-**Basis**: [003 specification](spec.md), [PRD](../../docs/PRD.md#44-multi-agent-integration-layered-diagnostics--cross-route-diff), [001](../001-core-control-plane/plan.md) and [002](../002-metering-health-alerts/plan.md). Reviewed the implementation at `7d1b8b6`. The original `03f9f10` draft was based on `30f8279`. Subsequent mainline changes include v0.2.0 version reporting, child-argument and PowerShell fixes, Linux identity tests and CI evidence checks. Treat draft behavior as a proposal until tested.
+**Basis**: [003 specification](spec.md), [PRD](../../docs/PRD.md#44-layered-diagnostics-doctor), [001](../001-core-control-plane/plan.md) and [002](../002-metering-health-alerts/plan.md). Reviewed the implementation at `7d1b8b6`. The original `03f9f10` draft was based on `30f8279`. Subsequent mainline changes include v0.2.0 version reporting, child-argument and PowerShell fixes, Linux identity tests and CI evidence checks. Treat draft behavior as a proposal until tested.
 
 ## D1. Close the alert-to-command gap
 

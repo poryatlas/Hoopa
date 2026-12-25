@@ -5,7 +5,7 @@
 <h1 align="center">Hoopa</h1>
 
 <p align="center">
-  <strong>面向开发者与多 AI Agent 工作流的 SSH 原生、多出口代理控制面。</strong>
+  <strong>面向开发者的开源、SSH 原生多出口代理控制面。</strong>
 </p>
 
 <p align="center">
@@ -21,18 +21,18 @@
 
 ---
 
-> **项目状态** — 本分支包含 Linux `v0.2` 的功能，以及尚未发布的 v0.3 M1 诊断和启动配置。单个 Go 可执行文件 `hoopa` 提供 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理路由，还可以统计用量、估算订阅配额、检查健康状态并接收告警。
+> **项目状态** — 本分支包含 Linux `v0.2` 全部功能，以及尚未发布的 `v0.3` 通用可扩展启动配置与分层 `doctor` 诊断能力。单个 Go 可执行文件 `hoopa` 提供独立可用的 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理多出口路由，还可以统计用量、估算订阅配额、检查健康状态、分层排障并接收告警。
 
 ## 为什么做 Hoopa？
 
-以 Clash Verge Rev 为代表的桌面代理客户端在单人桌面场景非常成熟，但在无头 Linux SSH 开发机上同时运行多个终端会话与 AI 编程 Agent（Cursor CLI、T3 Code、Pi、Codex、Claude Code 等）时，传统单入口桌面客户端和单端口命令行脚本都会遇到明显瓶颈。
+以 Clash Verge Rev 为代表的桌面代理客户端在单人桌面场景非常成熟，但在无头 Linux SSH 开发机上同时运行多个终端会话、容器、自动化任务或并发编程工作流时，传统单入口桌面客户端和单端口命令行脚本都会遇到明显瓶颈。
 
 Hoopa 旨在补齐这一空白，核心特征包括：
 
-- **坚持官方原生 Mihomo 内核**：绝不魔改或锁死定制内核，Mihomo 独立运行、独立升级。
-- **逻辑路由（Route）为一等公民**：把已有外部代理（如本地/国内 HTTP 代理）与多份 Mihomo 订阅、多监听端口纳入同一张路由表，让多个并发会话独立选路、互不干扰。
+- **坚持官方原生数据面**：绝不魔改或锁死定制内核；独立编排官方 Mihomo、已有外部代理，以及（规划中的）免 root 用户态 `tailscaled`。
+- **逻辑路由（Route）为一等公民**：把已有外部代理（如本地或内网 HTTP 代理）与多份 Mihomo 订阅、多监听端口纳入同一张路由表，让多个并发会话独立选路、互不干扰。
 - **默认 Fail-Closed 安全护栏**：借鉴 Clash Verge 的分层配置编译思想，叠加变更前校验与运行态回滚；锁定出口失效时明确报错，绝不静默回退到 `DIRECT` 或其他地区。
-- **终端优先的日常体验**：支持当前终端会话一键启停与切换代理（关闭时恢复原环境变量），并一键输出适用于各 Shell、Node/Cursor、Pi、Docker、IDE 与 T3 Local ACP 的可复制参数片段。
+- **终端优先、零工具链绑定**：支持当前终端会话一键启停与切换代理（关闭时精确恢复原环境变量），一键输出 Shell、Node、Docker、dotenv/IDE 与可复用 `exec` 包装片段，并通过配置化的 `env.profiles` 干净适配任意外部工具。
 
 ## 在 Linux 上构建与测试
 
@@ -46,7 +46,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 
 CLI 版本为 `0.2.0`。配置格式、编译器和 Control API 均沿用 `v1`。
 
-[v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)介绍计量和告警。本分支的测试命令和证据检查见 [M1 验证指南](specs/003-nvim-agents-diagnostics/quickstart.md)。
+[v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)介绍计量和告警。分层诊断的测试命令和证据检查见 [v0.3 M1 验证指南](specs/003-nvim-agents-diagnostics/quickstart.md)。
 
 Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试。如果在 `PATH` 中找到 `fish` 或 PowerShell（`pwsh`），也会运行对应的原生测试。竞态检测需要启用 CGO 并安装 C 编译器，测试结果校验脚本需要 Python 3。
 
@@ -63,7 +63,7 @@ Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试。如果在 `
 ```sh
 hoopa route add domestic --type external --url http://127.0.0.1:28080
 hoopa env resolve domestic --json
-hoopa env show domestic --target cursor
+hoopa env show domestic --target node
 eval "$(hoopa env init bash)"
 hoopa-env on domestic
 hoopa-env status
@@ -106,18 +106,40 @@ hoopa -- run domestic -- /bin/true
 守护进程离线时仍可运行 `hoopa core geodata check`。在 `core.geodata_sources`
 配置来源 URL 后，可用 `hoopa core geodata download` 更新缓存，供后续 `apply` 使用。
 
-## 启动配置与分层诊断（v0.3 M1）
+## 可扩展启动配置与分层诊断
 
 为逻辑路由保存一次启动命令即可。每次启动时 Hoopa 会重新解析当前入口，端口变更或回滚后仍可沿用原命令。新的代理环境仅对本次子进程生效。
 
 ```sh
 hoopa run domestic --target generic -- /bin/true
-hoopa env show domestic --target t3-acp --launch --json
+hoopa run domestic --target node -- node -e "console.log(process.env.HTTPS_PROXY)"
+hoopa env show domestic --target exec --json
+hoopa env show domestic --target node --launch --json
 hoopa doctor
-hoopa doctor --route domestic --target cursor --offline --json
+hoopa doctor --route domestic --target node --offline --json
 ```
 
-支持 `generic`（默认）、`cursor`、`t3-acp`、`pi`、`codex` 和 `claude`。在 `--` 后逐项传入可执行文件和参数。配置 ACP 时，将 `data.snippet` 字符串解析为 JSON，把最后一个占位符替换成 Agent 的命令和各个参数。通过 ACP 启动 Cursor 或 Pi 时，直接选对应的 `cursor` 或 `pi`，无需嵌套启动。导出时会固定显式指定的工作目录或 `HOOPA_HOME`。使用 XDG 时，重放命令需沿用相同的 XDG 目录，并保持 `HOOPA_HOME` 未设置。普通静态环境片段记录导出时的设置。建议开启新会话，避免常驻进程继续使用旧代理。
+内置启动 Profile 为 `generic`（默认，标准 8 个代理环境变量）和 `node`（额外注入 `NODE_USE_ENV_PROXY=1` 与 `GLOBAL_AGENT_*`）。在静态片段导出（`hoopa env show`）中，还内置了 `bash`、`zsh`、`fish`、`pwsh`、`docker`、`dotenv`、`ide` 与 `exec`（可复用 JSON `{"command","args"}` 启动模板，调用方将最后一个 `<command>` 占位符替换为实际可执行文件和参数）。
+
+如需为特定外部工具补充自定义环境变量，无需在 Hoopa 源码中硬编码工具名，直接在 `config.yaml` 的 `env.profiles` 下声明即可：
+
+```yaml
+env:
+  default_no_proxy:
+    - localhost
+    - 127.0.0.1
+    - "::1"
+  profiles:
+    my-cli:
+      extends: node          # 可选：generic（默认）或 node
+      resident_warning: true # 可选：提醒用户可能存在常驻后台进程复用
+      extra_env:
+        MY_CLI_PROXY: "{{proxy_url}}"
+        MY_CLI_NO_PROXY: "{{no_proxy}}"
+        MY_CLI_ROUTE: "{{route}}"
+```
+
+导出可复用启动片段时会固定显式指定的 `--home` 或 `HOOPA_HOME`。使用 XDG 时，重放命令需沿用相同的 XDG 目录，并保持 `HOOPA_HOME` 未设置。普通静态环境片段记录导出时的即时设置。若目标工具可能复用常驻后台进程，建议开启新会话。
 
 直接运行 `doctor` 会检查路由是否可用、本机入口是否可达以及订阅健康状态，不会发起外部探测。守护进程可用时读取实时数据。`--offline` 只读取本地证据，不联网、不写入，历史信号会标注观测时间。仅确认入口可达时，报告仍显示 **client path unknown**（客户端路径未知）。
 
@@ -125,7 +147,7 @@ hoopa doctor --route domestic --target cursor --offline --json
 | --- | --- |
 | `--probe <echo-url>` | 经指定路由发送一次 GET，报告这次请求的出口 IP 和可选地区。需自行提供 HTTPS 服务或本机回环 HTTP 夹具。 |
 | `--observe <host:port> -- <command> [args...]` | 配合在线守护进程和托管路由，可验证前台子进程的一条 TCP 连接。请求过短或证据不足时仍可能显示未知。 |
-| `--self-check -- <adapter> [args...]` | 受信任的适配器最多执行**两次**。第二次使用保留但不监听的代理端口，若仍获得新响应则提示绕过风险。测试可能产生服务商费用，也可能经预期路由之外的路径发出请求。 |
+| `--self-check -- <adapter> [args...]` | 受信任的适配器最多执行**两次**。第二次使用保留但不监听的代理端口，若仍获得新响应则提示绕过风险。测试可能产生上游费用，也可能经预期路由之外的路径发出请求。 |
 
 自检仅适用于可重复、非交互并[实现挑战应答协议的适配器](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#self-check-adapter)。命令总时限默认为 10 秒，`--timeout` 可设为 `1s` 至 `60s`。Ctrl+C 取消诊断时退出码为 130。处理 JSON 时请同时读取[退出码](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#doctor-output-and-exits)和报告。完整报告即使是 `ok:true`，也可能因发现问题退出 1，或因指定路由不可用退出 6。
 
@@ -178,7 +200,7 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
 ## 架构总览
 
 ```text
-  [上游代理源]     多份 Mihomo 订阅缓存  +  已有外部本地代理
+  [上游代理源]     多份 Mihomo 订阅缓存  +  已有外部本地代理  +  (规划中) Tailscale
         │
         ▼
   [分层策略编译]   本地黑白名单 + 可选 GFWList + 三类路由规则
@@ -187,30 +209,31 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
         ▼
   [数据面转发]     官方原生 Mihomo (规则分流 / 锁定出口 Listeners)
                    + 外部代理直通
+                   + (规划中) 官方用户态 tailscaled (按需临时 Gate)
         │
         ▼
   [Hoopa 控制面]   Go 单二进制：CLI · 用户级守护进程 · 本地 Control API
-                   SQLite 计量 · 健康检查 · 事件历史 · 告警通知
+                   SQLite 计量 · 健康检查 · 分层诊断 · 告警通知
         │
         ▼
-  [客户端]         终端 Shell env · 包装命令 · JSON / NDJSON 消费端
+  [客户端]         终端 Shell env · 可扩展启动 Profile · JSON / NDJSON · 可选 UI
 ```
 
 ## 计划中的版本
 
 | 版本 | 阶段重点 |
 | --- | --- |
-| **[v0.3](docs/ROADMAP.zh-CN.md#v03--hoopa-ringnvim多-agent-接入与深度诊断)** | **`hoopa-ring.nvim`** Neovim 路由控制插件、Cursor CLI / T3 Local ACP / Pi / Codex 规范接入、分层 `doctor` 与跨路由模型/流式 `diff`。 |
-| **[v1.0](docs/ROADMAP.zh-CN.md#v10--跨平台完整体工作站护栏与平滑迁移)** | macOS & Windows 跨平台支持、工作站护栏（大下载审计、定时工作时段启停、安全空闲提醒/护栏）以及从既有 Mihomo 配置/脚本的平滑导入与迁移。 |
-| **[Future](docs/ROADMAP.zh-CN.md#future--按需扩展的可插拔前端)** | 视无 Neovim SSH 场景需求决定是否交付轻量独立 Go TUI；按远程图形看板需求交付复用同一本地 API 的轻量 Web UI。 |
+| **[v0.3](docs/ROADMAP.zh-CN.md#v03--通用扩展配置分层诊断与用户态-tailscale)** | 通用启动 Profile 与 `env.profiles`、分层 `doctor`，以及基于官方 `tailscaled` 的免 root 用户态 Tailscale 出站与限时 Gate。 |
+| **[v1.0](docs/ROADMAP.zh-CN.md#v10--跨平台完整体与平滑迁移)** | macOS & Windows 跨平台支持、可选高流量阈值告警以及从既有 Mihomo 配置的平滑导入与迁移。 |
+| **[Future](docs/ROADMAP.zh-CN.md#future--按需扩展的可插拔前端)** | 复用同一本地 Control API 的可选薄前端：`hoopa-ring.nvim`、轻量独立 Go TUI 与轻量 Web 控制台。 |
 
 详细交付项与验收标准见 [docs/ROADMAP.zh-CN.md](docs/ROADMAP.zh-CN.md)。
 
 ## 明确不做（Non-Goals）
 
-- 不魔改或自研代理转发内核。
+- 不魔改或自研 Mihomo 或 Tailscale 数据面内核。
 - 不做重型桌面 GUI 客户端（Electron / Tauri）。
-- 不接管 AI Agent 的运行时安装、技能、Prompt 与账号凭证。
+- 不硬编码私人/特定厂商工具适配、不内置 AI 接口协议、不接管应用凭证。
 - 锁定出口失效时绝不静默回退到 `DIRECT` 或其他路由。
 
 ## 相关文档与开发规范

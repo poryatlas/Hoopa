@@ -12,8 +12,8 @@
 | --- | --- | --- |
 | **v0.1** | 核心控制面与日常终端体验 | Linux SSH |
 | **v0.2** | 精准用量计量、订阅健康与主动告警 | Linux SSH |
-| **v0.3** | `hoopa-ring.nvim`、多 Agent 接入与深度诊断 | Linux SSH |
-| **v1.0** | 跨平台完整体、工作站护栏与平滑迁移 | Linux / macOS / Windows |
+| **v0.3** | 通用扩展配置、分层诊断与用户态 Tailscale | Linux SSH |
+| **v1.0** | 跨平台完整体与平滑迁移 | Linux / macOS / Windows |
 | **Future** | 按需扩展的可插拔前端与生态集成 | 跨平台 |
 
 ---
@@ -35,11 +35,11 @@
   - 节点/组切换、可取消测速、活跃连接查看与断开、`--json` 结构化输出、非全屏单步 `pick` 及便于复制的 `watch`。
 - **完整 `env` 模块**：
   - `bash` / `zsh` / `fish` / `PowerShell` 当前终端会话一键开关与切换（`on` / `switch` / `off` 恢复原值 / `status`）。
-  - `env show <route> --target ...` 输出各 Shell、Node/Cursor、Pi、Docker、IDE 与 T3 Local ACP 的可复制参数片段。
+  - `env show <route> --target ...` 输出各 Shell、Node、Docker、dotenv/IDE 与可复用命令包装（`exec`）的可复制参数片段。
 
 ### 版本验收标准
 - 使用独立端口与既有代理环境并行运行，不干扰现有会话。
-- 两个终端会话同时选不同路由，路由 A 切换节点时，路由 B 的流式对话不中断。
+- 两个终端会话同时选不同路由，路由 A 切换节点时，路由 B 的流式连接不中断。
 - 规则分流路由与锁定出口路由各自通过独立语义验收；坏配置能保留旧态并干净回滚。
 - `env off` 准确恢复首次开启前的原始环境变量状态。
 
@@ -71,50 +71,50 @@
 
 ---
 
-## v0.3 — hoopa-ring.nvim、多 Agent 接入与深度诊断
+## v0.3 — 通用扩展配置、分层诊断与用户态 Tailscale
 
-**目标**：交付基于 Neovim 的稳定富交互路由控制端，打通多 AI Agent 代理工作流与分层可验证排障闭环。
+**目标**：保持独立 CLI 干净、通用且经过实战打磨，同时补齐免 root 的用户态 Tailscale 出站与限时入站（Gate）管理能力。
 
 ### 核心交付
-- **Neovim 路由控制插件（`hoopa-ring.nvim`）**：
-  - 位于 `clients/nvim/`（原生支持 `lazy.nvim` `subdir`）并仅调用本地 Control API / `--json` 的薄可选 Lua 客户端。
-  - 分屏查看路由总览、分组/节点（支持可取消测速）、实时连接、套餐用量与日志。
-  - 原生模糊搜索与寄存器一键拷贝环境变量和诊断信息。
-- **多 Agent 适配与路由收口**：
-  - 规范化接入 Cursor CLI、T3 Local ACP、Pi、Codex / Claude 与通用 `run`。
-  - 支持外部 Agent 环境管理器（如 Rotom 的 Pi 启动器）收口至 Hoopa 单一路由数据源，消除多处重复端口定义。
-- **分层 `doctor` 与跨路由 `diff`**：
-  - 证据分层诊断：入口连通与探针出口 IP/地区 + 活跃订阅快照、客户端真实路径归因（证据不足明确标“未知”）、失效端口防泄露与后台进程复用自检。
-  - 跨路由 `diff`：同账号、同版本对比模型列表（不可枚举时标“无法枚举”而非空列表）并发起最小真实流式请求验证可用性。
+- **通用启动 Profile 与配置化扩展**（*已实现*）：
+  - 内置通用预设（`generic`、`node`）及可复用的 `exec` / `--launch` 启动片段，每次启动动态解析逻辑路由。
+  - 在 `config.yaml` 中提供用户可配置的 `env.profiles`（支持 `extends`、安全占位符 `extra_env` 与可选 `resident_warning`），源码中零硬编码私人或特定厂商工具名。
+- **证据分层的 `doctor`**（*已实现*）：
+  - 入口层：路由可用性、监听归属与端口连通性、订阅健康及显式出口 IP 探测。
+  - 客户端层：前台子进程 TCP 路径归因（证据不足明确标 `client path unknown`）。
+  - 防泄露自检：基于挑战应答适配器的失效端口负对照校验。
+- **用户态 Tailscale 出站与按需限时入口 Gate**（*下一里程碑*）：
+  - 一等本地 Tailscale 出站支持：复用官方 Mihomo `type: tailscale`（隔离 `0700` `state-dir`、可选 `exit-node`、`accept-routes`、自建 Headscale `control-url`、`ts://` MagicDNS），并提供与宿主机原生 `tailscaled` 共存的 `100.64.0.0/10`、`*.ts.net` 直连规则。
+  - 守护进程托管的单入口多端口临时 Tailnet Gate：编排官方未修改的 `tailscaled --tun=userspace-networking` + `tailscale serve`（隔离 `0700` 目录与私有 socket），默认仅限私有 Tailnet（禁用公网 Funnel）、仅允许转发回环目标、强制/默认 TTL 自动关闭（含重启补偿）、临时节点自动回收，并接入事件通知。
+
+> **范围取舍说明**：跨路由 AI 模型列表与流式 `diff` 属于应用层业务验证，已移出 Hoopa 代理控制面范畴；交互式前端（`hoopa-ring.nvim`、独立 TUI）从 v0.3 解耦，优先确保独立 CLI 简洁可靠、率先投入日常使用。
 
 ### 版本验收标准
-- 节点超时期间 `hoopa-ring.nvim` 保持响应流畅，测速可随时取消。
-- 修改 Hoopa 路由表端口后，CLI、T3 ACP 与 Pi 同步生效，无需修改多处配置。
-- `doctor` 能准确归因真实客户端路径，并在失效端口自检中暴露后台复用或 `NO_PROXY` 泄露。
-- `diff` 清晰呈现跨路由模型列表差异与真实流式可用结果。
+- 修改 Hoopa 路由表端口或上游绑定后，所有已保存的 `exec` / `--launch` 启动定义（内置及自定义 `env.profiles`）自动生效，无需修改外部配置。
+- `doctor` 能准确归因真实客户端路径，并在失效端口自检中暴露绕过或 `NO_PROXY` 泄露。
+- 用户态 Tailscale 出站免 root 跑通并与宿主机 Tailnet 和平共存；临时 Gate 经 Tailnet 暴露声明的回环端口、可靠执行 TTL 自动关闭（含守护进程重启恢复），且默认绝不开启公网 Funnel。
+- 在发布正式版本前，完成真实订阅、真实通知与日常 SSH 工作流的实网（Tier 3）试用验收。
 
 ---
 
-## v1.0 — 跨平台完整体、工作站护栏与平滑迁移
+## v1.0 — 跨平台完整体与平滑迁移
 
-**目标**：完成 Linux / macOS / Windows 跨平台支持，补齐模块化工作站护栏，并提供从既有 Mihomo 配置与命令行脚本的无损导入与平滑切换。
+**目标**：完成 Linux / macOS / Windows 跨平台支持，并提供从既有原生 Mihomo 配置的无损导入与平滑切换。
 
 ### 核心交付
 - **macOS 与 Windows 支持**：
   - 遵循各系统用户目录与凭据权限规范（Unix `0700`/`0600`、Windows ACL）。
-  - 跨平台进程启动语义（Unix `exec`；Windows 子进程标准流、取消与退出码透传），三端分别验收 CLI 与 ACP 流。
-  - 平台化控制通道增强（Unix Socket / Windows 命名管道）与可选系统自启挂钩。
-- **模块化工作站护栏**：
-  - 大流量下载审计（阈值可配，接入统一通知）。
-  - 定时工作时段自动启停（尊重手动覆盖直至下一边界）。
-  - 空闲 Agent 提醒与可控护栏（安全默认：无法区分同名并发会话时仅通知不误杀）。
-- **平滑导入、共存切换与分发**：
-  - 支持从原生 Mihomo 配置及既有命令行管理脚本导入订阅、本地黑白名单、GFWList 与偏好，并提供一键回退方案。
-  - 待 `v1.0` Control API 协议锁定后，支持按需将 `clients/nvim/` 自动只读同步至独立仓库 `poryatlas/hoopa-ring.nvim`。
+  - 跨平台进程启动语义（Unix `exec`；Windows 子进程标准流、取消与退出码透传），三端分别验收。
+  - 平台化控制通道增强（Unix Socket / Windows 命名管道）与可选系统服务集成。
+  - 跨平台用户态 Tailscale 出站与临时 Gate 支持。
+- **可选高流量阈值告警**：
+  - 直接复用现有 `meter` 与 `notify` 管线提供轻量可配的大流量阈值提醒（不单设重型应用护栏子系统，也不重复造系统定时排程）。
+- **平滑导入、共存切换与迁移**：
+  - 支持从原生 Mihomo 配置及旧命令行脚本导入订阅、本地黑白名单、GFWList 与偏好，并提供一键回退方案。
 
 ### 版本验收标准
-- 核心能力（`env`、多路由选路、ACP 标准流与中断、计量、通知）在 Linux、macOS、Windows 分别通过验收。
-- 导入配置在停用旧脚本后独立稳定跑完至少一次完整的订阅刷新、异常回滚恢复与日常多 Agent 使用周期，无回退需求。
+- 核心能力（`env`、`run`、多路由选路、计量、健康告警、`doctor`、用户态 Tailscale）在 Linux、macOS、Windows 分别通过验收。
+- 导入配置在停用旧脚本后独立稳定跑完完整的订阅刷新、异常回滚恢复与日常多路由使用周期。
 
 ---
 
@@ -122,6 +122,7 @@
 
 全部建立在既有本地 Control API 之上，不改动核心逻辑，按真实场景需求演进：
 
-- **独立轻量 Go TUI**：若在未安装 Neovim 的纯 SSH 机器上仍有高频多窗格操控诉求时交付（键盘优先、不劫持终端选区复制、窄屏单列与 ASCII 降级）。
-- **轻量 Web 控制台**：有远程图形看板诉求时，以嵌入式静态页面形式复用本地 Control API，通过 SSH 端口转发访问。
-- **更多通知与客户端集成**：按演进需要扩展本机系统桌面通知及新 AI Agent / IDE 参数模板。
+- **Neovim 路由控制插件（`hoopa-ring.nvim`）**：位于 `clients/nvim/`（兼容 `lazy.nvim` `subdir`）的薄可选 Lua 客户端，分屏查看路由、分组/节点（可取消测速）、活跃连接、套餐用量、Tailscale Gate 与日志，支持模糊搜索与寄存器拷贝。
+- **独立轻量 Go TUI**：面向无 Neovim 纯 SSH 机器的键盘优先多窗格控制端（不劫持终端选区复制、窄屏单列与 ASCII 降级）。
+- **轻量 Web 控制台**：以嵌入式静态页面形式复用本地 Control API，通过 SSH 端口转发或临时 Tailscale Gate 访问。
+- **更多通知集成**：按需扩展本机系统桌面通知与更多 Webhook 模板。

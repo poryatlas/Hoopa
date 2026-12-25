@@ -5,7 +5,7 @@
 <h1 align="center">Hoopa</h1>
 
 <p align="center">
-  <strong>An SSH-native, multi-route proxy control plane built for developers and multi-agent workflows.</strong>
+  <strong>An open-source, SSH-native, multi-route proxy control plane for developers.</strong>
 </p>
 
 <p align="center">
@@ -21,18 +21,18 @@
 
 ---
 
-> **Project status** — This branch includes the Linux `v0.2` feature set and the unreleased v0.3 M1 diagnostics and launch profiles. A single Go binary provides the CLI, user daemon, and authenticated loopback Control API. In addition to managing routes, you can now track usage, estimate subscription quotas, check health, and receive alerts.
+> **Project status** — This branch includes the Linux `v0.2` feature set plus unreleased `v0.3` extensible launch profiles and layered `doctor` diagnostics. A single Go binary provides the standalone CLI, user daemon, and authenticated loopback Control API. In addition to managing routes, you can track usage, estimate subscription quotas, check health, diagnose routing layers, and receive alerts.
 
 ## Why Hoopa?
 
-Desktop GUI proxy clients such as Clash Verge Rev excel at single-user desktop workflows, while ad-hoc single-port CLI wrappers struggle once you run multiple terminals and AI coding agents (Cursor CLI, T3 Code, Pi, Codex, Claude Code, etc.) on a headless Linux SSH workstation.
+Desktop GUI proxy clients such as Clash Verge Rev excel at single-user desktop workflows, while ad-hoc single-port CLI scripts break down once you run multiple terminals, containers, background tasks, or concurrent coding workflows on a headless Linux SSH workstation.
 
 Hoopa bridges that gap by combining:
 
-- **Unmodified official Mihomo core** — no custom core forks or binary lock-in; upgrade Mihomo independently.
-- **First-class logical routes** — unify existing external proxies (e.g., a local/domestic HTTP proxy) and multiple Mihomo subscriptions/listeners under one route table so concurrent sessions can use different exits without interfering with one another.
+- **Official unmodified data planes** — no custom core forks or binary lock-in; orchestrates official Mihomo (upgraded independently), existing external proxies, and (planned) non-root userspace `tailscaled`.
+- **First-class logical routes** — unify existing external proxies (e.g., a local or corporate HTTP proxy) and multiple Mihomo subscriptions/listeners under one route table so concurrent sessions can use different exits without interfering with one another.
 - **Fail-Closed safety** — layered config compilation with pre-apply validation and runtime rollback; pinned routes fail explicitly instead of silently falling back to `DIRECT` or another region.
-- **Terminal-first ergonomics** — instant per-terminal session proxy toggling (`on` / `switch` / `off` with state restoration) and copy-ready environment snippets for shells, Node/Cursor, Pi, Docker, IDEs, and T3 Local ACP.
+- **Terminal-first & tool-agnostic ergonomics** — instant per-terminal session proxy toggling (`on` / `switch` / `off` with exact state restoration), copy-ready snippets for shells, Node, Docker, dotenv/IDEs, and reusable `exec` wrappers, plus user-configurable `env.profiles` with zero vendor lock-in.
 
 ## Build and test on Linux
 
@@ -46,7 +46,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 
 The CLI reports `0.2.0`. The configuration schema, compiler, and Control API remain at `v1`.
 
-The [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) covers core setup and testing. The [v0.2 quickstart](specs/002-metering-health-alerts/quickstart.md) covers metering and alerts. Use the [M1 validation guide](specs/003-nvim-agents-diagnostics/quickstart.md) for this branch's test commands and evidence checks.
+The [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) covers core setup and testing. The [v0.2 quickstart](specs/002-metering-health-alerts/quickstart.md) covers metering and alerts. Use the [v0.3 M1 validation guide](specs/003-nvim-agents-diagnostics/quickstart.md) for diagnostics test commands and evidence checks.
 
 Tier 1 requires `/bin/bash` and `/bin/zsh` for native shell tests. It also tests `fish` and PowerShell (`pwsh`) when available on `PATH`. The race detector needs CGO and a C compiler. The evidence checker uses Python 3.
 
@@ -63,7 +63,7 @@ Put `hoopa` on your PATH. For an existing HTTP proxy on port 28080, configure an
 ```sh
 hoopa route add domestic --type external --url http://127.0.0.1:28080
 hoopa env resolve domestic --json
-hoopa env show domestic --target cursor
+hoopa env show domestic --target node
 eval "$(hoopa env init bash)"
 hoopa-env on domestic
 hoopa-env status
@@ -110,26 +110,48 @@ last known good snapshot when available.
 URLs in `core.geodata_sources` before running `hoopa core geodata download`
 to refresh the cache for a future apply.
 
-## Launch profiles and diagnostics (v0.3 M1)
+## Extensible launch profiles and layered diagnostics
 
 Save one command per logical route. Hoopa resolves the current endpoint on each launch, even after a port change or rollback. Only the child receives the new proxy environment.
 
 ```sh
 hoopa run domestic --target generic -- /bin/true
-hoopa env show domestic --target t3-acp --launch --json
+hoopa run domestic --target node -- node -e "console.log(process.env.HTTPS_PROXY)"
+hoopa env show domestic --target exec --json
+hoopa env show domestic --target node --launch --json
 hoopa doctor
-hoopa doctor --route domestic --target cursor --offline --json
+hoopa doctor --route domestic --target node --offline --json
 ```
 
-Choose `generic` (default), `cursor`, `t3-acp`, `pi`, `codex`, or `claude`. Supply the executable and its arguments after `--`. For ACP, decode the JSON string in `data.snippet` and replace the last placeholder with the agent's argument array. Use a single launch with `cursor` or `pi` for those agents over ACP. An explicit home or `HOOPA_HOME` is captured at export. Under XDG, replay with the same XDG directories and no home override. Ordinary static environment snippets capture the current settings. Start a fresh agent session to avoid reusing an older proxy.
+Built-in launch profiles are `generic` (default, standard 8 proxy variables) and `node` (adds `NODE_USE_ENV_PROXY=1` and `GLOBAL_AGENT_*`). For static snippet exports (`hoopa env show`), built-in targets also include `bash`, `zsh`, `fish`, `pwsh`, `docker`, `dotenv`, `ide`, and `exec` (a reusable JSON `{"command","args"}` launcher template where callers replace `<command>` with their executable and arguments).
 
-Bare `doctor` checks route eligibility, local listener reachability and subscription health without sending an external probe. It uses the live daemon when available. `--offline` reads local evidence with no network access or writes. Historical signals carry their observation time. A successful listener check alone leaves **client path unknown**.
+To support custom tools without hardcoding vendor names into Hoopa, define reusable profiles under `env.profiles` in `config.yaml`:
+
+```yaml
+env:
+  default_no_proxy:
+    - localhost
+    - 127.0.0.1
+    - "::1"
+  profiles:
+    my-cli:
+      extends: node          # optional: generic (default) or node
+      resident_warning: true # optional: remind users about resident daemon reuse
+      extra_env:
+        MY_CLI_PROXY: "{{proxy_url}}"
+        MY_CLI_NO_PROXY: "{{no_proxy}}"
+        MY_CLI_ROUTE: "{{route}}"
+```
+
+An explicit `--home` or `HOOPA_HOME` is captured at launch export. Under XDG, replay with the same XDG directories and no home override. Ordinary static environment snippets capture point-in-time settings. Start a fresh client session when a tool may reuse a resident background process.
+
+Bare `doctor` checks route eligibility, local listener reachability, and subscription health without sending an external probe. It uses the live daemon when available. `--offline` reads local evidence with no network access or writes. Historical signals carry their observation time. A successful listener check alone leaves **client path unknown**.
 
 | Explicit action on one `--route` | What the result means |
 | --- | --- |
 | `--probe <echo-url>` | One GET through the route reports that request's exit IP and optional region. Supply your own HTTPS service or a loopback HTTP fixture. |
 | `--observe <host:port> -- <command> [args...]` | A live managed route can verify one TCP connection from the foreground child. Short requests and missing evidence may stay unknown. |
-| `--self-check -- <adapter> [args...]` | A trusted adapter can run **twice**. The second run uses a reserved, closed proxy port. A fresh reply indicates bypass risk. This can incur provider costs or send a request outside the intended route. |
+| `--self-check -- <adapter> [args...]` | A trusted adapter can run **twice**. The second run uses a reserved, closed proxy port. A fresh reply indicates bypass risk. This can incur upstream costs or send a request outside the intended route. |
 
 Use only a repeatable, noninteractive [adapter implementing the challenge protocol](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#self-check-adapter). The default total timeout is 10 seconds (`--timeout 1s` to `60s`). Ctrl+C cancels diagnosis with exit 130. For JSON, read both the [exit code](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#doctor-output-and-exits) and the report. A completed report may have `ok:true` with exit 1 for a finding or 6 for an unavailable named route.
 
@@ -182,7 +204,7 @@ With `--offline`, usage, quota, health status, and event queries read the publis
 ## Architecture
 
 ```text
-  [Upstream Sources]     Multiple Mihomo Subscriptions  +  External Local Proxies
+  [Upstream Sources]     Multiple Mihomo Subscriptions  +  External Proxies  +  (Planned) Tailscale
           │
           ▼
   [Policy Compiler]      Local Whitelist/Blacklist + GFWList + Route Rules
@@ -191,30 +213,31 @@ With `--offline`, usage, quota, health status, and event queries read the publis
           ▼
   [Data Plane]           Official Unmodified Mihomo (Rule & Pinned Listeners)
                          + External Proxy Passthrough
+                         + (Planned) Official Userspace tailscaled (On-Demand Gate)
           │
           ▼
   [Hoopa Control Plane]  Single Go Binary: CLI · User Daemon · Local Control API
-                         SQLite Metering · Health Checks · Event History · Alerts
+                         SQLite Metering · Health Checks · Diagnostics · Alerts
           │
           ▼
-  [Clients]              Shell env · Wrapped Commands · JSON / NDJSON Consumers
+  [Clients]              Shell env · Extensible Launch Profiles · JSON / NDJSON · Optional UIs
 ```
 
 ## Planned releases
 
 | Release | Focus |
 | --- | --- |
-| **[v0.3](docs/ROADMAP.md#v03--hoopa-ringnvim-multi-agent-integration--deep-diagnostics)** | **`hoopa-ring.nvim`** Neovim control console, Cursor CLI / T3 Local ACP / Pi / Codex integration, layered `doctor`, and cross-route model/stream `diff`. |
-| **[v1.0](docs/ROADMAP.md#v10--cross-platform-support-workstation-guardrails--smooth-migration)** | macOS & Windows support, workstation guardrails (large-download audit, scheduled hours, safe idle-agent notices/guard), and smooth import/migration from existing Mihomo setups. |
-| **[Future](docs/ROADMAP.md#future--optional-pluggable-frontends)** | Optional standalone Go TUI (if needed on Neovim-less SSH hosts) and lightweight Web UI over SSH port forwarding reusing the same Control API. |
+| **[v0.3](docs/ROADMAP.md#v03--extensible-profiles-layered-diagnostics--userspace-tailscale)** | Generic launch profiles & `env.profiles`, layered `doctor`, and non-root userspace Tailscale egress + TTL-bounded Tailnet Gate via official `tailscaled`. |
+| **[v1.0](docs/ROADMAP.md#v10--cross-platform-support--smooth-migration)** | macOS & Windows parity, optional transfer-threshold alerts, and smooth import/migration from existing Mihomo setups. |
+| **[Future](docs/ROADMAP.md#future--optional-pluggable-frontends)** | Optional thin frontends reusing the same Control API: `hoopa-ring.nvim`, standalone Go TUI, and lightweight Web console. |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for detailed deliverables and release exit criteria.
 
 ## Non-Goals
 
-- Forking or patching the Mihomo data-plane binary.
+- Forking or patching the Mihomo or Tailscale data-plane binaries.
 - Building a heavyweight desktop GUI (Electron / Tauri).
-- Managing AI agent runtimes, skills, prompts, or model credentials.
+- Hardcoding personal/vendor tool integrations, implementing AI provider APIs, or owning application credentials.
 - Silently falling back to `DIRECT` or another route when a pinned exit fails.
 
 ## Documentation & Contributing
