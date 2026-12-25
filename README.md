@@ -21,7 +21,7 @@
 
 ---
 
-> **Project status** — This branch includes the Linux `v0.2` feature set plus unreleased `v0.3` extensible launch profiles and layered `doctor` diagnostics. A single Go binary provides the standalone CLI, user daemon, and authenticated loopback Control API. In addition to managing routes, you can track usage, estimate subscription quotas, check health, diagnose routing layers, and receive alerts.
+> **Project status** — This branch includes the Linux `v0.2.1` practical readiness enhancements on top of `v0.2`, plus unreleased `v0.3` extensible launch profiles and layered `doctor` diagnostics. A single Go binary provides the standalone CLI, user daemon, and authenticated loopback Control API. In addition to managing routes, you can track usage, estimate subscription quotas, check health, diagnose routing layers, and receive alerts.
 
 ## Why Hoopa?
 
@@ -44,7 +44,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 ./bin/hoopa --version
 ```
 
-The CLI reports `0.2.0`. The configuration schema, compiler, and Control API remain at `v1`.
+The CLI reports `0.2.1`. The configuration schema, compiler, and Control API remain at `v1`.
 
 The [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) covers core setup and testing. The [v0.2 quickstart](specs/002-metering-health-alerts/quickstart.md) covers metering and alerts. Use the [v0.3 M1 validation guide](specs/003-nvim-agents-diagnostics/quickstart.md) for diagnostics test commands and evidence checks.
 
@@ -81,26 +81,40 @@ hoopa -- run domestic -- /bin/true
 ```
 
 Register a local subscription with `hoopa sub add primary --file ./primary.yaml`,
-or use `--url-file` with a private `0600` file containing the URL. `hoopa sub update --all`
-refreshes the cache without reloading Mihomo. Remote refreshes connect directly by
-default and accept `--route <name>` to use a specific proxy route. Manage persistent
-local rules separately with commands such as
-`hoopa policy blacklist add --type domain_suffix example.org`.
+or use `--url-file` with a private `0600` file containing the URL. Built-in Mihomo
+non-remote pseudo-nodes (`direct`, `reject`, `reject-drop`, `pass`, `compatible`)
+are safely skipped during import (while unknown proxy types remain rejected), and
+supported inline `rules:` entries are sanitized for optional route-level reuse.
+`hoopa sub update --all` refreshes the cache without reloading Mihomo. Remote
+refreshes connect directly by default and accept `--route <name>` to use a specific
+proxy route. Manage persistent local rules separately with commands such as
+`hoopa policy blacklist add --type domain_suffix example.org`, update GFWList with
+`hoopa policy gfwlist update [--file | --url | --url-file]` (including conservative
+domain-level `@@` direct exceptions), and optionally configure scheduled GFWList
+refreshes with `hoopa policy gfwlist refresh`.
 
 For a managed route, use `hoopa route add overseas-us --type pinned --port 28089 --sub primary --include US`.
-Run `hoopa apply --dry-run` to preview changes. Start `hoopa daemon run` in a separate
-terminal, then run `hoopa apply` to publish. Use `hoopa daemon status`, `hoopa status`,
-or `hoopa status --offline` to inspect state and `hoopa rollback` to restore the
-last known good snapshot. `hoopa daemon stop` stops the control daemon and leaves Mihomo running.
+Managed routes support optional failover strategies via `--strategy select|url-test|fallback`
+(with `--strategy-url`, `--strategy-interval`, `--strategy-tolerance`, `--strategy-timeout`,
+and `--strategy-lazy`), and `rule-routed` routes support `--rule-mode custom|hybrid|subscription`
+(with optional `--rule-source <sub-name>`) to combine local whitelist/blacklist rules
+with sanitized inline subscription rules. Run `hoopa apply --dry-run` to preview changes.
+Start `hoopa daemon run` in a separate terminal, then run `hoopa apply` to publish.
+Use `hoopa daemon status`, `hoopa status`, or `hoopa status --offline` to inspect state
+and `hoopa rollback` to restore the last known good snapshot. `hoopa daemon stop` stops
+the control daemon and leaves Mihomo running.
 
-Use `hoopa groups` to see live selections, `hoopa nodes overseas-us` to list indexed
-candidates, and `hoopa select overseas-us 2` to select the second candidate.
-`hoopa pick overseas-us --delay` checks the displayed nodes before prompting
-for a selection. Use `hoopa delay overseas-us 2` to probe one node, or press
-Ctrl-C to stop waiting and cancel queued probes. Use `hoopa conns list` to
-inspect connections and `hoopa conns close-all --route overseas-us` to close
-the connections on that route. `hoopa watch --route overseas-us --json` streams
-versioned snapshots as NDJSON.
+Use `hoopa groups` to see live selections and route strategies, `hoopa nodes overseas-us`
+to list indexed candidates, and `hoopa select overseas-us 2` to select the second
+candidate (or `hoopa select overseas-us auto` on `url-test`/`fallback` routes to
+return to automatic failover). Use `hoopa best overseas-us` to probe candidates and
+switch to the fastest reachable node (pass `--dry-run` to preview without switching;
+fails closed if zero nodes are reachable). `hoopa pick overseas-us --delay` checks
+the displayed nodes before prompting for a selection. Use `hoopa delay overseas-us 2`
+to probe one node, or press Ctrl-C to stop waiting and cancel queued probes. Use
+`hoopa conns list` to inspect connections and `hoopa conns close-all --route overseas-us`
+to close the connections on that route. `hoopa watch --route overseas-us --json`
+streams versioned snapshots as NDJSON.
 
 Use `hoopa core start`, `hoopa core status`, `hoopa core restart`, and
 `hoopa core stop` to manage Mihomo through the daemon. Start uses the retained
@@ -191,7 +205,7 @@ With `--offline`, usage, quota, health status, and event queries read the publis
 
 ### Defaults and outbound requests
 
-- **Scheduled external monitoring is opt-in.** An unchanged `v0.1` home starts local metering and event recording with zero unsolicited external network requests. Scheduled subscription refresh and outage detection default to `health.refresh.enabled: false` and `health.outage.enabled: false`.
+- **Scheduled external monitoring is opt-in.** An unchanged `v0.1` home starts local metering and event recording with zero unsolicited external network requests. Scheduled subscription refresh, outage detection, and scheduled GFWList refresh default to `health.refresh.enabled: false`, `health.outage.enabled: false`, and `gfwlist.refresh.enabled: false` (with `gfwlist.refresh.auto_apply: false`).
 - **Outage checks require at least two independent probe targets.** Both scheduled checks and manual `health check --outage` rounds require direct HTTP `200` or `204` responses from at least two independent targets before probing route candidates. Direct checks follow zero redirects. With `health.outage.allow_loopback_targets: false` (the default), Hoopa rejects loopback targets and rejects loopback or unspecified peer IPs at dial time. Loopback targets can be enabled explicitly for local fixtures.
 - **External webhook channels are opt-in.** The `0600` file `config/notify.yaml` stores only references for webhook URLs, signing secrets, and headers. Use `url_file`, `secret_file`, and `headers_file` as applicable to point to separate, owner-only `0600` files. Both alert deliveries and test sends follow zero redirects and redact secrets from stdout, stderr, logs, and event history. See the [configuration schema](specs/002-metering-health-alerts/contracts/config-schemas-v2.md).
 

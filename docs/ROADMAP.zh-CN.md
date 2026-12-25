@@ -12,6 +12,7 @@
 | --- | --- | --- |
 | **v0.1** | 核心控制面与日常终端体验 | Linux SSH |
 | **v0.2** | 精准用量计量、订阅健康与主动告警 | Linux SSH |
+| **v0.2.1** | 日常主力场景实用增强（订阅兼容、GFWList、路由故障转移与规则模式） | Linux SSH |
 | **v0.3** | 通用扩展配置、分层诊断与用户态 Tailscale | Linux SSH |
 | **v1.0** | 跨平台完整体与平滑迁移 | Linux / macOS / Windows |
 | **Future** | 按需扩展的可插拔前端与生态集成 | 跨平台 |
@@ -68,6 +69,29 @@
 - 高频短连接流量能准确计入持久化累计字节，不被轮询遗漏。
 - 模拟订阅链接失效后，有效缓存继续工作，同时发出“更新失败”通知并持续累计本机增量估算。
 - 模拟路由全灭与订阅全灭能在终端和钉钉/Webhook 收到合并去重的故障告警，恢复后收到恢复通知。
+
+---
+
+## v0.2.1 — 日常主力场景实用增强
+
+**目标**：消除使用 Hoopa 日常主力替换 Linux SSH Mihomo 管理脚本时的核心阻塞，同时保持 `v1` 配置、快照与 Fail-Closed 安全语义 100% 向后兼容。
+
+### 核心交付
+- **订阅安全过滤伪节点与内联规则清洗**：
+  - 导入订阅时安全跳过 Mihomo 内置非远程伪节点（`direct`、`reject`、`reject-drop`、`pass`、`compatible`），同时继续严格拒绝未知代理类型、零有效远程节点订阅以及引用被跳过伪节点的 `dialer-proxy`。
+  - 在 YAML 展开预算内清洗解析顶层 `rules:`（支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`GEOSITE`、`IP-CIDR`、`IP-CIDR6`、`GEOIP`、`MATCH`），安全跳过不支持的第三方规则而不阻断订阅导入，并在 `sub add/update/list/show` 中提示跳过伪节点告警与可用规则数。
+- **GFWList 保守 `@@` 直连例外与可选定时刷新**：
+  - 保守解析纯域名级 `@@` 直连例外（跳过带路径/正则/通配符的例外），以向后兼容的 `!domain` 缓存行格式落盘。
+  - 在守护进程接入 opt-in GFWList 定时刷新（默认 `gfwlist.refresh.enabled: false`、`auto_apply: false`）及 `hoopa policy gfwlist refresh` CLI 配置；拉取或解析失败保留最近有效缓存，`auto_apply: true` 仅在摘要实际变化时触发原子 `apply`（失败自动回滚 LKG）。
+- **路由级自动故障转移与 `hoopa best`**：
+  - 托管路由支持可选 `strategy`（`select` | `url-test` | `fallback`）与 `strategy_options`，采用零破坏双层 Mihomo 拓扑（内层 `hoopa-auto::<route>` + 外层 `hoopa-route::<route>` `select`），保持 `Candidates` 仅为真实远程节点，支持手动覆盖与 `hoopa select <route> auto` 切回自动组。
+  - 新增 `hoopa best <route>` 命令，经由 Control API 测速过滤后的候选节点并切换至最快可达节点（支持 `--dry-run`、`--apply`、同延迟候选序 tie-break，零可达节点 Fail-Closed 不改选）。
+- **规则分流路由规则模式选择（`custom` | `hybrid` | `subscription`）**：
+  - 为 `rule-routed` 路由提供 `custom`（本地规则 + GFWList）、`hybrid`（本地黑白名单优先 + 清洗后订阅规则）与 `subscription`（纯清洗后订阅规则）三种模式，GeoData 预检覆盖订阅内联 `GEOSITE`/`GEOIP` 规则，`pinned` 路由保持全局直投 Fail-Closed 语义不变。
+
+### 版本验收标准
+- 混排内置伪节点与第三方规则的真实订阅可安全导入，同时严格守住 Fail-Closed 校验边界。
+- 默认 `select` / `custom` 配置编译结果与 `v0.2.0` 快照保持字节级一致，全部 `v1` 契约回归金标通过。
 
 ---
 

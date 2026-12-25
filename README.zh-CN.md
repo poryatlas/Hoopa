@@ -21,7 +21,7 @@
 
 ---
 
-> **项目状态** — 本分支包含 Linux `v0.2` 全部功能，以及尚未发布的 `v0.3` 通用可扩展启动配置与分层 `doctor` 诊断能力。单个 Go 可执行文件 `hoopa` 提供独立可用的 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理多出口路由，还可以统计用量、估算订阅配额、检查健康状态、分层排障并接收告警。
+> **项目状态** — 本分支包含基于 `v0.2` 的 Linux `v0.2.1` 实用增强，以及尚未发布的 `v0.3` 通用可扩展启动配置与分层 `doctor` 诊断能力。单个 Go 可执行文件 `hoopa` 提供独立可用的 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理多出口路由，还可以统计用量、估算订阅配额、检查健康状态、分层排障并接收告警。
 
 ## 为什么做 Hoopa？
 
@@ -44,7 +44,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 ./bin/hoopa --version
 ```
 
-CLI 版本为 `0.2.0`。配置格式、编译器和 Control API 均沿用 `v1`。
+CLI 版本为 `0.2.1`。配置格式、编译器和 Control API 均沿用 `v1`。
 
 [v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)介绍计量和告警。分层诊断的测试命令和证据检查见 [v0.3 M1 验证指南](specs/003-nvim-agents-diagnostics/quickstart.md)。
 
@@ -81,19 +81,29 @@ hoopa -- run domestic -- /bin/true
 ```
 
 使用 `hoopa sub add primary --file ./primary.yaml` 注册本地订阅，或通过
-`--url-file` 读取保存 URL 的 `0600` 私有文件。`hoopa sub update --all`
+`--url-file` 读取保存 URL 的 `0600` 私有文件。导入时会自动安全跳过 Mihomo
+内置非远程伪节点（`direct`、`reject`、`reject-drop`、`pass`、`compatible`，未知代理类型仍拒绝），
+并清洗解析支持的内联 `rules:` 供规则分流路由按需复用。`hoopa sub update --all`
 更新缓存，期间 Mihomo 持续运行。远程更新默认直连，可通过 `--route <name>`
 指定代理路由。使用 `hoopa policy blacklist add --type domain_suffix example.org`
-等命令独立管理持久化的本地规则。
+等命令独立管理持久化的本地规则；通过 `hoopa policy gfwlist update [--file | --url | --url-file]`
+更新 GFWList（支持保守域级 `@@` 直连例外），并可按需使用 `hoopa policy gfwlist refresh`
+配置 opt-in 定时刷新。
 
 使用 `hoopa route add overseas-us --type pinned --port 28089 --sub primary --include US`
-添加托管路由，再通过 `hoopa apply --dry-run` 预览变更。在另一个终端运行
+添加托管路由。托管路由支持通过 `--strategy select|url-test|fallback`（配合
+`--strategy-url`、`--strategy-interval`、`--strategy-tolerance`、`--strategy-timeout`、
+`--strategy-lazy`）启用路由级自动故障转移；`rule-routed` 路由支持通过
+`--rule-mode custom|hybrid|subscription`（及可选 `--rule-source <sub-name>`）在本地分流策略与清洗后的订阅规则间选择。
+通过 `hoopa apply --dry-run` 预览变更。在另一个终端运行
 `hoopa daemon run` 后，用 `hoopa apply` 发布。通过 `hoopa daemon status`、
 `hoopa status` 或 `hoopa status --offline` 查看状态，通过 `hoopa rollback` 恢复到
 最近一次验证成功的快照。`hoopa daemon stop` 停止控制守护进程，Mihomo 继续运行。
 
-使用 `hoopa groups` 查看当前选中的节点，用 `hoopa nodes overseas-us`
-查看带序号的候选节点，或用 `hoopa select overseas-us 2` 选择第二个候选节点。
+使用 `hoopa groups` 查看当前选中的节点与路由策略，用 `hoopa nodes overseas-us`
+查看带序号的候选节点，或用 `hoopa select overseas-us 2` 选择第二个候选节点
+（在 `url-test`/`fallback` 路由上可用 `hoopa select overseas-us auto` 切回自动组）。
+使用 `hoopa best overseas-us` 一键测速并切换到最快可达节点（加 `--dry-run` 仅预览不切换；若无可达节点则 Fail-Closed 不改选）。
 `hoopa pick overseas-us --delay` 会先探测列表中的节点，再提示输入选择。
 通过 `hoopa delay overseas-us 2` 探测单个节点，按 Ctrl-C 可停止等待并取消排队中的探测。
 使用 `hoopa conns list` 查看连接，或通过 `hoopa conns close-all --route overseas-us`
@@ -187,7 +197,7 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
 
 ### 默认设置与出站请求
 
-- **外部定时监控需主动启用。** 沿用原有 `v0.1` 工作目录时，Hoopa 会启动本地计量和事件记录，不会自行发起任何外部网络请求。定时刷新订阅和全灭检测默认分别为 `health.refresh.enabled: false` 和 `health.outage.enabled: false`。
+- **外部定时监控需主动启用。** 沿用原有 `v0.1` 工作目录时，Hoopa 会启动本地计量和事件记录，不会自行发起任何外部网络请求。定时刷新订阅、全灭检测与定时刷新 GFWList 默认分别为 `health.refresh.enabled: false`、`health.outage.enabled: false` 与 `gfwlist.refresh.enabled: false`（且 `gfwlist.refresh.auto_apply: false`）。
 - **全灭检测至少需要两个独立探测目标。** 定时检测和手动 `health check --outage` 都要求至少两个独立目标直连返回 HTTP `200` 或 `204`，之后才探测路由候选节点。直连检查不跟随任何重定向。`health.outage.allow_loopback_targets: false` 为默认值，Hoopa 会拒绝回环目标，并在建立连接时拒绝实际对端 IP 为回环地址或未指定地址的连接。使用本地测试夹具时可显式启用回环目标。
 - **外部 Webhook 渠道需主动启用。** 权限为 `0600` 的 `config/notify.yaml` 只保存 Webhook URL、签名密钥和请求头的引用。按渠道需要使用 `url_file`、`secret_file` 和 `headers_file` 指向各自独立的 `0600` 私有文件。告警投递和测试发送均不跟随重定向，且标准输出、标准错误、日志和事件历史均不会泄露密钥。详见[配置架构](specs/002-metering-health-alerts/contracts/config-schemas-v2.md)。
 

@@ -12,6 +12,7 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 | --- | --- | --- |
 | **v0.1** | Core Control Plane & Daily Terminal Workflow | Linux SSH |
 | **v0.2** | Accurate Metering, Subscription Health & Proactive Alerts | Linux SSH |
+| **v0.2.1** | Practical Daily-Use Readiness (Subscription Compatibility, GFWList, Route Failover & Rule Modes) | Linux SSH |
 | **v0.3** | Extensible Profiles, Layered Diagnostics & Userspace Tailscale | Linux SSH |
 | **v1.0** | Cross-Platform Support & Smooth Migration | Linux / macOS / Windows |
 | **Future** | Optional Pluggable Frontends & Ecosystem Extensions | Cross-platform |
@@ -68,6 +69,29 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 - Short-lived request bursts are accurately reflected in persisted cumulative byte totals (not dropped by connection polling).
 - Simulated subscription link expiry keeps cached nodes serving while emitting a distinct refresh-failure alert and continuing local delta quota estimation.
 - Simulated route outage and subscription outage trigger deduplicated alerts to Terminal and DingTalk/Webhook, followed by a recovery notification once restored.
+
+---
+
+## v0.2.1 — Practical Daily-Use Readiness
+
+**Goal**: Remove everyday adoption blockers when replacing ad-hoc Linux SSH Mihomo scripts with Hoopa while staying 100% compatible with `v1` schemas, snapshots, and Fail-Closed guarantees.
+
+### Deliverables
+- **Subscription Compatibility & Inline Rule Sanitization**:
+  - Safely skip built-in Mihomo non-remote pseudo-nodes (`direct`, `reject`, `reject-drop`, `pass`, `compatible`) during import while still rejecting unknown proxy types, zero-remote-proxy subscriptions, and `dialer-proxy` references to skipped pseudo-nodes.
+  - Sanitize supported top-level subscription `rules:` (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `GEOSITE`, `IP-CIDR`, `IP-CIDR6`, `GEOIP`, `MATCH`), safely skipping unsupported third-party rules without failing subscription import, and surface skipped pseudo-node warnings and available rule counts in `sub add/update/list/show`.
+- **GFWList Conservative `@@` Exceptions & Opt-In Scheduled Refresh**:
+  - Parse pure domain-level `@@` direct exceptions conservatively (skipping path-scoped/regex/wildcard exceptions) and store them in backward-compatible `!domain` cache lines.
+  - Add opt-in daemon scheduled GFWList refresh (`gfwlist.refresh.enabled: false` and `auto_apply: false` by default) with `hoopa policy gfwlist refresh`, preserving the last valid cache on failures and using atomic apply with automatic LKG rollback when `auto_apply: true` detects a digest change.
+- **Route-Level Automatic Failover & `hoopa best`**:
+  - Add optional `strategy` (`select` | `url-test` | `fallback`) and `strategy_options` for managed routes using a zero-regression two-tier Mihomo topology (`hoopa-auto::<route>` inside outer `hoopa-route::<route>` `select`), preserving remote-only `Candidates`, manual overrides, and `hoopa select <route> auto`.
+  - Add `hoopa best <route>` to probe filtered candidates via Control API and switch to the fastest reachable node (with `--dry-run`, `--apply`, candidate-order tie-break, and Fail-Closed zero-reachable behavior).
+- **Rule-Routed Rule Modes (`custom` | `hybrid` | `subscription`)**:
+  - Allow `rule-routed` routes to choose between local-only rules (`custom`), local whitelist/blacklist ahead of sanitized subscription rules (`hybrid`), or sanitized subscription rules directly (`subscription`), with GeoData pre-checks covering subscription `GEOSITE`/`GEOIP` rules while keeping `pinned` routes strictly direct Fail-Closed.
+
+### Exit Criteria
+- Real-world subscriptions mixing pseudo-nodes and third-party rules import cleanly without losing Fail-Closed safety guarantees.
+- Default `select` / `custom` configurations compile byte-for-byte identically to `v0.2.0` snapshots and pass all `v1` contract regression goldens.
 
 ---
 
