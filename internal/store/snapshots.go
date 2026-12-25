@@ -21,8 +21,9 @@ const (
 	ApplyLastFile     = "apply-last.json"
 	CoreSecretFile    = "core.secret"
 
-	snapshotsDir = "snapshots"
-	geoBlobsDir  = "geodata-blobs"
+	snapshotsDir    = "snapshots"
+	geoBlobsDir     = "geodata-blobs"
+	rulesetBlobsDir = "ruleset-blobs"
 )
 
 var ErrSnapshotCorrupt = errors.New("invalid immutable snapshot or GeoData blob")
@@ -42,6 +43,11 @@ func isLowerHex(s string, length int) bool {
 
 func IsGeoDataFile(name string) bool { return name == "geoip.metadb" || name == "geosite.dat" }
 
+func IsRuleSetBlobFile(name string) bool {
+	digest, ok := strings.CutSuffix(name, ".mrs")
+	return ok && IsSHA256(digest)
+}
+
 // SetDigests populates the three §6 content identities from the raw YAML digest
 // and the manifest fields. The snapshot ID itself is omitted from its hash.
 func (s *RuntimeSnapshot) SetDigests(configSHA256 string) error {
@@ -50,7 +56,15 @@ func (s *RuntimeSnapshot) SetDigests(configSHA256 string) error {
 	if err != nil {
 		return err
 	}
-	s.RuntimeInputSHA256 = SHA256Hex([]byte("hoopa-runtime-input/v1\n" + configSHA256 + "\n" + string(geoJSON)))
+	runtimeInput := "hoopa-runtime-input/v1\n" + configSHA256 + "\n" + string(geoJSON)
+	if len(s.RuleSetDigests) > 0 {
+		rsJSON, err := CanonicalJSON(s.RuleSetDigests)
+		if err != nil {
+			return err
+		}
+		runtimeInput += "\n" + string(rsJSON)
+	}
+	s.RuntimeInputSHA256 = SHA256Hex([]byte(runtimeInput))
 	s.SnapshotID = ""
 	manifest, err := CanonicalJSON(s)
 	if err != nil {
@@ -61,12 +75,17 @@ func (s *RuntimeSnapshot) SetDigests(configSHA256 string) error {
 }
 
 type SnapshotBundle struct {
-	Manifest RuntimeSnapshot
-	YAML     []byte
-	GeoData  map[string][]byte
+	Manifest     RuntimeSnapshot
+	YAML         []byte
+	GeoData      map[string][]byte
+	RuleSetBlobs map[string][]byte
 }
 
 func snapshotSums(config, manifest []byte, geo map[string]string) []byte {
+	return snapshotSumsWithRuleSets(config, manifest, geo, nil)
+}
+
+func snapshotSumsWithRuleSets(config, manifest []byte, geo, rulesets map[string]string) []byte {
 	var sums bytes.Buffer
 	fmt.Fprintf(&sums, "%s  mihomo.yaml\n%s  manifest.json\n", SHA256Hex(config), SHA256Hex(manifest))
 	digests := make([]string, 0, len(geo))
@@ -76,6 +95,16 @@ func snapshotSums(config, manifest []byte, geo map[string]string) []byte {
 	slices.Sort(digests)
 	for _, digest := range slices.Compact(digests) {
 		fmt.Fprintf(&sums, "%s  ../../%s/%s\n", digest, geoBlobsDir, digest)
+	}
+	if len(rulesets) > 0 {
+		rsDigests := make([]string, 0, len(rulesets))
+		for _, digest := range rulesets {
+			rsDigests = append(rsDigests, digest)
+		}
+		slices.Sort(rsDigests)
+		for _, digest := range slices.Compact(rsDigests) {
+			fmt.Fprintf(&sums, "%s  ../../%s/%s\n", digest, rulesetBlobsDir, digest)
+		}
 	}
 	return sums.Bytes()
 }
@@ -95,6 +124,11 @@ func verifyManifest(s RuntimeSnapshot, id string, config []byte) error {
 	for name, digest := range s.GeoDataDigests {
 		if !IsGeoDataFile(name) || !IsSHA256(digest) {
 			return fmt.Errorf("%w: invalid GeoData reference", ErrSnapshotCorrupt)
+		}
+	}
+	for name, digest := range s.RuleSetDigests {
+		if ValidateRouteName(name) != nil || !IsSHA256(digest) {
+			return fmt.Errorf("%w: invalid ruleset reference", ErrSnapshotCorrupt)
 		}
 	}
 	return nil
@@ -133,11 +167,16 @@ func StageSnapshot(state *Root, txID string, manifest RuntimeSnapshot, config []
 			return err
 		}
 	}
+	for _, digest := range manifest.RuleSetDigests {
+		if _, err := ReadRuleSetBlob(state, digest); err != nil {
+			return err
+		}
+	}
 	manifestBytes, err := CanonicalJSON(manifest)
 	if err != nil {
 		return err
 	}
-	sums := snapshotSums(config, manifestBytes, manifest.GeoDataDigests)
+	sums := snapshotSumsWithRuleSets(config, manifestBytes, manifest.GeoDataDigests, manifest.RuleSetDigests)
 	snapshots, err := state.MkdirAll(snapshotsDir)
 	if err != nil {
 		return err
@@ -215,6 +254,19 @@ func ReadSnapshot(state *Root, id string) (SnapshotBundle, error) {
 		}
 		bundle.GeoData[name] = data
 	}
+	if len(bundle.Manifest.RuleSetDigests) > 0 {
+		bundle.RuleSetBlobs = make(map[string][]byte, len(bundle.Manifest.RuleSetDigests))
+		for _, digest := range bundle.Manifest.RuleSetDigests {
+			if _, ok := bundle.RuleSetBlobs[digest]; ok {
+				continue
+			}
+			data, err := ReadRuleSetBlob(state, digest)
+			if err != nil {
+				return SnapshotBundle{}, err
+			}
+			bundle.RuleSetBlobs[digest] = data
+		}
+	}
 	return bundle, nil
 }
 
@@ -270,7 +322,7 @@ func verifySnapshotDir(dir *Root, id string, wantManifest, wantSums []byte) (Sna
 	if err != nil {
 		return SnapshotBundle{}, snapshotReadError(err)
 	}
-	if !bytes.Equal(sums, snapshotSums(config, manifestBytes, manifest.GeoDataDigests)) ||
+	if !bytes.Equal(sums, snapshotSumsWithRuleSets(config, manifestBytes, manifest.GeoDataDigests, manifest.RuleSetDigests)) ||
 		(wantSums != nil && !bytes.Equal(sums, wantSums)) {
 		return SnapshotBundle{}, fmt.Errorf("%w: sha256sums mismatch", ErrSnapshotCorrupt)
 	}
@@ -322,6 +374,54 @@ func ReadGeoDataBlob(state *Root, digest string) ([]byte, error) {
 	}
 	if SHA256Hex(data) != digest {
 		return nil, fmt.Errorf("%w: pinned GeoData digest mismatch", ErrSnapshotCorrupt)
+	}
+	return data, nil
+}
+
+// PinRuleSetBlob persists validated binary .mrs bytes before (W1) under state/ruleset-blobs/.
+func PinRuleSetBlob(state *Root, digest string, data []byte) error {
+	if !IsSHA256(digest) || SHA256Hex(data) != digest {
+		return fmt.Errorf("%w: ruleset digest mismatch", ErrSnapshotCorrupt)
+	}
+	dir, err := state.MkdirAll(rulesetBlobsDir)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := dir.verifyDirMode(PrivateDirMode); err != nil {
+		return fmt.Errorf("%w: %s", ErrSnapshotCorrupt, err)
+	}
+	existing, err := dir.openPinnedFile(digest, PrivateFileMode)
+	if errors.Is(err, fs.ErrNotExist) {
+		return dir.WriteFileAtomic(digest, data, PrivateFileMode)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrSnapshotCorrupt, err)
+	}
+	defer existing.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, existing); err != nil {
+		return err
+	}
+	if hex.EncodeToString(hasher.Sum(nil)) != digest {
+		return fmt.Errorf("%w: pinned ruleset digest mismatch", ErrSnapshotCorrupt)
+	}
+	if err := existing.Sync(); err != nil {
+		return err
+	}
+	return dir.Sync()
+}
+
+func ReadRuleSetBlob(state *Root, digest string) ([]byte, error) {
+	if !IsSHA256(digest) {
+		return nil, fmt.Errorf("%w: invalid ruleset digest", ErrSnapshotCorrupt)
+	}
+	data, err := readPrivateFile(state, rulesetBlobsDir+"/"+digest)
+	if err != nil {
+		return nil, snapshotReadError(err)
+	}
+	if SHA256Hex(data) != digest {
+		return nil, fmt.Errorf("%w: pinned ruleset digest mismatch", ErrSnapshotCorrupt)
 	}
 	return data, nil
 }

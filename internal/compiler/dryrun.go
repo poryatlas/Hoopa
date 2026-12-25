@@ -119,7 +119,9 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 	}
 	defer binary.Close()
 	validationBinary := binary
-	if live != nil && !ephemeral && live.LoadedGeoDataDigests != nil && maps.Equal(live.LoadedGeoDataDigests, manifest.GeoDataDigests) &&
+	if live != nil && !ephemeral && live.LoadedGeoDataDigests != nil &&
+		maps.Equal(live.LoadedGeoDataDigests, manifest.GeoDataDigests) &&
+		maps.Equal(live.LoadedRuleSetDigests, manifest.RuleSetDigests) &&
 		(identity.Dev != live.ExeDev || identity.Ino != live.ExeIno) {
 		taint, err := route.ReadSelectorTaint(state)
 		if err != nil {
@@ -243,6 +245,7 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 		diff.GlobalChanges = changedFields(
 			fieldChange{"controller_listen", prior.Manifest.ControllerListen != candidate.Manifest.ControllerListen},
 			fieldChange{"geodata_digests", !maps.Equal(prior.Manifest.GeoDataDigests, candidate.Manifest.GeoDataDigests)},
+			fieldChange{"ruleset_digests", !maps.Equal(prior.Manifest.RuleSetDigests, candidate.Manifest.RuleSetDigests)},
 			fieldChange{"log_level", oldConfig.LogLevel != newConfig.LogLevel},
 			fieldChange{"override", !maps.EqualFunc(oldConfig.Extra, newConfig.Extra, reflect.DeepEqual)},
 			fieldChange{"proxy_definitions", !slices.EqualFunc(oldConfig.Proxies, newConfig.Proxies, reflect.DeepEqual)},

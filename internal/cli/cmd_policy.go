@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	policyUsage        = "hoopa policy <whitelist|blacklist|reject|rule|gfwlist|override|test> <operation> [args...]"
+	policyUsage        = "hoopa policy <whitelist|blacklist|reject|rule|ruleset|gfwlist|override|test> <operation> [args...]"
 	policyTypes        = "domain|domain_suffix|domain_keyword|ip_cidr|ip_cidr6|geoip|geosite"
-	policyRuleTypes    = "domain|domain_suffix|domain_keyword|ip_cidr|ip_cidr6|geoip|geosite|whitelist|reject|blacklist|gfwlist"
+	policyRuleTypes    = "domain|domain_suffix|domain_keyword|ip_cidr|ip_cidr6|geoip|geosite|whitelist|reject|blacklist|gfwlist|ruleset"
 	policyTestUsage    = "hoopa policy test <host-or-ip> [--route <name>] [--json]"
 	gfwListUpdateHelp  = "hoopa policy gfwlist update [--file <path> | --url <url> | --url-file <path>] [--direct | --route <name>]"
 	gfwListRefreshHelp = "hoopa policy gfwlist refresh [--enable | --disable] [--interval <sec>] [--auto-apply <true|false>] [--url-file <path> | --url <url> | --file <path>] [--direct | --route <name>]"
@@ -48,6 +48,8 @@ func policySynopsis(group, op string) string {
 		default:
 			return "hoopa policy rule <add|remove|move|list> [args...]"
 		}
+	case "ruleset":
+		return policyRuleSetSynopsis(op)
 	case "test":
 		return policyTestUsage
 	case "gfwlist":
@@ -95,6 +97,8 @@ func (a App) policyCommand(inv Invocation, args []string) error {
 		return policyRules(inv, mgr, group, op, args)
 	case "rule":
 		return policyOrderedRules(inv, mgr, op, args)
+	case "ruleset":
+		return policyRuleSets(inv, mgr, op, args)
 	case "gfwlist":
 		return policyGFWList(inv, mgr, op, args)
 	case "override":
@@ -150,6 +154,10 @@ func policyTest(inv Invocation, args []string) error {
 	}
 	_, err = fmt.Fprintf(inv.Stdout, "%s on route %s%s -> %s [%s: %s]\n",
 		opsCell(result.Input), opsCell(result.Route), mode, opsCell(result.Target), opsCell(result.Source), opsCell(result.Rule))
+	if err == nil && len(result.UninspectedRuleSets) > 0 {
+		_, err = fmt.Fprintf(inv.Stdout, "Note: binary .mrs ruleset(s) evaluated earlier could not be inspected offline: %s\n",
+			opsCell(strings.Join(result.UninspectedRuleSets, ", ")))
+	}
 	return err
 }
 

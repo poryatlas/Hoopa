@@ -145,9 +145,16 @@ func resolveRuleTarget(raw, routeTarget string, poolTargets map[string]string, r
 	}
 }
 
+// RuleSetCompiledInput supplies preloaded Phase A inlined rules and Phase B
+// local .mrs providers to rule_mode: rules compilation and offline policy test.
+type RuleSetCompiledInput struct {
+	Inlined map[string][]policy.Rule
+	MRS     map[string]policy.RuleSetConfig
+}
+
 // compileOrderedRules builds the Mihomo sub-rule sequence for rule_mode: rules
 // using routing.yaml's global ordered rules: list and the route's default_target.
-func compileOrderedRules(p policy.RoutingPolicy, gfw policy.GFWListRules, routeTarget, defaultTarget string, poolTargets map[string]string, routeNames map[string]struct{}) ([]CompiledRule, error) {
+func compileOrderedRules(p policy.RoutingPolicy, gfw policy.GFWListRules, rsInput RuleSetCompiledInput, routeTarget, defaultTarget string, poolTargets map[string]string, routeNames map[string]struct{}) ([]CompiledRule, error) {
 	resolvedDefault, err := resolveRuleTarget(defaultTarget, routeTarget, poolTargets, routeNames)
 	if err != nil {
 		return nil, err
@@ -177,6 +184,23 @@ func compileOrderedRules(p policy.RoutingPolicy, gfw policy.GFWListRules, routeT
 			}
 			for _, domain := range gfw.ProxyDomains {
 				rules = append(rules, CompiledRule{Source: "rules:gfwlist-proxy", MatchType: "DOMAIN-SUFFIX", Value: domain, Target: resolvedTarget})
+			}
+		case "ruleset":
+			if _, isMRS := rsInput.MRS[entry.Value]; isMRS {
+				rules = append(rules, CompiledRule{
+					Source:    "ruleset-mrs:" + entry.Value,
+					MatchType: "RULE-SET",
+					Value:     "hoopa-rs::" + entry.Value,
+					Target:    resolvedTarget,
+				})
+				continue
+			}
+			inlined, ok := rsInput.Inlined[entry.Value]
+			if !ok {
+				return nil, invalidf("routing rule references unloaded ruleset %q", entry.Value)
+			}
+			for _, r := range inlined {
+				rules = append(rules, compiledFromPolicyRule("ruleset:"+entry.Value, r, resolvedTarget))
 			}
 		default:
 			rules = append(rules, compiledFromPolicyRule("rules", policy.Rule{Type: entry.Type, Value: entry.Value}, resolvedTarget))
@@ -209,19 +233,21 @@ func splitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, su
 // PolicyTestResult describes the deterministic offline rule evaluation outcome
 // for a single domain or IP address on a declared route.
 type PolicyTestResult struct {
-	Input     string `json:"input"`
-	InputKind string `json:"input_kind"`
-	Route     string `json:"route"`
-	RouteType string `json:"route_type"`
-	RuleMode  string `json:"rule_mode,omitempty"`
-	Matched   bool   `json:"matched"`
-	Source    string `json:"source"`
-	MatchType string `json:"match_type,omitempty"`
-	RuleValue string `json:"rule_value,omitempty"`
-	Rule      string `json:"rule"`
-	Target    string `json:"target"`
-	Action    string `json:"action"`
-	RuleIndex int    `json:"rule_index,omitempty"`
+	Input               string   `json:"input"`
+	InputKind           string   `json:"input_kind"`
+	Route               string   `json:"route"`
+	RouteType           string   `json:"route_type"`
+	RuleMode            string   `json:"rule_mode,omitempty"`
+	Matched             bool     `json:"matched"`
+	Source              string   `json:"source"`
+	MatchType           string   `json:"match_type,omitempty"`
+	RuleValue           string   `json:"rule_value,omitempty"`
+	Rule                string   `json:"rule"`
+	Target              string   `json:"target"`
+	Action              string   `json:"action"`
+	RuleIndex           int      `json:"rule_index,omitempty"`
+	UninspectedRuleSets []string `json:"uninspected_rulesets,omitempty"`
+	Note                string   `json:"note,omitempty"`
 }
 
 // EvaluatePolicy simulates routing policy matching completely offline without
@@ -309,7 +335,11 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 		if !selected.IsPureDispatcher() {
 			routeTarget = "hoopa-route::" + selected.Name
 		}
-		compiled, err = compileOrderedRules(routing, gfwlist, routeTarget, selected.EffectiveDefaultTarget(), poolTargets, routeNames)
+		rsInput, _, _, err := loadReferencedRuleSets(cache, routing)
+		if err != nil {
+			return PolicyTestResult{}, err
+		}
+		compiled, err = compileOrderedRules(routing, gfwlist, rsInput, routeTarget, selected.EffectiveDefaultTarget(), poolTargets, routeNames)
 		if err != nil {
 			return PolicyTestResult{}, err
 		}
@@ -334,7 +364,16 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 
 	var geoSiteData, geoIPData []byte
 	var geoSiteLoaded, geoIPLoaded bool
+	uninspectedSeen := make(map[string]struct{})
 	for idx, rule := range compiled {
+		if rule.MatchType == "RULE-SET" {
+			rsName := strings.TrimPrefix(rule.Value, "hoopa-rs::")
+			if _, seen := uninspectedSeen[rsName]; !seen {
+				uninspectedSeen[rsName] = struct{}{}
+				base.UninspectedRuleSets = append(base.UninspectedRuleSets, rsName)
+			}
+			continue
+		}
 		matched, err := matchCompiledRule(rule, inputKind, normalizedInput, addr, func() ([]byte, error) {
 			if !geoSiteLoaded {
 				var readErr error
@@ -368,6 +407,9 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 			base.Target = rule.Target
 			base.Action = actionForTarget(rule.Target)
 			base.RuleIndex = idx + 1
+			if len(base.UninspectedRuleSets) > 0 {
+				base.Note = "binary .mrs ruleset(s) evaluated earlier could not be inspected offline: " + strings.Join(base.UninspectedRuleSets, ", ")
+			}
 			return base, nil
 		}
 	}

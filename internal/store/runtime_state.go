@@ -52,6 +52,7 @@ type RuntimeSnapshot struct {
 	ControllerListen    string            `json:"controller_listen"`
 	SubscriptionDigests map[string]string `json:"subscription_digests"`
 	GeoDataDigests      map[string]string `json:"geodata_digests"`
+	RuleSetDigests      map[string]string `json:"ruleset_digests,omitempty"`
 	Routes              []SnapshotRoute   `json:"routes"`
 	Pools               []SnapshotPool    `json:"pools,omitempty"`
 }
