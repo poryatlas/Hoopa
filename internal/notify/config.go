@@ -431,7 +431,8 @@ func hasUniqueJSONMembers(decoder *json.Decoder) bool {
 func isOperationalEvent(event string) bool {
 	switch event {
 	case "sub_refresh_failed", "apply_rolled_back", "expiry_warning", "expiry_critical", "expired",
-		"quota_warning", "quota_critical", "quota_exhausted", "route_outage", "subscription_outage", "pool_outage":
+		"quota_warning", "quota_critical", "quota_exhausted", "route_outage", "subscription_outage", "pool_outage",
+		"local_budget_warning", "local_budget_critical", "traffic_burst", "large_connection", "circuit_breaker":
 		return true
 	default:
 		return false
@@ -499,6 +500,14 @@ func matchRuleScope(rule RuleConfig, ev MatchEventInput) bool {
 	switch ev.ScopeKind {
 	case "route":
 		return len(rule.Subscriptions) == 0 && (len(rule.Routes) == 0 || slices.Contains(rule.Routes, ev.ScopeName))
+	case "pool":
+		if len(rule.Subscriptions) > 0 {
+			return false
+		}
+		if len(rule.Routes) == 0 {
+			return true
+		}
+		return slices.ContainsFunc(ev.AffectedRoutes, func(route string) bool { return slices.Contains(rule.Routes, route) })
 	case "subscription":
 		if len(rule.Subscriptions) > 0 && !slices.Contains(rule.Subscriptions, ev.SubscriptionName) {
 			return false

@@ -30,13 +30,50 @@ type Config struct {
 }
 
 type MeteringConfig struct {
-	Enabled              *bool `yaml:"enabled,omitempty"`
-	SampleIntervalMS     *int  `yaml:"sample_interval_ms,omitempty"`
-	PublishIntervalSec   *int  `yaml:"publish_interval_sec,omitempty"`
-	RetentionDailyDays   *int  `yaml:"retention_daily_days,omitempty"`
-	RetentionHourlyDays  *int  `yaml:"retention_hourly_days,omitempty"`
-	RetentionEventsDays  *int  `yaml:"retention_events_days,omitempty"`
-	MaxCardinalityPerDay *int  `yaml:"max_cardinality_per_day,omitempty"`
+	Enabled              *bool             `yaml:"enabled,omitempty"`
+	SampleIntervalMS     *int              `yaml:"sample_interval_ms,omitempty"`
+	PublishIntervalSec   *int              `yaml:"publish_interval_sec,omitempty"`
+	RetentionDailyDays   *int              `yaml:"retention_daily_days,omitempty"`
+	RetentionHourlyDays  *int              `yaml:"retention_hourly_days,omitempty"`
+	RetentionEventsDays  *int              `yaml:"retention_events_days,omitempty"`
+	MaxCardinalityPerDay *int              `yaml:"max_cardinality_per_day,omitempty"`
+	Guardrails           *GuardrailsConfig `yaml:"guardrails,omitempty"`
+}
+
+type GuardrailsConfig struct {
+	Enabled              *bool                        `yaml:"enabled,omitempty"`
+	Action               string                       `yaml:"action,omitempty"`
+	WindowSec            *int                         `yaml:"window_sec,omitempty"`
+	BurstTotalBytes      *int64                       `yaml:"burst_total_bytes,omitempty"`
+	BurstUploadBytes     *int64                       `yaml:"burst_upload_bytes,omitempty"`
+	LargeConnectionBytes *int64                       `yaml:"large_connection_bytes,omitempty"`
+	BreakerTTLSec        *int                         `yaml:"breaker_ttl_sec,omitempty"`
+	BreakerScope         string                       `yaml:"breaker_scope,omitempty"`
+	LocalMonthlyBudgets  map[string]LocalBudgetConfig `yaml:"local_monthly_budgets,omitempty"`
+}
+
+type LocalBudgetConfig struct {
+	LimitBytes  int64 `yaml:"limit_bytes" json:"limit_bytes"`
+	WarningPct  *int  `yaml:"warning_pct,omitempty" json:"warning_pct,omitempty"`
+	CriticalPct *int  `yaml:"critical_pct,omitempty" json:"critical_pct,omitempty"`
+}
+
+type EffectiveLocalBudget struct {
+	LimitBytes  int64
+	WarningPct  int
+	CriticalPct int
+}
+
+type EffectiveGuardrailsConfig struct {
+	Enabled              bool
+	Action               string
+	WindowSec            int
+	BurstTotalBytes      int64
+	BurstUploadBytes     int64
+	LargeConnectionBytes int64
+	BreakerTTLSec        int
+	BreakerScope         string
+	LocalMonthlyBudgets  map[string]EffectiveLocalBudget
 }
 
 type EffectiveMeteringConfig struct {
@@ -47,6 +84,7 @@ type EffectiveMeteringConfig struct {
 	RetentionHourlyDays  int
 	RetentionEventsDays  int
 	MaxCardinalityPerDay int
+	Guardrails           EffectiveGuardrailsConfig
 }
 
 type HealthConfig struct {
@@ -108,6 +146,13 @@ func (c Config) EffectiveMetering() EffectiveMeteringConfig {
 		RetentionHourlyDays:  7,
 		RetentionEventsDays:  90,
 		MaxCardinalityPerDay: 1000,
+		Guardrails: EffectiveGuardrailsConfig{
+			Enabled:       false,
+			Action:        "alert",
+			WindowSec:     3600,
+			BreakerTTLSec: 1800,
+			BreakerScope:  "pool",
+		},
 	}
 	if c.Metering == nil {
 		return eff
@@ -132,6 +177,45 @@ func (c Config) EffectiveMetering() EffectiveMeteringConfig {
 	}
 	if c.Metering.MaxCardinalityPerDay != nil {
 		eff.MaxCardinalityPerDay = *c.Metering.MaxCardinalityPerDay
+	}
+	if g := c.Metering.Guardrails; g != nil {
+		if g.Enabled != nil {
+			eff.Guardrails.Enabled = *g.Enabled
+		}
+		if g.Action != "" {
+			eff.Guardrails.Action = strings.ToLower(strings.TrimSpace(g.Action))
+		}
+		if g.WindowSec != nil {
+			eff.Guardrails.WindowSec = *g.WindowSec
+		}
+		if g.BurstTotalBytes != nil {
+			eff.Guardrails.BurstTotalBytes = *g.BurstTotalBytes
+		}
+		if g.BurstUploadBytes != nil {
+			eff.Guardrails.BurstUploadBytes = *g.BurstUploadBytes
+		}
+		if g.LargeConnectionBytes != nil {
+			eff.Guardrails.LargeConnectionBytes = *g.LargeConnectionBytes
+		}
+		if g.BreakerTTLSec != nil {
+			eff.Guardrails.BreakerTTLSec = *g.BreakerTTLSec
+		}
+		if g.BreakerScope != "" {
+			eff.Guardrails.BreakerScope = strings.ToLower(strings.TrimSpace(g.BreakerScope))
+		}
+		if len(g.LocalMonthlyBudgets) > 0 {
+			eff.Guardrails.LocalMonthlyBudgets = make(map[string]EffectiveLocalBudget, len(g.LocalMonthlyBudgets))
+			for key, b := range g.LocalMonthlyBudgets {
+				eb := EffectiveLocalBudget{LimitBytes: b.LimitBytes, WarningPct: 80, CriticalPct: 95}
+				if b.WarningPct != nil {
+					eb.WarningPct = *b.WarningPct
+				}
+				if b.CriticalPct != nil {
+					eb.CriticalPct = *b.CriticalPct
+				}
+				eff.Guardrails.LocalMonthlyBudgets[key] = eb
+			}
+		}
 	}
 	return eff
 }
@@ -423,6 +507,40 @@ func (c Config) validateV2() error {
 	}
 	if m.MaxCardinalityPerDay < 100 || m.MaxCardinalityPerDay > 10000 {
 		return invalidf("metering.max_cardinality_per_day must be between 100 and 10000")
+	}
+	if c.Metering != nil && c.Metering.Guardrails != nil {
+		g := m.Guardrails
+		switch g.Action {
+		case "alert", "reject":
+		default:
+			return invalidf("metering.guardrails.action must be alert or reject")
+		}
+		if g.WindowSec < 60 || g.WindowSec > 86400 {
+			return invalidf("metering.guardrails.window_sec must be between 60 and 86400")
+		}
+		if g.BurstTotalBytes < 0 || g.BurstUploadBytes < 0 || g.LargeConnectionBytes < 0 {
+			return invalidf("metering.guardrails byte thresholds must be non-negative")
+		}
+		if g.BreakerTTLSec < 60 || g.BreakerTTLSec > 86400 {
+			return invalidf("metering.guardrails.breaker_ttl_sec must be between 60 and 86400")
+		}
+		switch g.BreakerScope {
+		case "pool", "route":
+		default:
+			return invalidf("metering.guardrails.breaker_scope must be pool or route")
+		}
+		for scope, b := range g.LocalMonthlyBudgets {
+			kind, name, ok := strings.Cut(scope, ":")
+			if !ok || (kind != "sub" && kind != "route" && kind != "pool") || ValidateRouteName(name) != nil {
+				return invalidf("metering.guardrails.local_monthly_budgets key %q must be sub:<name>, route:<name>, or pool:<name>", scope)
+			}
+			if b.LimitBytes <= 0 {
+				return invalidf("metering.guardrails.local_monthly_budgets[%q].limit_bytes must be positive", scope)
+			}
+			if b.WarningPct < 1 || b.WarningPct > 99 || b.CriticalPct < 2 || b.CriticalPct > 100 || b.WarningPct >= b.CriticalPct {
+				return invalidf("metering.guardrails.local_monthly_budgets[%q] thresholds must satisfy 1 <= warning_pct < critical_pct <= 100", scope)
+			}
+		}
 	}
 
 	h := c.EffectiveHealth()

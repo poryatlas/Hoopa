@@ -63,7 +63,7 @@ func readSelections(state *store.Root) (ManualSelections, error) {
 // order and optional route auto group. The persisted effective value is a cache
 // of this calculation.
 func ExpectedSelection(desiredNode string, r store.SnapshotRoute) (string, bool) {
-	if r.GroupName == "" || r.EmptyRejected || len(r.Candidates) == 0 {
+	if r.GroupName == "" || r.EmptyRejected || r.BreakerTripped || len(r.Candidates) == 0 {
 		return "", false
 	}
 	defaultChoice := r.Candidates[0]
@@ -84,7 +84,7 @@ func ExpectedSelection(desiredNode string, r store.SnapshotRoute) (string, bool)
 
 // ExpectedPoolSelection derives the active selection for a published pool.
 func ExpectedPoolSelection(desiredNode string, p store.SnapshotPool) (string, bool) {
-	if p.GroupName == "" || p.EmptyRejected || len(p.Members) == 0 {
+	if p.GroupName == "" || p.EmptyRejected || p.BreakerTripped || len(p.Members) == 0 {
 		return "", false
 	}
 	defaultChoice := p.Members[0]

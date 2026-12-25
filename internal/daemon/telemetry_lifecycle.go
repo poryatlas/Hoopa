@@ -166,7 +166,9 @@ func (s *Server) roPublishLoop(interval time.Duration) {
 		if pollJournals {
 			s.evaluateHealthBestEffort(s.telemetryCtx)
 			s.reconcileOutageInventoryBestEffort(s.telemetryCtx)
-			if now := time.Now().UTC(); now.Sub(lastRetentionPrune) >= time.Hour {
+			now := time.Now().UTC()
+			s.expireBreakersIfNeeded(s.telemetryCtx, now)
+			if now.Sub(lastRetentionPrune) >= time.Hour {
 				s.pruneTelemetryHistory(s.telemetryCtx, now)
 				lastRetentionPrune = now
 			}

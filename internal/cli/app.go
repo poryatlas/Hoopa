@@ -182,6 +182,8 @@ func (a App) command(name string) Command {
 		return a.eventsCommand
 	case "notify":
 		return a.notifyCommand
+	case "breaker":
+		return a.breakerCommand
 	case "apply":
 		return a.applyCommand
 	case "rollback":
@@ -381,6 +383,8 @@ func helpSynopsis(command []string) string {
 			return notifyChannelsSynopsis
 		}
 		return notifyChannelsSynopsis + "\n       " + notifyTestSynopsis
+	case "breaker":
+		return breakerSynopsis(op)
 	case "apply":
 		return applyUsage
 	case "rollback":
@@ -413,7 +417,7 @@ func helpSynopsis(command []string) string {
 
 func (a App) usage() string {
 	commands := []string{"help", "version", "route", "pool", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
-		"groups", "nodes", "delay", "best", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "doctor"}
+		"groups", "nodes", "delay", "best", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "breaker", "doctor"}
 	for name := range a.Commands {
 		if !slices.Contains(commands, name) {
 			commands = append(commands, name)

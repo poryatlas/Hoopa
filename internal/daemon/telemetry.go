@@ -304,9 +304,9 @@ func (s *Server) checkMeteringIsolation() error {
 	return nil
 }
 
-func (s *Server) commitConnectionsSample(ctx context.Context, reconciler *meter.Reconciler, runtime *core.CoreRuntimeState, cfg store.EffectiveMeteringConfig, pin meteringPublication, before int64, sample core.ValidatedConnectionsSample) (int64, error) {
+func (s *Server) commitConnectionsSample(parentCtx context.Context, reconciler *meter.Reconciler, runtime *core.CoreRuntimeState, cfg store.EffectiveMeteringConfig, pin meteringPublication, before int64, sample core.ValidatedConnectionsSample) (int64, error) {
 	observedAt := time.Now().UTC()
-	ctx, cancel := context.WithTimeout(ctx, telemetryBarrierTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, telemetryBarrierTimeout)
 	defer cancel()
 	current, err := s.loadEffectiveConfigReadOnly(ctx)
 	if err != nil {
@@ -336,7 +336,12 @@ func (s *Server) commitConnectionsSample(ctx context.Context, reconciler *meter.
 	if err := s.enterTelemetryBarrier(ctx); err != nil {
 		return 0, err
 	}
-	defer s.leaveTelemetryBarrier()
+	barrierHeld := true
+	defer func() {
+		if barrierHeld {
+			s.leaveTelemetryBarrier()
+		}
+	}()
 	if err := s.importPendingMeteringStopsLocked(ctx); err != nil {
 		return 0, err
 	}
@@ -387,6 +392,10 @@ func (s *Server) commitConnectionsSample(ctx context.Context, reconciler *meter.
 		return 0, err
 	}
 	s.collectorInterrupted.Store(false)
+	s.leaveTelemetryBarrier()
+	barrierHeld = false
+	cancel()
+	s.evaluateGuardrailsAfterTick(parentCtx, current, input)
 	return input.PubSeqAfter, nil
 }
 
