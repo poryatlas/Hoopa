@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -9,11 +10,11 @@ import (
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
-const selectUsage = "hoopa select <route> <node-or-index>"
+const selectUsage = "hoopa select <route> <node-or-index|auto>"
 
 func (a App) selectCommand(inv Invocation, args []string) error {
 	if len(args) != 2 || store.ValidateRouteName(args[0]) != nil || args[1] == "" {
-		return commandUsage("Expected a route and node name or index", selectUsage)
+		return commandUsage("Expected a route and node name, index, or auto", selectUsage)
 	}
 	client, err := a.openControlClient(inv.Paths)
 	if err != nil {
@@ -37,5 +38,12 @@ func (a App) selectCommand(inv Invocation, args []string) error {
 	if err != nil {
 		return opsError(inv, err)
 	}
-	return printControlResult(inv, data, fmt.Sprintf("%s selected %s", args[0], opsCell(node)))
+	display := node
+	var reply struct {
+		Now string `json:"now"`
+	}
+	if json.Unmarshal(data, &reply) == nil && reply.Now != "" {
+		display = reply.Now
+	}
+	return printControlResult(inv, data, fmt.Sprintf("%s selected %s", args[0], opsCell(display)))
 }

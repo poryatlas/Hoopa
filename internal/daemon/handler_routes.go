@@ -28,6 +28,9 @@ type routeView struct {
 	EmptyPolicy     string   `json:"empty_policy"`
 	EmptyRejected   bool     `json:"empty_rejected"`
 	GroupName       string   `json:"group_name"`
+	AutoGroupName   string   `json:"auto_group_name,omitempty"`
+	Strategy        string   `json:"strategy,omitempty"`
+	RuleMode        string   `json:"rule_mode,omitempty"`
 	DesiredNode     string   `json:"desired_node"`
 	EffectiveNode   string   `json:"effective_node"`
 	LiveNode        *string  `json:"live_node"`
@@ -38,6 +41,8 @@ type routeView struct {
 type groupView struct {
 	Route           string   `json:"route"`
 	GroupName       string   `json:"group_name"`
+	AutoGroupName   string   `json:"auto_group_name,omitempty"`
+	Strategy        string   `json:"strategy,omitempty"`
 	Generation      uint64   `json:"generation"`
 	SnapshotID      string   `json:"snapshot_id"`
 	Type            string   `json:"type"`
@@ -141,6 +146,9 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 		} else {
 			entry.ListenHost, entry.ListenPort = r.EffectiveListenHost(cfg), r.ListenPort
 			entry.EmptyPolicy = r.EffectiveEmptyPolicy()
+			if s := r.EffectiveStrategy(); s != "select" {
+				entry.Strategy = s
+			}
 		}
 		entries[r.Name] = entry
 	}
@@ -156,6 +164,7 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 		if committed, ok := view.active[name]; ok {
 			expected := selections.expected(committed)
 			entry.EmptyPolicy, entry.EmptyRejected, entry.GroupName = committed.EmptyPolicy, committed.EmptyRejected, committed.GroupName
+			entry.AutoGroupName, entry.Strategy, entry.RuleMode = committed.AutoGroupName, committed.Strategy, committed.RuleMode
 			entry.DesiredNode, entry.EffectiveNode, entry.FallbackActive = expected.DesiredNode, expected.EffectiveNode, expected.FallbackActive
 			if committed.EmptyRejected {
 				empty := ""
@@ -177,9 +186,9 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 		view.routes = append(view.routes, entry)
 		if r, active := view.active[name]; active {
 			view.groups = append(view.groups, groupView{
-				Route: name, GroupName: r.GroupName, Generation: view.state.Generation,
-				SnapshotID: view.state.ActiveSnapshotID, Type: r.Type, Now: entry.LiveNode,
-				DesiredNode: entry.DesiredNode, EffectiveNode: entry.EffectiveNode,
+				Route: name, GroupName: r.GroupName, AutoGroupName: r.AutoGroupName, Strategy: r.Strategy,
+				Generation: view.state.Generation, SnapshotID: view.state.ActiveSnapshotID, Type: r.Type,
+				Now: entry.LiveNode, DesiredNode: entry.DesiredNode, EffectiveNode: entry.EffectiveNode,
 				SelectionSynced: entry.SelectionSynced, FallbackActive: entry.FallbackActive,
 				EmptyRejected: entry.EmptyRejected, All: append([]string{}, r.Candidates...),
 			})
@@ -328,12 +337,19 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	if view.runtime != nil {
 		s.fillNodeDelays(view.runtime.CoreIdentity, group.SnapshotID, group.Generation, nodes)
 	}
-	writeSuccess(w, map[string]any{
+	payload := map[string]any{
 		"route": name, "group_name": group.GroupName, "generation": group.Generation, "snapshot_id": group.SnapshotID,
 		"now": group.Now, "desired_node": group.DesiredNode, "effective_node": group.EffectiveNode,
 		"selection_synced": group.SelectionSynced, "fallback_active": group.FallbackActive,
 		"empty_rejected": group.EmptyRejected, "candidates": group.All, "nodes": nodes,
-	})
+	}
+	if group.Strategy != "" {
+		payload["strategy"] = group.Strategy
+	}
+	if group.AutoGroupName != "" {
+		payload["auto_group_name"] = group.AutoGroupName
+	}
+	writeSuccess(w, payload)
 }
 
 type selectRequest struct {
@@ -402,7 +418,10 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 		(request.Generation != nil && *request.Generation != s.current.Generation) {
 		return nil, store.ControlError("generation_conflict", "The requested snapshot or generation is stale", nil)
 	}
-	if !slices.Contains(r.Candidates, request.Node) {
+	targetNode := request.Node
+	if r.AutoGroupName != "" && (request.Node == "auto" || request.Node == r.AutoGroupName) {
+		targetNode = r.AutoGroupName
+	} else if !slices.Contains(r.Candidates, request.Node) {
 		return nil, store.ControlError("invalid_request", "Node is not a candidate for this route", nil)
 	}
 	selections, err := readSelections(s.state)
@@ -423,7 +442,7 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 	settlement, cancel := s.settlement(ctx)
 	defer cancel()
 	expected := selections.expected(r).EffectiveNode
-	if err := s.putSelector(settlement, work.runtime, client, r, request.Node); err != nil {
+	if err := s.putSelector(settlement, work.runtime, client, r, targetNode); err != nil {
 		var info *store.ErrorInfo
 		if errors.As(err, &info) {
 			if info.Code == "internal_error" && !s.pendingStateDirSync {
@@ -439,11 +458,11 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 		return nil, selectFailure("Selector update failed", false, verifyErr == nil && live.Now == expected, false)
 	}
 	live, err := s.readGroup(settlement, client, r.GroupName)
-	if err != nil || live.Now != request.Node {
+	if err != nil || live.Now != targetNode {
 		return nil, selectFailure("Selector read-back failed", false, err == nil && live.Now == expected, false)
 	}
 	selections.Routes[r.Name] = RouteSelection{
-		DesiredNode: request.Node, EffectiveNode: request.Node, UpdatedAt: time.Now().UTC(),
+		DesiredNode: targetNode, EffectiveNode: targetNode, UpdatedAt: time.Now().UTC(),
 	}
 	if err := s.writeStateJSON(selectionsFile, selections); err != nil {
 		s.noteUnsynced(err)

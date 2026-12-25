@@ -22,6 +22,16 @@ type Route store.RouteDeclaration
 
 type Filter = store.RouteFilter
 
+type StrategyOptions = store.RouteStrategyOptions
+
+type EffectiveStrategyOptions struct {
+	URL       string
+	Interval  int
+	Tolerance int
+	Timeout   int
+	Lazy      bool
+}
+
 type File struct {
 	SchemaVersion string  `yaml:"schema_version"`
 	Routes        []Route `yaml:"routes"`
@@ -64,6 +74,42 @@ func (r Route) EffectiveEmptyPolicy() string {
 		return "block"
 	}
 	return r.EmptyPolicy
+}
+
+func (r Route) EffectiveStrategy() string {
+	if r.Strategy == "" {
+		return "select"
+	}
+	return r.Strategy
+}
+
+func (r Route) EffectiveStrategyOptions(cfg store.Config) EffectiveStrategyOptions {
+	eff := EffectiveStrategyOptions{
+		URL:       cfg.Probe.URL,
+		Interval:  300,
+		Tolerance: 50,
+		Timeout:   cfg.Probe.TimeoutMS,
+		Lazy:      true,
+	}
+	if r.StrategyOptions == nil {
+		return eff
+	}
+	if r.StrategyOptions.URL != "" {
+		eff.URL = r.StrategyOptions.URL
+	}
+	if r.StrategyOptions.Interval != nil {
+		eff.Interval = *r.StrategyOptions.Interval
+	}
+	if r.StrategyOptions.Tolerance != nil {
+		eff.Tolerance = *r.StrategyOptions.Tolerance
+	}
+	if r.StrategyOptions.Timeout != nil {
+		eff.Timeout = *r.StrategyOptions.Timeout
+	}
+	if r.StrategyOptions.Lazy != nil {
+		eff.Lazy = *r.StrategyOptions.Lazy
+	}
+	return eff
 }
 
 func ListenProxyURL(host string, port uint16) string {

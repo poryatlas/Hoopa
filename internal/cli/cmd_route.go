@@ -239,6 +239,16 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 	flags.StringVar(&candidate.ListenHost, "bind", candidate.ListenHost, "managed listen address")
 	flags.StringVar(&candidate.Description, "desc", candidate.Description, "description")
 	flags.StringVar(&candidate.EmptyPolicy, "empty-policy", candidate.EmptyPolicy, "block or reject")
+	strategyFlag := flags.String("strategy", candidate.Strategy, "select, url-test, or fallback")
+	strategyURL := flags.String("strategy-url", "", "probe URL for url-test/fallback")
+	strategyInterval := flags.String("strategy-interval", "", "probe interval in seconds (15..86400)")
+	strategyTolerance := flags.String("strategy-tolerance", "", "url-test tolerance in milliseconds (0..5000)")
+	strategyTimeout := flags.String("strategy-timeout", "", "probe timeout in milliseconds (500..30000)")
+	strategyLazy := flags.String("strategy-lazy", "", "lazy probing (true|false)")
+	var clearStrategyOpts bool
+	if op == "update" {
+		flags.BoolVar(&clearStrategyOpts, "clear-strategy-options", false, "clear strategy_options")
+	}
 
 	lists := []struct {
 		flag  string
@@ -289,6 +299,73 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 			*list.dest = list.items
 		}
 	}
+
+	hasStrategyURL := flagPresent(flags, "strategy-url")
+	hasStrategyInterval := flagPresent(flags, "strategy-interval")
+	hasStrategyTolerance := flagPresent(flags, "strategy-tolerance")
+	hasStrategyTimeout := flagPresent(flags, "strategy-timeout")
+	hasStrategyLazy := flagPresent(flags, "strategy-lazy")
+	hasStrategyOpt := hasStrategyURL || hasStrategyInterval || hasStrategyTolerance || hasStrategyTimeout || hasStrategyLazy
+	if clearStrategyOpts && hasStrategyOpt {
+		return commandUsage("cannot combine --clear-strategy-options with strategy option flags", synopsis)
+	}
+	prevStrategy := candidate.EffectiveStrategy()
+	if flagPresent(flags, "strategy") {
+		candidate.Strategy = *strategyFlag
+		if *strategyFlag == "select" && !hasStrategyOpt {
+			candidate.StrategyOptions = nil
+		} else if *strategyFlag == "fallback" && prevStrategy == "url-test" && !hasStrategyTolerance && candidate.StrategyOptions != nil {
+			opts := *candidate.StrategyOptions
+			opts.Tolerance = nil
+			candidate.StrategyOptions = &opts
+		}
+	}
+	if clearStrategyOpts {
+		candidate.StrategyOptions = nil
+	}
+	if hasStrategyOpt {
+		var opts route.StrategyOptions
+		if candidate.StrategyOptions != nil {
+			opts = *candidate.StrategyOptions
+		}
+		if hasStrategyURL {
+			opts.URL = *strategyURL
+		}
+		if hasStrategyInterval {
+			v, err := strconv.Atoi(*strategyInterval)
+			if err != nil {
+				return fmt.Errorf("%w: --strategy-interval must be an integer", store.ErrValidation)
+			}
+			opts.Interval = &v
+		}
+		if hasStrategyTolerance {
+			v, err := strconv.Atoi(*strategyTolerance)
+			if err != nil {
+				return fmt.Errorf("%w: --strategy-tolerance must be an integer", store.ErrValidation)
+			}
+			opts.Tolerance = &v
+		}
+		if hasStrategyTimeout {
+			v, err := strconv.Atoi(*strategyTimeout)
+			if err != nil {
+				return fmt.Errorf("%w: --strategy-timeout must be an integer", store.ErrValidation)
+			}
+			opts.Timeout = &v
+		}
+		if hasStrategyLazy {
+			v, err := strconv.ParseBool(*strategyLazy)
+			if err != nil {
+				return fmt.Errorf("%w: --strategy-lazy must be true or false", store.ErrValidation)
+			}
+			opts.Lazy = &v
+		}
+		candidate.StrategyOptions = &opts
+	}
+	if opts := candidate.StrategyOptions; opts != nil && opts.URL == "" && opts.Interval == nil &&
+		opts.Tolerance == nil && opts.Timeout == nil && opts.Lazy == nil {
+		candidate.StrategyOptions = nil
+	}
+
 	return nil
 }
 
@@ -464,12 +541,12 @@ func (s *persistedSelection) UnmarshalJSON(data []byte) error {
 		return errors.New("incomplete route selection")
 	}
 	if *wire.DesiredNode != "" {
-		if err := route.ValidateNamespacedNode(*wire.DesiredNode); err != nil {
+		if err := route.ValidateSelectionNode(*wire.DesiredNode); err != nil {
 			return err
 		}
 	}
 	if *wire.EffectiveNode != "" {
-		if err := route.ValidateNamespacedNode(*wire.EffectiveNode); err != nil {
+		if err := route.ValidateSelectionNode(*wire.EffectiveNode); err != nil {
 			return err
 		}
 	}

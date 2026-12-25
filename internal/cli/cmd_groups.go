@@ -45,6 +45,7 @@ func (a App) groupsCommand(inv Invocation, args []string) error {
 	var view struct {
 		Groups []struct {
 			Route           string  `json:"route"`
+			Strategy        string  `json:"strategy"`
 			Now             *string `json:"now"`
 			DesiredNode     string  `json:"desired_node"`
 			EffectiveNode   string  `json:"effective_node"`
@@ -56,9 +57,13 @@ func (a App) groupsCommand(inv Invocation, args []string) error {
 		return err
 	}
 	table := opsTable(inv.Stdout)
-	fmt.Fprintln(table, "ROUTE\tLIVE\tDESIRED\tEFFECTIVE\tSYNCED\tFALLBACK")
+	fmt.Fprintln(table, "ROUTE\tSTRATEGY\tLIVE\tDESIRED\tEFFECTIVE\tSYNCED\tFALLBACK")
 	for _, row := range view.Groups {
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%t\t%t\n", opsCell(row.Route), liveCell(row.Now), opsCell(row.DesiredNode),
+		strategy := row.Strategy
+		if strategy == "" {
+			strategy = "select"
+		}
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%t\t%t\n", opsCell(row.Route), opsCell(strategy), liveCell(row.Now), opsCell(row.DesiredNode),
 			opsCell(row.EffectiveNode), row.SelectionSynced, row.FallbackActive)
 	}
 	return table.Flush()

@@ -60,6 +60,18 @@ func ValidateNamespacedNode(node string) error {
 	return nil
 }
 
+// ValidateSelectionNode verifies that a persisted route selection targets
+// either a namespaced remote node or a managed auto group ("hoopa-auto::<route>").
+func ValidateSelectionNode(node string) error {
+	if routeName, ok := strings.CutPrefix(node, "hoopa-auto::"); ok {
+		if err := store.ValidateRouteName(routeName); err != nil {
+			return invalidf("node %q must reference a valid route auto group", node)
+		}
+		return nil
+	}
+	return ValidateNamespacedNode(node)
+}
+
 func (r Route) Validate() error {
 	if err := store.ValidateRouteName(r.Name); err != nil {
 		return err
@@ -67,7 +79,8 @@ func (r Route) Validate() error {
 	switch r.Type {
 	case External:
 		if r.ListenHost != "" || r.ListenPort != 0 || len(r.Subscriptions) != 0 ||
-			len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 || r.EmptyPolicy != "" {
+			len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 ||
+			r.EmptyPolicy != "" || r.Strategy != "" || r.StrategyOptions != nil {
 			return invalidf("external route %q has managed-only fields", r.Name)
 		}
 		return ValidateExternalURL(r.ProxyURL)
@@ -112,6 +125,37 @@ func (r Route) validateManaged() error {
 		if !ok || strings.TrimSpace(raw) == "" || !slices.Contains(r.Subscriptions, sub) {
 			return invalidf("route %q filter.nodes requires <subscription>::<node> in a declared route subscription", r.Name)
 		}
+	}
+	strategy := r.EffectiveStrategy()
+	switch strategy {
+	case "select":
+		if r.StrategyOptions != nil {
+			return invalidf("route %q strategy_options is not allowed when strategy is select", r.Name)
+		}
+	case "url-test", "fallback":
+		if opts := r.StrategyOptions; opts != nil {
+			if opts.URL != "" {
+				if err := store.ValidateProbeURL(opts.URL); err != nil {
+					return invalidf("route %q strategy_options.url must be an HTTP or HTTPS URL without userinfo", r.Name)
+				}
+			}
+			if opts.Interval != nil && (*opts.Interval < 15 || *opts.Interval > 86400) {
+				return invalidf("route %q strategy_options.interval must be between 15 and 86400", r.Name)
+			}
+			if opts.Tolerance != nil {
+				if strategy != "url-test" {
+					return invalidf("route %q strategy_options.tolerance is only valid for url-test strategy", r.Name)
+				}
+				if *opts.Tolerance < 0 || *opts.Tolerance > 5000 {
+					return invalidf("route %q strategy_options.tolerance must be between 0 and 5000", r.Name)
+				}
+			}
+			if opts.Timeout != nil && (*opts.Timeout < 500 || *opts.Timeout > 30000) {
+				return invalidf("route %q strategy_options.timeout must be between 500 and 30000", r.Name)
+			}
+		}
+	default:
+		return invalidf("route %q strategy must be select, url-test, or fallback", r.Name)
 	}
 	return nil
 }

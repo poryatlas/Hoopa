@@ -124,6 +124,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 			return Candidate{}, invalidf("route %q has no eligible proxy candidates", r.Name)
 		}
 		host := r.EffectiveListenHost(cfg)
+		strategy := r.EffectiveStrategy()
 		sr := store.SnapshotRoute{
 			Name: r.Name, Type: string(r.Type), ListenHost: host, ListenPort: r.ListenPort,
 			ProxyURL:  route.ListenProxyURL(host, r.ListenPort),
@@ -131,11 +132,35 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 			GroupName: "hoopa-route::" + r.Name, ListenerName: "hoopa-in::" + r.Name,
 			EmptyPolicy: r.EffectiveEmptyPolicy(), EmptyRejected: empty, Candidates: candidates,
 		}
+		if strategy != "select" {
+			sr.Strategy = strategy
+		}
 		target := sr.GroupName
 		if empty {
 			target = "REJECT"
-		} else {
+		} else if strategy == "select" {
 			compiled.Groups = append(compiled.Groups, selector{Name: target, Type: "select", Proxies: candidates})
+		} else {
+			sr.AutoGroupName = "hoopa-auto::" + r.Name
+			eff := r.EffectiveStrategyOptions(cfg)
+			lazy := eff.Lazy
+			autoGroup := selector{
+				Name:     sr.AutoGroupName,
+				Type:     strategy,
+				Proxies:  candidates,
+				URL:      eff.URL,
+				Interval: eff.Interval,
+				Timeout:  eff.Timeout,
+				Lazy:     &lazy,
+			}
+			if strategy == "url-test" {
+				tol := eff.Tolerance
+				autoGroup.Tolerance = &tol
+			}
+			outerProxies := make([]string, 0, len(candidates)+1)
+			outerProxies = append(outerProxies, sr.AutoGroupName)
+			outerProxies = append(outerProxies, candidates...)
+			compiled.Groups = append(compiled.Groups, autoGroup, selector{Name: target, Type: "select", Proxies: outerProxies})
 		}
 		inbound := listener{Name: sr.ListenerName, Type: "mixed", Listen: host, Port: r.ListenPort, UDP: false}
 		if r.Type == route.Pinned {
@@ -415,14 +440,27 @@ func yamlValueNode(fieldKey string, raw any) (*yaml.Node, error) {
 	case []selector:
 		items := make([]*yaml.Node, 0, len(typed))
 		for _, group := range typed {
-			items = append(items, &yaml.Node{
-				Kind: yaml.MappingNode, Tag: "!!map",
-				Content: []*yaml.Node{
-					yamlStr("name"), yamlStr(group.Name),
-					yamlStr("type"), yamlStr(group.Type),
-					yamlStr("proxies"), yamlStringSeq(group.Proxies),
-				},
-			})
+			content := []*yaml.Node{
+				yamlStr("name"), yamlStr(group.Name),
+				yamlStr("type"), yamlStr(group.Type),
+				yamlStr("proxies"), yamlStringSeq(group.Proxies),
+			}
+			if group.URL != "" {
+				content = append(content, yamlStr("url"), yamlStr(group.URL))
+			}
+			if group.Interval != 0 {
+				content = append(content, yamlStr("interval"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(group.Interval)})
+			}
+			if group.Tolerance != nil {
+				content = append(content, yamlStr("tolerance"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(*group.Tolerance)})
+			}
+			if group.Timeout != 0 {
+				content = append(content, yamlStr("timeout"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(group.Timeout)})
+			}
+			if group.Lazy != nil {
+				content = append(content, yamlStr("lazy"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(*group.Lazy)})
+			}
+			items = append(items, &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: content})
 		}
 		return &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: items}, nil
 	case []listener:
@@ -540,9 +578,14 @@ type listener struct {
 }
 
 type selector struct {
-	Name    string   `yaml:"name"`
-	Type    string   `yaml:"type"`
-	Proxies []string `yaml:"proxies"`
+	Name      string   `yaml:"name"`
+	Type      string   `yaml:"type"`
+	Proxies   []string `yaml:"proxies"`
+	URL       string   `yaml:"url,omitempty"`
+	Interval  int      `yaml:"interval,omitempty"`
+	Tolerance *int     `yaml:"tolerance,omitempty"`
+	Timeout   int      `yaml:"timeout,omitempty"`
+	Lazy      *bool    `yaml:"lazy,omitempty"`
 }
 
 type topology struct {
@@ -610,14 +653,51 @@ func checkTopology(config []byte, routes []store.SnapshotRoute) (topology, error
 		}
 		delete(listeners, listenerName)
 		group, exists := groups[groupName]
+		autoName := "hoopa-auto::" + r.Name
 		target := groupName
+		switch r.Strategy {
+		case "", "select", "url-test", "fallback":
+		default:
+			return t, invalidf("compiled topology has an invalid strategy for route %q", r.Name)
+		}
 		if r.EmptyRejected {
-			if exists || r.EmptyPolicy != "reject" || len(r.Candidates) != 0 {
+			_, autoExists := groups[autoName]
+			if exists || autoExists || r.AutoGroupName != "" || r.EmptyPolicy != "reject" || len(r.Candidates) != 0 {
 				return t, invalidf("invalid empty-rejected selector for route %q", r.Name)
 			}
 			target = "REJECT"
+		} else if r.Strategy == "url-test" || r.Strategy == "fallback" || r.AutoGroupName != "" {
+			if (r.Strategy != "url-test" && r.Strategy != "fallback") || r.AutoGroupName != autoName {
+				return t, invalidf("missing or invalid auto group declaration for route %q", r.Name)
+			}
+			autoGroup, autoExists := groups[autoName]
+			if !autoExists || autoGroup.Type != r.Strategy || len(autoGroup.Proxies) == 0 ||
+				!slices.Equal(autoGroup.Proxies, r.Candidates) ||
+				store.ValidateProbeURL(autoGroup.URL) != nil ||
+				autoGroup.Interval < 15 || autoGroup.Interval > 86400 ||
+				autoGroup.Timeout < 500 || autoGroup.Timeout > 30000 ||
+				autoGroup.Lazy == nil ||
+				(r.Strategy == "url-test" && (autoGroup.Tolerance == nil || *autoGroup.Tolerance < 0 || *autoGroup.Tolerance > 5000)) ||
+				(r.Strategy == "fallback" && autoGroup.Tolerance != nil) {
+				return t, invalidf("missing or invalid compiled auto group for route %q", r.Name)
+			}
+			for _, name := range autoGroup.Proxies {
+				if _, ok := proxies[name]; !ok {
+					return t, invalidf("compiled auto group for route %q has a missing proxy", r.Name)
+				}
+			}
+			delete(groups, autoName)
+			expectedOuter := make([]string, 0, len(r.Candidates)+1)
+			expectedOuter = append(expectedOuter, autoName)
+			expectedOuter = append(expectedOuter, r.Candidates...)
+			if !exists || group.Type != "select" || !slices.Equal(group.Proxies, expectedOuter) ||
+				group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
+				return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
+			}
+			delete(groups, groupName)
 		} else {
-			if !exists || group.Type != "select" || len(group.Proxies) == 0 || !slices.Equal(group.Proxies, r.Candidates) {
+			if !exists || group.Type != "select" || len(group.Proxies) == 0 || !slices.Equal(group.Proxies, r.Candidates) ||
+				group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
 				return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
 			}
 			for _, name := range group.Proxies {
