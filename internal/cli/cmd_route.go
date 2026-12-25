@@ -245,9 +245,12 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 	strategyTolerance := flags.String("strategy-tolerance", "", "url-test tolerance in milliseconds (0..5000)")
 	strategyTimeout := flags.String("strategy-timeout", "", "probe timeout in milliseconds (500..30000)")
 	strategyLazy := flags.String("strategy-lazy", "", "lazy probing (true|false)")
-	var clearStrategyOpts bool
+	ruleModeFlag := flags.String("rule-mode", candidate.RuleMode, "custom, hybrid, or subscription (rule-routed only)")
+	ruleSourceFlag := flags.String("rule-source", candidate.RuleSource, "subscription providing inline rules")
+	var clearStrategyOpts, clearRuleSource bool
 	if op == "update" {
 		flags.BoolVar(&clearStrategyOpts, "clear-strategy-options", false, "clear strategy_options")
+		flags.BoolVar(&clearRuleSource, "clear-rule-source", false, "clear rule_source")
 	}
 
 	lists := []struct {
@@ -366,6 +369,23 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 		candidate.StrategyOptions = nil
 	}
 
+	hasRuleMode := flagPresent(flags, "rule-mode")
+	hasRuleSource := flagPresent(flags, "rule-source")
+	if clearRuleSource && hasRuleSource {
+		return commandUsage("cannot combine --clear-rule-source with --rule-source", synopsis)
+	}
+	if hasRuleMode {
+		candidate.RuleMode = *ruleModeFlag
+		if *ruleModeFlag == "custom" && !hasRuleSource {
+			candidate.RuleSource = ""
+		}
+	}
+	if clearRuleSource {
+		candidate.RuleSource = ""
+	}
+	if hasRuleSource {
+		candidate.RuleSource = *ruleSourceFlag
+	}
 	return nil
 }
 

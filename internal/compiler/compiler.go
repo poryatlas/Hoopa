@@ -168,7 +168,15 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 		} else {
 			sr.SubruleName = "hoopa-subrule::" + r.Name
 			inbound.Rule = sr.SubruleName
-			subrules = append(subrules, yamlField{sr.SubruleName, splitRules(routing, gfwlist, target)})
+			ruleMode := r.EffectiveRuleMode()
+			if ruleMode != "custom" {
+				sr.RuleMode = ruleMode
+			}
+			var subRules []sub.SubRule
+			if src := r.EffectiveRuleSource(); src != "" {
+				subRules = subscriptions[src].Rules
+			}
+			subrules = append(subrules, yamlField{sr.SubruleName, splitRules(ruleMode, routing, gfwlist, subRules, target)})
 		}
 		compiled.Listeners = append(compiled.Listeners, inbound)
 		manifest.Routes = append(manifest.Routes, sr)
@@ -386,19 +394,45 @@ func checkDialerClosure(routeName string, candidates []string, eligible map[stri
 	return nil
 }
 
-func splitRules(p policy.RoutingPolicy, gfw policy.GFWListRules, target string) []string {
-	rules := make([]string, 0, len(p.Whitelist)+len(p.Blacklist)+len(gfw.DirectDomains)+len(gfw.ProxyDomains)+1)
-	for _, entry := range p.Whitelist {
-		rules = append(rules, entry.MihomoRule("DIRECT"))
-	}
-	for _, entry := range p.Blacklist {
-		rules = append(rules, entry.MihomoRule(target))
-	}
-	for _, domain := range gfw.DirectDomains {
-		rules = append(rules, policy.Rule{Type: "domain_suffix", Value: domain}.MihomoRule("DIRECT"))
-	}
-	for _, domain := range gfw.ProxyDomains {
-		rules = append(rules, policy.Rule{Type: "domain_suffix", Value: domain}.MihomoRule(target))
+func splitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string) []string {
+	rules := make([]string, 0, len(p.Whitelist)+len(p.Blacklist)+len(gfw.DirectDomains)+len(gfw.ProxyDomains)+len(subRules)+1)
+	terminal := "MATCH,DIRECT"
+	switch mode {
+	case "", "custom":
+		for _, entry := range p.Whitelist {
+			rules = append(rules, entry.MihomoRule("DIRECT"))
+		}
+		for _, entry := range p.Blacklist {
+			rules = append(rules, entry.MihomoRule(target))
+		}
+		for _, domain := range gfw.DirectDomains {
+			rules = append(rules, policy.Rule{Type: "domain_suffix", Value: domain}.MihomoRule("DIRECT"))
+		}
+		for _, domain := range gfw.ProxyDomains {
+			rules = append(rules, policy.Rule{Type: "domain_suffix", Value: domain}.MihomoRule(target))
+		}
+	case "hybrid":
+		for _, entry := range p.Whitelist {
+			rules = append(rules, entry.MihomoRule("DIRECT"))
+		}
+		for _, entry := range p.Blacklist {
+			rules = append(rules, entry.MihomoRule(target))
+		}
+		for _, entry := range subRules {
+			if entry.MatchType == "MATCH" {
+				terminal = entry.MihomoRule(target)
+				break
+			}
+			rules = append(rules, entry.MihomoRule(target))
+		}
+	case "subscription":
+		for _, entry := range subRules {
+			if entry.MatchType == "MATCH" {
+				terminal = entry.MihomoRule(target)
+				break
+			}
+			rules = append(rules, entry.MihomoRule(target))
+		}
 	}
 	seen := make(map[string]struct{}, len(rules))
 	unique := rules[:0]
@@ -408,7 +442,7 @@ func splitRules(p policy.RoutingPolicy, gfw policy.GFWListRules, target string) 
 			seen[entry] = struct{}{}
 		}
 	}
-	return append(unique, "MATCH,DIRECT")
+	return append(unique, terminal)
 }
 
 type yamlField struct {
@@ -709,10 +743,15 @@ func checkTopology(config []byte, routes []store.SnapshotRoute) (topology, error
 		}
 		switch route.Type(r.Type) {
 		case route.Pinned:
-			if l.Proxy != target || l.Rule != "" || r.SubruleName != "" {
+			if l.Proxy != target || l.Rule != "" || r.SubruleName != "" || r.RuleMode != "" {
 				return t, invalidf("invalid pinned listener proxy target for route %q", r.Name)
 			}
 		case route.RuleRouted:
+			switch r.RuleMode {
+			case "", "custom", "hybrid", "subscription":
+			default:
+				return t, invalidf("compiled topology has an invalid rule_mode for route %q", r.Name)
+			}
 			ruleRouteCount++
 			subruleName := "hoopa-subrule::" + r.Name
 			if l.Proxy != "" || l.Rule != subruleName || r.SubruleName != subruleName ||
@@ -733,7 +772,11 @@ func checkTopology(config []byte, routes []store.SnapshotRoute) (topology, error
 }
 
 func validSubRules(rules []string, target string) bool {
-	if len(rules) == 0 || rules[len(rules)-1] != "MATCH,DIRECT" {
+	if len(rules) == 0 {
+		return false
+	}
+	last := rules[len(rules)-1]
+	if last != "MATCH,DIRECT" && last != "MATCH,REJECT" && last != "MATCH,"+target {
 		return false
 	}
 	for _, rule := range rules[:len(rules)-1] {
@@ -750,7 +793,8 @@ func validSubRules(rules []string, target string) bool {
 		if requireNoResolve {
 			size = 4
 		}
-		if len(fields) != size || fields[1] == "" || (fields[2] != "DIRECT" && fields[2] != target) ||
+		if len(fields) != size || fields[1] == "" ||
+			(fields[2] != "DIRECT" && fields[2] != "REJECT" && fields[2] != target) ||
 			(requireNoResolve && fields[3] != "no-resolve") {
 			return false
 		}

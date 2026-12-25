@@ -80,7 +80,8 @@ func (r Route) Validate() error {
 	case External:
 		if r.ListenHost != "" || r.ListenPort != 0 || len(r.Subscriptions) != 0 ||
 			len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 ||
-			r.EmptyPolicy != "" || r.Strategy != "" || r.StrategyOptions != nil {
+			r.EmptyPolicy != "" || r.Strategy != "" || r.StrategyOptions != nil ||
+			r.RuleMode != "" || r.RuleSource != "" {
 			return invalidf("external route %q has managed-only fields", r.Name)
 		}
 		return ValidateExternalURL(r.ProxyURL)
@@ -156,6 +157,29 @@ func (r Route) validateManaged() error {
 		}
 	default:
 		return invalidf("route %q strategy must be select, url-test, or fallback", r.Name)
+	}
+	if r.Type == Pinned {
+		if r.RuleMode != "" || r.RuleSource != "" {
+			return invalidf("pinned route %q cannot configure rule_mode or rule_source", r.Name)
+		}
+		return nil
+	}
+	switch r.EffectiveRuleMode() {
+	case "custom":
+		if r.RuleSource != "" {
+			return invalidf("route %q rule_source requires rule_mode hybrid or subscription", r.Name)
+		}
+	case "hybrid", "subscription":
+		if r.RuleSource != "" {
+			if !subscriptionName.MatchString(r.RuleSource) || strings.HasPrefix(r.RuleSource, "hoopa-") ||
+				!slices.Contains(r.Subscriptions, r.RuleSource) {
+				return invalidf("route %q rule_source must reference a subscription bound to the route", r.Name)
+			}
+		} else if len(r.Subscriptions) != 1 {
+			return invalidf("route %q rule_source is required when binding multiple subscriptions", r.Name)
+		}
+	default:
+		return invalidf("route %q rule_mode must be custom, hybrid, or subscription", r.Name)
 	}
 	return nil
 }

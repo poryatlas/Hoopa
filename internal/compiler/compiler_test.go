@@ -1221,3 +1221,163 @@ routes:
 		t.Fatalf("auto-fb diff = %v, want [auto_group_name strategy]", changed["auto-fb"])
 	}
 }
+
+func TestUnitCompilerRuleModesAndSubRuleGeoData(t *testing.T) {
+	f := newCompilerFixture(t)
+	// Subscription with inline rules including DIRECT, REJECT, proxy target, GEOSITE, GEOIP, and MATCH.
+	f.cacheSubscription("sub-a", []byte(`proxies:
+  - {name: HK-01, type: http, server: 127.0.0.1, port: 8080}
+rules:
+  - DOMAIN,direct.sub.example,DIRECT
+  - DOMAIN-SUFFIX,ads.example,REJECT-DROP
+  - DOMAIN-SUFFIX,stream.example,🚀 Proxy
+  - GEOSITE,subcat,🚀 Proxy
+  - GEOIP,CN,DIRECT
+  - MATCH,🚀 Proxy
+  - DOMAIN,after-match-ignored.example,DIRECT
+`))
+	// Subscription without MATCH rule (falls back to MATCH,DIRECT).
+	f.cacheSubscription("sub-b", []byte(`proxies:
+  - {name: US-01, type: http, server: 127.0.0.1, port: 8081}
+rules:
+  - DOMAIN-KEYWORD,cloud,ProxyGroup
+`))
+	f.write(f.cfg, "routing.yaml", []byte(`schema_version: v1
+whitelist:
+  - {type: domain, value: local-allow.example}
+blacklist:
+  - {type: domain_suffix, value: local-block.example}
+gfwlist:
+  enabled: false
+`))
+	f.write(f.cfg, "routes.yaml", []byte(`schema_version: v1
+routes:
+  - name: r-hybrid
+    type: rule-routed
+    listen_port: 28301
+    subscriptions: [sub-a, sub-b]
+    rule_mode: hybrid
+    rule_source: sub-a
+  - name: r-sub
+    type: rule-routed
+    listen_port: 28302
+    subscriptions: [sub-a]
+    rule_mode: subscription
+  - name: r-fallback
+    type: rule-routed
+    listen_port: 28303
+    subscriptions: [sub-b]
+    rule_mode: subscription
+  - name: r-empty-sub
+    type: rule-routed
+    listen_port: 28304
+    subscriptions: [sub-a]
+    filter:
+      include: ['^never$']
+    empty_policy: reject
+    rule_mode: subscription
+`))
+
+	// Missing GeoData required by subscription inline rules must fail compilation.
+	_, err := f.compile(Options{})
+	expectValidation(t, err, "required geoip.metadb")
+	f.write(f.cache, "geodata/"+core.GeoIPFile, syntheticMMDB(24))
+	_, err = f.compile(Options{})
+	expectValidation(t, err, "required geosite.dat")
+	f.write(f.cache, "geodata/"+core.GeoSiteFile, syntheticGeoSite("CN", "other"))
+	_, err = f.compile(Options{})
+	expectValidation(t, err, "subcat")
+
+	// Provide matching GeoSite category and compile.
+	f.write(f.cache, "geodata/"+core.GeoSiteFile, syntheticGeoSite("CN", "subcat"))
+	c := f.mustCompile()
+	topo, err := checkTopology(c.YAML, c.Manifest.Routes)
+	if err != nil {
+		t.Fatalf("checkTopology failed: %v", err)
+	}
+
+	wantHybrid := []string{
+		"DOMAIN,local-allow.example,DIRECT",
+		"DOMAIN-SUFFIX,local-block.example,hoopa-route::r-hybrid",
+		"DOMAIN,direct.sub.example,DIRECT",
+		"DOMAIN-SUFFIX,ads.example,REJECT",
+		"DOMAIN-SUFFIX,stream.example,hoopa-route::r-hybrid",
+		"GEOSITE,subcat,hoopa-route::r-hybrid",
+		"GEOIP,CN,DIRECT,no-resolve",
+		"MATCH,hoopa-route::r-hybrid",
+	}
+	if !slices.Equal(topo.SubRules["hoopa-subrule::r-hybrid"], wantHybrid) {
+		t.Fatalf("hybrid rules = %v\nwant %v", topo.SubRules["hoopa-subrule::r-hybrid"], wantHybrid)
+	}
+	wantSub := []string{
+		"DOMAIN,direct.sub.example,DIRECT",
+		"DOMAIN-SUFFIX,ads.example,REJECT",
+		"DOMAIN-SUFFIX,stream.example,hoopa-route::r-sub",
+		"GEOSITE,subcat,hoopa-route::r-sub",
+		"GEOIP,CN,DIRECT,no-resolve",
+		"MATCH,hoopa-route::r-sub",
+	}
+	if !slices.Equal(topo.SubRules["hoopa-subrule::r-sub"], wantSub) {
+		t.Fatalf("subscription rules = %v\nwant %v", topo.SubRules["hoopa-subrule::r-sub"], wantSub)
+	}
+	wantFallback := []string{
+		"DOMAIN-KEYWORD,cloud,hoopa-route::r-fallback",
+		"MATCH,DIRECT",
+	}
+	if !slices.Equal(topo.SubRules["hoopa-subrule::r-fallback"], wantFallback) {
+		t.Fatalf("fallback MATCH rules = %v\nwant %v", topo.SubRules["hoopa-subrule::r-fallback"], wantFallback)
+	}
+	wantEmptySub := []string{
+		"DOMAIN,direct.sub.example,DIRECT",
+		"DOMAIN-SUFFIX,ads.example,REJECT",
+		"DOMAIN-SUFFIX,stream.example,REJECT",
+		"GEOSITE,subcat,REJECT",
+		"GEOIP,CN,DIRECT,no-resolve",
+		"MATCH,REJECT",
+	}
+	if !slices.Equal(topo.SubRules["hoopa-subrule::r-empty-sub"], wantEmptySub) {
+		t.Fatalf("empty-rejected subscription rules = %v\nwant %v", topo.SubRules["hoopa-subrule::r-empty-sub"], wantEmptySub)
+	}
+
+	// Verify compareSnapshots reports rule_mode and policy_rules changes.
+	f.write(f.cfg, "routes.yaml", []byte(`schema_version: v1
+routes:
+  - name: r-hybrid
+    type: rule-routed
+    listen_port: 28301
+    subscriptions: [sub-a, sub-b]
+    rule_mode: custom
+  - name: r-sub
+    type: rule-routed
+    listen_port: 28302
+    subscriptions: [sub-a]
+    rule_mode: subscription
+  - name: r-fallback
+    type: rule-routed
+    listen_port: 28303
+    subscriptions: [sub-b]
+    rule_mode: subscription
+  - name: r-empty-sub
+    type: rule-routed
+    listen_port: 28304
+    subscriptions: [sub-a]
+    filter:
+      include: ['^never$']
+    empty_policy: reject
+    rule_mode: subscription
+`))
+	second := f.mustCompile()
+	diff, err := compareSnapshots(c.SnapshotBundle, second.SnapshotBundle)
+	if err != nil {
+		t.Fatalf("compareSnapshots: %v", err)
+	}
+	if len(diff.Changed) != 1 || diff.Changed[0].Name != "r-hybrid" ||
+		!slices.Equal(diff.Changed[0].Fields, []string{"policy_rules", "rule_mode"}) {
+		t.Fatalf("unexpected rule_mode diff: %+v", diff.Changed)
+	}
+
+	// validSubRules rejects unknown terminal targets.
+	if validSubRules([]string{"MATCH,other-group"}, "hoopa-route::r-sub") {
+		t.Fatal("validSubRules accepted an arbitrary MATCH target")
+	}
+}

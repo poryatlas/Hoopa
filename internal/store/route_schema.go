@@ -15,6 +15,8 @@ type RouteDeclaration struct {
 	EmptyPolicy     string                `yaml:"empty_policy,omitempty" json:"empty_policy,omitempty"`
 	Strategy        string                `yaml:"strategy,omitempty" json:"strategy,omitempty"`
 	StrategyOptions *RouteStrategyOptions `yaml:"strategy_options,omitempty" json:"strategy_options,omitempty"`
+	RuleMode        string                `yaml:"rule_mode,omitempty" json:"rule_mode,omitempty"`
+	RuleSource      string                `yaml:"rule_source,omitempty" json:"rule_source,omitempty"`
 	NoProxy         []string              `yaml:"no_proxy,omitempty" json:"no_proxy,omitempty"`
 }
 
