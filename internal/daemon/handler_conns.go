@@ -19,6 +19,7 @@ import (
 type connectionView struct {
 	ID          string   `json:"id"`
 	Route       string   `json:"route"`
+	Pool        string   `json:"pool,omitempty"`
 	Source      string   `json:"source"`
 	Destination string   `json:"destination"`
 	Network     string   `json:"network"`
@@ -35,10 +36,10 @@ type connectionSnapshot struct {
 	Connections   []connectionView `json:"connections"`
 }
 
-type connectionFilter struct{ route, host string }
+type connectionFilter struct{ route, pool, host string }
 
 func readConnectionFilter(r *http.Request) (connectionFilter, error) {
-	invalid := store.ControlError("invalid_request", "Expected at most one nonempty route and host filter", nil)
+	invalid := store.ControlError("invalid_request", "Expected at most one nonempty route, pool, and host filter", nil)
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return connectionFilter{}, invalid
@@ -54,6 +55,11 @@ func readConnectionFilter(r *http.Request) (connectionFilter, error) {
 				return connectionFilter{}, invalid
 			}
 			filter.route = values[0]
+		case "pool":
+			if store.ValidateRouteName(values[0]) != nil {
+				return connectionFilter{}, invalid
+			}
+			filter.pool = values[0]
 		case "host":
 			filter.host = strings.ToLower(values[0])
 		default:
@@ -108,11 +114,13 @@ func projectConnections(snapshot core.Connections, routes map[string]store.Activ
 		if host == "" {
 			host = m.DestinationIP
 		}
-		if (filter.route != "" && filter.route != name) || !strings.Contains(strings.ToLower(host), filter.host) {
+		if (filter.route != "" && filter.route != name) ||
+			(filter.pool != "" && !slices.Contains(conn.Chains, "hoopa-pool::"+filter.pool)) ||
+			!strings.Contains(strings.ToLower(host), filter.host) {
 			continue
 		}
 		view.Connections = append(view.Connections, connectionView{
-			ID: conn.ID, Route: name, Source: connectionAddress(m.SourceIP, m.SourcePort),
+			ID: conn.ID, Route: name, Pool: extractExplicitPool(conn.Chains), Source: connectionAddress(m.SourceIP, m.SourcePort),
 			Destination: connectionAddress(host, m.DestinationPort), Network: m.Network, Rule: conn.Rule,
 			Chains: append([]string{}, conn.Chains...), Upload: conn.Upload, Download: conn.Download, Start: conn.Start,
 		})

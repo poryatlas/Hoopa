@@ -19,7 +19,7 @@ const (
 func connsSynopsis(op string) string {
 	switch op {
 	case "list", "close-all":
-		return "hoopa conns " + op + " [--route <r>] [--host <h>] [--json]"
+		return "hoopa conns " + op + " [--route <r>] [--pool <p>] [--host <h>] [--json]"
 	case "close":
 		return "hoopa conns close <id> [--json]"
 	default:
@@ -30,6 +30,7 @@ func connsSynopsis(op string) string {
 type connectionRow struct {
 	ID          string   `json:"id"`
 	Route       string   `json:"route"`
+	Pool        string   `json:"pool,omitempty"`
 	Source      string   `json:"source"`
 	Destination string   `json:"destination"`
 	Network     string   `json:"network"`
@@ -61,6 +62,13 @@ func (a App) connsCommand(inv Invocation, args []string) error {
 				return err
 			}
 			params.Set("route", name)
+			return nil
+		})
+		flags.Func("pool", "filter by pool", func(name string) error {
+			if err := store.ValidateRouteName(name); err != nil {
+				return err
+			}
+			params.Set("pool", name)
 			return nil
 		})
 		flags.Func("host", "filter by destination host", func(host string) error {
@@ -131,11 +139,26 @@ func (a App) connsCommand(inv Invocation, args []string) error {
 }
 
 func printConnections(w io.Writer, rows []connectionRow) error {
-	table := opsTable(w)
-	fmt.Fprintln(table, "ID\tROUTE\tSOURCE\tDESTINATION\tNETWORK\tRULE\tUP (B)\tDOWN (B)")
+	hasPool := false
 	for _, row := range rows {
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\n", opsCell(row.ID), opsCell(row.Route), opsCell(row.Source),
-			opsCell(row.Destination), opsCell(row.Network), opsCell(row.Rule), row.Upload, row.Download)
+		if row.Pool != "" {
+			hasPool = true
+			break
+		}
+	}
+	table := opsTable(w)
+	if hasPool {
+		fmt.Fprintln(table, "ID\tROUTE\tPOOL\tSOURCE\tDESTINATION\tNETWORK\tRULE\tUP (B)\tDOWN (B)")
+		for _, row := range rows {
+			fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\n", opsCell(row.ID), opsCell(row.Route), opsCell(row.Pool), opsCell(row.Source),
+				opsCell(row.Destination), opsCell(row.Network), opsCell(row.Rule), row.Upload, row.Download)
+		}
+	} else {
+		fmt.Fprintln(table, "ID\tROUTE\tSOURCE\tDESTINATION\tNETWORK\tRULE\tUP (B)\tDOWN (B)")
+		for _, row := range rows {
+			fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\n", opsCell(row.ID), opsCell(row.Route), opsCell(row.Source),
+				opsCell(row.Destination), opsCell(row.Network), opsCell(row.Rule), row.Upload, row.Download)
+		}
 	}
 	return table.Flush()
 }

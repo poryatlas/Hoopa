@@ -83,7 +83,7 @@ func parseUsageQuery(raw string) (meter.UsageQueryOptions, error) {
 			}
 		case "by":
 			switch value {
-			case "summary", "route", "subscription", "process", "domain", "node":
+			case "summary", "route", "pool", "subscription", "process", "domain", "node":
 				opts.By = value
 			default:
 				return invalid()

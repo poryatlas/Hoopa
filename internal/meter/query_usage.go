@@ -348,7 +348,7 @@ func QueryUsage(ctx context.Context, db *sql.DB, opts UsageQueryOptions) (UsageR
 	default:
 		return UsageResponse{}, fmt.Errorf("invalid usage window %q", opts.Window)
 	}
-	if opts.By != "summary" && !slices.Contains(dimensions[1:], opts.By) {
+	if opts.By != "summary" && opts.By != "pool" && !slices.Contains(dimensions[1:], opts.By) {
 		return UsageResponse{}, fmt.Errorf("invalid usage dimension %q", opts.By)
 	}
 	switch opts.Timezone {
@@ -481,7 +481,7 @@ func readUsagePeriod(ctx context.Context, tx *sql.Tx, opts UsageQueryOptions, me
 		return r, err
 	}
 	if opts.By != "summary" {
-		if err := r.readItems(ctx, tx, cal.useHourly, startKey, endKey, opts.Top); err != nil {
+		if err := r.readItems(ctx, tx, cal.useHourly, period, startKey, endKey, opts.Top); err != nil {
 			return r, err
 		}
 	}
@@ -638,10 +638,30 @@ func (r *UsageResponse) readGaps(ctx context.Context, tx *sql.Tx, period calenda
 	return rows.Err()
 }
 
-func (r *UsageResponse) readItems(ctx context.Context, tx *sql.Tx, useHourly bool, startKey, endKey string, top int) error {
+func (r *UsageResponse) readItems(ctx context.Context, tx *sql.Tx, useHourly bool, period calendarPeriod, startKey, endKey string, top int) error {
 	byKey, err := readItemBuckets(ctx, tx, useHourly, r.By, startKey, endKey)
 	if err != nil {
 		return err
+	}
+	if r.By == "pool" {
+		hasPoolDaily, err := hasTelemetryTable(ctx, tx, "usage_pool_daily")
+		if err != nil {
+			return err
+		}
+		if hasPoolDaily {
+			startDay := FormatUTCDay(period.start)
+			endDay := FormatUTCDay(period.end.Add(-time.Nanosecond))
+			var hasOverflow bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM usage_pool_daily
+					WHERE utc_day >= ?1 AND utc_day <= ?2 AND overflow_truncated = 1
+				)
+			`, startDay, endDay).Scan(&hasOverflow); err != nil {
+				return err
+			}
+			r.Window.OverflowTruncated = r.Window.OverflowTruncated || hasOverflow
+		}
 	}
 	for key, counts := range byKey {
 		total := counts.upload + counts.download
@@ -702,6 +722,39 @@ func (r *UsageResponse) readItems(ctx context.Context, tx *sql.Tx, useHourly boo
 }
 
 func readItemBuckets(ctx context.Context, tx *sql.Tx, useHourly bool, dimension, startKey, endKey string) (bucketRows, error) {
+	if dimension == "pool" {
+		table, col := "usage_pool_daily", "utc_day"
+		if useHourly {
+			table, col = "usage_pool_hourly", "bucket_hour"
+		}
+		hasTable, err := hasTelemetryTable(ctx, tx, table)
+		if err != nil || !hasTable {
+			return make(bucketRows), err
+		}
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+			SELECT dim_key, traffic_class, upload_bytes, download_bytes, conn_count
+			FROM %s WHERE %s >= ?1 AND (?2 = '' OR %s < ?2)
+		`, table, col, col), startKey, endKey)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		items := make(bucketRows)
+		for rows.Next() {
+			var key bucketKey
+			var counts usageCounts
+			if err := rows.Scan(&key.key, &key.class, &counts.upload, &counts.download, &counts.conns); err != nil {
+				return nil, err
+			}
+			if key.key == "" || key.key == "unknown" {
+				key.key, key.class = "unknown", "unknown"
+			}
+			if err := items.add(key, counts); err != nil {
+				return nil, err
+			}
+		}
+		return items, rows.Err()
+	}
 	table, col := "usage_daily", "utc_day"
 	if useHourly {
 		table, col = "usage_hourly", "bucket_hour"
