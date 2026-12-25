@@ -17,6 +17,7 @@ type RoutingPolicy struct {
 	SchemaVersion string        `yaml:"schema_version"`
 	Whitelist     []Rule        `yaml:"whitelist"`
 	Blacklist     []Rule        `yaml:"blacklist"`
+	Reject        []Rule        `yaml:"reject,omitempty"`
 	GFWList       GFWListConfig `yaml:"gfwlist"`
 }
 
@@ -139,7 +140,7 @@ func ParseRoutingPolicy(data []byte) (RoutingPolicy, error) {
 	for _, list := range []struct {
 		name  string
 		rules []Rule
-	}{{"whitelist", p.Whitelist}, {"blacklist", p.Blacklist}} {
+	}{{"whitelist", p.Whitelist}, {"blacklist", p.Blacklist}, {"reject", p.Reject}} {
 		for i := range list.rules {
 			if !list.rules[i].normalize() {
 				return RoutingPolicy{}, invalidf("invalid routing.yaml %s[%d] type or value", list.name, i)
@@ -183,6 +184,11 @@ func (r *Rule) normalize() bool {
 	default:
 		return false
 	}
+}
+
+// ValidDomain reports whether domain is a normalized, non-IP hostname.
+func ValidDomain(domain string) bool {
+	return validDomain(domain)
 }
 
 func validDomain(domain string) bool {

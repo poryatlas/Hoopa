@@ -1381,3 +1381,55 @@ routes:
 		t.Fatal("validSubRules accepted an arbitrary MATCH target")
 	}
 }
+
+func TestUnitCompilerRejectRulePriorityAndGeoSiteScan(t *testing.T) {
+	f := newCompilerFixture(t)
+	f.write(f.cfg, "routes.yaml", []byte(`schema_version: v1
+routes:
+  - name: split
+    type: rule-routed
+    listen_port: 28311
+    subscriptions: [sub-a]
+`))
+	f.write(f.cfg, "routing.yaml", []byte(`schema_version: v1
+whitelist:
+  - {type: domain, value: allow.ads.example}
+reject:
+  - {type: domain_suffix, value: ads.example}
+  - {type: ip_cidr, value: 198.51.100.0/24}
+blacklist:
+  - {type: domain_suffix, value: ads.example}
+gfwlist:
+  enabled: false
+  fetch: {mode: direct}
+`))
+	c := f.mustCompile()
+	topo, err := checkTopology(c.YAML, c.Manifest.Routes)
+	if err != nil {
+		t.Fatalf("checkTopology failed: %v", err)
+	}
+	want := []string{
+		"DOMAIN,allow.ads.example,DIRECT",
+		"DOMAIN-SUFFIX,ads.example,REJECT",
+		"IP-CIDR,198.51.100.0/24,REJECT,no-resolve",
+		"DOMAIN-SUFFIX,ads.example,hoopa-route::split",
+		"MATCH,DIRECT",
+	}
+	if !slices.Equal(topo.SubRules["hoopa-subrule::split"], want) {
+		t.Fatalf("compiled sub-rules = %v, want %v", topo.SubRules["hoopa-subrule::split"], want)
+	}
+
+	// GEOSITE inside reject triggers GeoData validation and fails closed when missing.
+	f.write(f.cfg, "routing.yaml", []byte(`schema_version: v1
+whitelist: []
+reject:
+  - {type: geosite, value: category-ads-all}
+blacklist: []
+gfwlist:
+  enabled: false
+  fetch: {mode: direct}
+`))
+	if _, err := f.compile(Options{Secret: DryRunSecret}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("expected ErrValidation when geosite.dat missing for reject rule, got %v", err)
+	}
+}

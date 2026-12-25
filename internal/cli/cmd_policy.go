@@ -8,14 +8,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/policy"
 	"github.com/poryatlas/hoopa/internal/store"
 	"go.yaml.in/yaml/v3"
 )
 
 const (
-	policyUsage        = "hoopa policy <whitelist|blacklist|gfwlist|override> <operation> [args...]"
+	policyUsage        = "hoopa policy <whitelist|blacklist|reject|gfwlist|override|test> <operation> [args...]"
 	policyTypes        = "domain|domain_suffix|domain_keyword|ip_cidr|ip_cidr6|geoip|geosite"
+	policyTestUsage    = "hoopa policy test <host-or-ip> [--route <name>] [--json]"
 	gfwListUpdateHelp  = "hoopa policy gfwlist update [--file <path> | --url <url> | --url-file <path>] [--direct | --route <name>]"
 	gfwListRefreshHelp = "hoopa policy gfwlist refresh [--enable | --disable] [--interval <sec>] [--auto-apply <true|false>] [--url-file <path> | --url <url> | --file <path>] [--direct | --route <name>]"
 )
@@ -23,7 +25,7 @@ const (
 func policySynopsis(group, op string) string {
 	prefix := "hoopa policy " + group + " "
 	switch group {
-	case "whitelist", "blacklist":
+	case "whitelist", "blacklist", "reject":
 		switch op {
 		case "add", "remove":
 			return prefix + op + " --type <" + policyTypes + "> <value>"
@@ -32,6 +34,8 @@ func policySynopsis(group, op string) string {
 		default:
 			return prefix + "<add|remove|list> [args...]"
 		}
+	case "test":
+		return policyTestUsage
 	case "gfwlist":
 		switch op {
 		case "update":
@@ -64,13 +68,16 @@ func (a App) policyCommand(inv Invocation, args []string) error {
 		return commandUsage("a policy group is required", policyUsage)
 	}
 	group := args[0]
+	if group == "test" {
+		return policyTest(inv, args[1:])
+	}
 	if len(args) == 1 {
 		return commandUsage("a policy operation is required", policySynopsis(group, ""))
 	}
 	mgr := policy.Manager{Fetcher: a.explicitFetcher(inv.Paths)}
 	op, args := args[1], args[2:]
 	switch group {
-	case "whitelist", "blacklist":
+	case "whitelist", "blacklist", "reject":
 		return policyRules(inv, mgr, group, op, args)
 	case "gfwlist":
 		return policyGFWList(inv, mgr, op, args)
@@ -79,6 +86,55 @@ func (a App) policyCommand(inv Invocation, args []string) error {
 	default:
 		return commandUsage("unknown policy group", policyUsage)
 	}
+}
+
+func policyTest(inv Invocation, args []string) error {
+	var routeName, target string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--route":
+			if i+1 >= len(args) || args[i+1] == "" {
+				return commandUsage("--route requires a route name", policyTestUsage)
+			}
+			i++
+			routeName = args[i]
+		case strings.HasPrefix(arg, "--route="):
+			routeName = strings.TrimPrefix(arg, "--route=")
+			if routeName == "" {
+				return commandUsage("--route requires a route name", policyTestUsage)
+			}
+		case strings.HasPrefix(arg, "-"):
+			return commandUsage("invalid policy test flag", policyTestUsage)
+		default:
+			if target != "" {
+				return commandUsage("policy test accepts a single host or IP", policyTestUsage)
+			}
+			target = arg
+		}
+	}
+	if target == "" {
+		return commandUsage("a host or IP target is required", policyTestUsage)
+	}
+	if routeName != "" {
+		if err := store.ValidateRouteName(routeName); err != nil {
+			return err
+		}
+	}
+	result, err := compiler.EvaluatePolicy(inv.Paths, routeName, target)
+	if err != nil {
+		return err
+	}
+	if inv.JSON {
+		return WriteSuccess(inv.Stdout, result)
+	}
+	mode := ""
+	if result.RuleMode != "" {
+		mode = " (" + result.RuleMode + ")"
+	}
+	_, err = fmt.Fprintf(inv.Stdout, "%s on route %s%s -> %s [%s: %s]\n",
+		opsCell(result.Input), opsCell(result.Route), mode, opsCell(result.Target), opsCell(result.Source), opsCell(result.Rule))
+	return err
 }
 
 func policyRules(inv Invocation, mgr policy.Manager, group, op string, args []string) error {

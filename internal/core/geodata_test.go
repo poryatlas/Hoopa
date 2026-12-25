@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -439,6 +440,144 @@ func TestUnitGeodataSecondRenameRestoresFirstFile(t *testing.T) {
 			}
 			if data, err := root.ReadFile(GeoSiteFile); err != nil || string(data) != "old site" {
 				t.Fatalf("second file was changed: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func geoTestSiteWithRules(entries ...struct {
+	category string
+	rules    []struct {
+		kind  byte
+		value string
+	}
+}) []byte {
+	var out []byte
+	for _, e := range entries {
+		var entry []byte
+		entry = append(entry, 0x0a, byte(len(e.category)))
+		entry = append(entry, e.category...)
+		for _, r := range e.rules {
+			var dom []byte
+			if r.kind != 0 {
+				dom = append(dom, 0x08, r.kind)
+			}
+			dom = append(dom, 0x12, byte(len(r.value)))
+			dom = append(dom, r.value...)
+			entry = append(entry, 0x12, byte(len(dom)))
+			entry = append(entry, dom...)
+		}
+		out = append(out, 0x0a, byte(len(entry)))
+		out = append(out, entry...)
+	}
+	return out
+}
+
+func geoTestMMDBMap(code string) []byte {
+	str := func(s string) []byte { return append([]byte{0x40 | byte(len(s))}, s...) }
+	// Record at offset 0: {"country": {"iso_code": code}}
+	innerMap := append([]byte{0xe1}, str("iso_code")...)
+	innerMap = append(innerMap, str(code)...)
+	outerMap := append([]byte{0xe1}, str("country")...)
+	outerMap = append(outerMap, innerMap...)
+	data := append([]byte{0, 0, 17, 0, 0, 1}, make([]byte, 16)...)
+	data = append(data, outerMap...)
+	data = append(data, mmdbMarker...)
+	data = append(data, 0xe7)
+	for _, entry := range []struct {
+		key   string
+		value []byte
+	}{
+		{"node_count", []byte{0xc1, 1}}, {"record_size", []byte{0xa1, 24}},
+		{"ip_version", []byte{0xa1, 4}}, {"database_type", str("GeoIP2-Country")},
+		{"binary_format_major_version", []byte{0xa1, 2}}, {"binary_format_minor_version", []byte{0xa0}},
+		{"build_epoch", []byte{0, 2}},
+	} {
+		data = append(data, str(entry.key)...)
+		data = append(data, entry.value...)
+	}
+	return data
+}
+
+func TestUnitGeodataMatchGeoSiteAndGeoIP(t *testing.T) {
+	siteData := geoTestSiteWithRules(
+		struct {
+			category string
+			rules    []struct {
+				kind  byte
+				value string
+			}
+		}{
+			category: "cn",
+			rules: []struct {
+				kind  byte
+				value string
+			}{
+				{kind: 2, value: "baidu.com"},
+			},
+		},
+		struct {
+			category string
+			rules    []struct {
+				kind  byte
+				value string
+			}
+		}{
+			category: "category-ads-all",
+			rules: []struct {
+				kind  byte
+				value string
+			}{
+				{kind: 0, value: "telemetry"},
+				{kind: 1, value: `^ad[0-9]+\.example\.com$`},
+				{kind: 2, value: "doubleclick.net"},
+				{kind: 3, value: "exact.tracker.test"},
+			},
+		},
+	)
+	if err := ValidateGeoData(GeoSiteFile, siteData, map[string]struct{}{"category-ads-all": {}}); err != nil {
+		t.Fatalf("ValidateGeoData site: %v", err)
+	}
+	for _, tc := range []struct {
+		category, domain string
+		want             bool
+	}{
+		{"category-ads-all", "metrics.telemetry.foo", true},
+		{"category-ads-all", "ad42.example.com", true},
+		{"category-ads-all", "sub.doubleclick.net", true},
+		{"category-ads-all", "doubleclick.net", true},
+		{"category-ads-all", "exact.tracker.test", true},
+		{"category-ads-all", "sub.exact.tracker.test", false},
+		{"category-ads-all", "clean.example.org", false},
+		{"cn", "www.baidu.com", true},
+	} {
+		got, err := MatchGeoSite(siteData, tc.category, tc.domain)
+		if err != nil || got != tc.want {
+			t.Errorf("MatchGeoSite(%q, %q) = (%v, %v), want (%v, nil)", tc.category, tc.domain, got, err, tc.want)
+		}
+	}
+	if _, err := MatchGeoSite(siteData, "missing-cat", "example.com"); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("missing category returned %v, want ErrValidation", err)
+	}
+
+	// Direct-string MetaCubeX metadb fixture and nested MaxMind Country map fixture.
+	for name, blob := range map[string][]byte{
+		"direct_string": geoTestMMDB(),
+		"country_map":   geoTestMMDBMap("CN"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateGeoData(GeoIPFile, blob, nil); err != nil {
+				t.Fatalf("ValidateGeoData: %v", err)
+			}
+			// First bit 0 -> 1.2.3.4 matches CN; first bit 1 -> 203.0.113.1 has no entry.
+			if got, err := MatchGeoIP(blob, "cn", netip.MustParseAddr("1.2.3.4")); err != nil || !got {
+				t.Fatalf("1.2.3.4 match = (%v, %v), want (true, nil)", got, err)
+			}
+			if got, err := MatchGeoIP(blob, "US", netip.MustParseAddr("1.2.3.4")); err != nil || got {
+				t.Fatalf("1.2.3.4 US match = (%v, %v), want (false, nil)", got, err)
+			}
+			if got, err := MatchGeoIP(blob, "CN", netip.MustParseAddr("203.0.113.1")); err != nil || got {
+				t.Fatalf("203.0.113.1 match = (%v, %v), want (false, nil)", got, err)
 			}
 		})
 	}
