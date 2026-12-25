@@ -69,6 +69,7 @@ func ImportPendingProvenance(ctx context.Context, s *Store) (int, int64, error) 
 		ev := item.event
 		subsJSON := "[]"
 		routesJSON := "[]"
+		poolsJSON := "[]"
 		known := 0
 		if ev.ProvenanceKnown && ev.ProvenanceID != "" {
 			prov, err := store.ReadProvenance(s.stateRoot, ev.ProvenanceID)
@@ -85,6 +86,13 @@ func ImportPendingProvenance(ctx context.Context, s *Store) (int, int64, error) 
 			}
 			subsJSON = string(bSubs)
 			routesJSON = string(bRoutes)
+			if len(prov.Pools) > 0 {
+				bPools, err := json.Marshal(prov.Pools)
+				if err != nil {
+					return imported, 0, err
+				}
+				poolsJSON = string(bPools)
+			}
 			known = 1
 		}
 
@@ -95,10 +103,10 @@ func ImportPendingProvenance(ctx context.Context, s *Store) (int, int64, error) 
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO publication_provenance (
 				tx_id, generation, snapshot_id, provenance_id, published_at,
-				provenance_known, subscriptions_json, routes_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				provenance_known, subscriptions_json, routes_json, pools_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(tx_id) DO NOTHING
-		`, ev.TxID, ev.Generation, ev.SnapshotID, ev.ProvenanceID, item.publishedTS, known, subsJSON, routesJSON)
+		`, ev.TxID, ev.Generation, ev.SnapshotID, ev.ProvenanceID, item.publishedTS, known, subsJSON, routesJSON, poolsJSON)
 		if err != nil {
 			_ = tx.Rollback()
 			return imported, 0, fmt.Errorf("insert publication_provenance tx %s: %w", ev.TxID, err)

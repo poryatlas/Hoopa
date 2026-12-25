@@ -210,7 +210,7 @@ func validateEventListOptions(opts EventListOptions) error {
 		return invalidEventQuery("unsupported event severity")
 	}
 	switch opts.ScopeKind {
-	case "", "route", "subscription", "core":
+	case "", "route", "subscription", "pool", "core":
 	default:
 		return invalidEventQuery("unsupported event scope kind")
 	}

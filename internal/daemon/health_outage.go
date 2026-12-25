@@ -178,26 +178,27 @@ type outagePublication struct {
 	known         bool
 	routes        []store.ProvenanceRoute
 	subscriptions []store.ProvenanceSubscription
+	pools         []store.ProvenancePool
 }
 
 func (s *Server) readOutagePublication(ctx context.Context) (outagePublication, error) {
 	var p outagePublication
-	var routes, subs string
+	var routes, subs, pools string
 	err := s.telemetry.WriterDB().QueryRowContext(ctx, `
-		SELECT publication_seq, snapshot_id, provenance_id, provenance_known, routes_json, subscriptions_json
+		SELECT publication_seq, snapshot_id, provenance_id, provenance_known, routes_json, subscriptions_json, COALESCE(pools_json, '[]')
 		FROM publication_provenance ORDER BY publication_seq DESC LIMIT 1
-	`).Scan(&p.seq, &p.snapshotID, &p.provenanceID, &p.known, &routes, &subs)
+	`).Scan(&p.seq, &p.snapshotID, &p.provenanceID, &p.known, &routes, &subs, &pools)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, nil
 	}
 	if err != nil {
 		return p, err
 	}
-	return p, errors.Join(json.Unmarshal([]byte(routes), &p.routes), json.Unmarshal([]byte(subs), &p.subscriptions))
+	return p, errors.Join(json.Unmarshal([]byte(routes), &p.routes), json.Unmarshal([]byte(subs), &p.subscriptions), json.Unmarshal([]byte(pools), &p.pools))
 }
 
 func (p outagePublication) epochComponent() string {
-	return strconv.FormatInt(p.seq, 10) + ":" + health.CandidateDigest(p.routes, p.subscriptions)
+	return strconv.FormatInt(p.seq, 10) + ":" + health.CandidateDigestWithPools(p.routes, p.subscriptions, p.pools)
 }
 
 func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeState, pub outagePublication, runtime *core.CoreRuntimeState) (health.OutageInventory, error) {
@@ -208,6 +209,7 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 	var inv health.OutageInventory
 	routes := make(map[string]store.ProvenanceRoute)
 	subs := make(map[string]store.ProvenanceSubscription)
+	pools := make(map[string]store.ProvenancePool)
 	switch {
 	case active == nil || active.ActiveSnapshotID == "":
 	case pub.known && pub.snapshotID == active.ActiveSnapshotID && pub.provenanceID == active.ActiveProvenanceID:
@@ -216,6 +218,9 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 		}
 		for _, sub := range pub.subscriptions {
 			subs[sub.RegistrationID] = sub
+		}
+		for _, p := range pub.pools {
+			pools[p.Name] = p
 		}
 	case active.ActiveProvenanceID == "":
 		// Routes in a re-adopted v0.1 snapshot still have verified
@@ -227,6 +232,11 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 		for _, r := range bundle.Manifest.Routes {
 			routes[r.Name] = store.ProvenanceRoute{
 				Name: r.Name, Type: r.Type, EmptyRejected: r.EmptyRejected, EligibleCandidates: r.Candidates,
+			}
+		}
+		for _, p := range bundle.Manifest.Pools {
+			pools[p.Name] = store.ProvenancePool{
+				Name: p.Name, Kind: p.Kind, EmptyRejected: p.EmptyRejected, EligibleCandidates: p.Candidates,
 			}
 		}
 	default:
@@ -266,6 +276,37 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 		return inv, err
 	}
 	defer lock.Close()
+	poolsFile, err := route.LoadPools(lock)
+	if err != nil {
+		return inv, err
+	}
+	for _, declared := range poolsFile.Pools {
+		p, published := pools[declared.Name]
+		p.Name = declared.Name
+		if p.Kind == "" {
+			p.Kind = declared.Kind()
+		}
+		status, reason := "unpublished", "unpublished"
+		switch {
+		case coreStopped || runtime == nil:
+			status, reason = "unavailable", "core_stopped"
+		case active != nil && active.CoreHealth == "isolated":
+			status, reason = "unavailable", "isolated"
+		case !published:
+			status, reason = "unpublished", "unpublished"
+		case p.EmptyRejected:
+			status, reason = "unavailable", "empty_rejected"
+		default:
+			status, reason = "available", "ok"
+			for _, node := range p.EligibleCandidates {
+				backedNodes[node] = true
+			}
+		}
+		inv.Pools = append(inv.Pools, health.OutagePool{
+			ProvenancePool: p, Status: status, Reason: reason,
+			CurrentCandidateDigest: outageCandidateDigest(publicationID, p.EligibleCandidates),
+		})
+	}
 	files, err := lock.Root().ReadDirNames("subscriptions")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return inv, err
@@ -365,7 +406,13 @@ func (s *Server) verifyOutageEvidence(ctx context.Context, inventory health.Outa
 			eligibleRoutes[r.Name] = true
 		}
 	}
-	if len(eligibleRoutes) == 0 && len(inventory.Subscriptions) == 0 {
+	eligiblePools := make(map[string]bool)
+	for _, p := range inventory.Pools {
+		if p.Status == "available" && (p.Reason == "" || p.Reason == "ok") && !p.EmptyRejected {
+			eligiblePools[p.Name] = true
+		}
+	}
+	if len(eligibleRoutes) == 0 && len(eligiblePools) == 0 && len(inventory.Subscriptions) == 0 {
 		return false, nil
 	}
 	config, err := store.OpenRootReadOnly(s.paths.ConfigDir)
@@ -412,6 +459,28 @@ func (s *Server) verifyOutageEvidence(ctx context.Context, inventory health.Outa
 			delete(eligibleRoutes, r.Name)
 		}
 		if len(eligibleRoutes) > 0 {
+			return true, nil
+		}
+	}
+	if len(eligiblePools) > 0 {
+		data, err := config.ReadFile(store.PoolsFile)
+		if errors.Is(err, fs.ErrNotExist) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		var declared route.PoolsFile
+		if err := store.DecodeYAML(data, &declared); err != nil {
+			return false, err
+		}
+		if declared.SchemaVersion != store.SchemaVersion || declared.Pools == nil {
+			return false, errors.New("pools.yaml must contain a v1 pool list")
+		}
+		for _, p := range declared.Pools {
+			delete(eligiblePools, p.Name)
+		}
+		if len(eligiblePools) > 0 {
 			return true, nil
 		}
 	}
@@ -839,6 +908,13 @@ func (s *Server) executeOutageRound(ctx context.Context, round *activeOutageRoun
 				endpoint:   store.Endpoint{Protocol: "tcp", Host: listener.ListenHost, Port: listener.ListenPort},
 			})
 			for _, node := range r.EligibleCandidates {
+				candidates[node] = struct{}{}
+			}
+		}
+	}
+	for _, p := range inv.Pools {
+		if p.Status == "available" && (p.Reason == "" || p.Reason == "ok") && !p.EmptyRejected && len(p.EligibleCandidates) > 0 {
+			for _, node := range p.EligibleCandidates {
 				candidates[node] = struct{}{}
 			}
 		}

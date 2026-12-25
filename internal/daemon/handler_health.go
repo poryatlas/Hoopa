@@ -49,6 +49,11 @@ func parseHealthQuery(raw string) (meter.HealthQueryOptions, error) {
 				return invalid()
 			}
 			opts.Route = values[0]
+		case "pool":
+			if store.ValidateRouteName(values[0]) != nil {
+				return invalid()
+			}
+			opts.Pool = values[0]
 		default:
 			return invalid()
 		}
@@ -87,6 +92,9 @@ func (s *Server) readLiveHealth(ctx context.Context, opts meter.HealthQueryOptio
 	case errors.Is(err, meter.ErrHealthRouteNotFound):
 		return meter.HealthResponse{}, store.ControlError("not_found", "Route not found",
 			map[string]any{"reason": "route_not_found"})
+	case errors.Is(err, meter.ErrHealthPoolNotFound):
+		return meter.HealthResponse{}, store.ControlError("not_found", "Pool not found",
+			map[string]any{"reason": "pool_not_found"})
 	case err != nil:
 		return meter.HealthResponse{}, err
 	}

@@ -116,12 +116,19 @@ func scanOutageRound(row *sql.Row) (OutageRoundRecord, error) {
 // LoadOutageStatesTx reads verdicts and their authoritative incident liveness
 // from one transaction. Subscription keys are immutable registration IDs.
 func LoadOutageStatesTx(ctx context.Context, tx *sql.Tx) (routes, subs map[string]health.OutageTrackState, err error) {
+	routes, subs, _, err = LoadOutageStatesWithPoolsTx(ctx, tx)
+	return routes, subs, err
+}
+
+// LoadOutageStatesWithPoolsTx reads route, subscription, and pool outage states.
+func LoadOutageStatesWithPoolsTx(ctx context.Context, tx *sql.Tx) (routes, subs, pools map[string]health.OutageTrackState, err error) {
 	rows, err := tx.QueryContext(ctx, `
 		WITH open_outages AS (
 			SELECT scope_kind, scope_name FROM incidents
 			WHERE state = 'open' AND (
 				(scope_kind = 'route' AND incident_key = 'route_outage:' || scope_name) OR
-				(scope_kind = 'subscription' AND incident_key = 'subscription_outage:' || scope_name)
+				(scope_kind = 'subscription' AND incident_key = 'subscription_outage:' || scope_name) OR
+				(scope_kind = 'pool' AND incident_key = 'pool_outage:' || scope_name)
 			)
 		)
 		SELECT o.scope_kind, o.scope_name, o.availability_state, o.reason, o.epoch_key, o.candidate_digest, o.current_candidate_digest, o.consecutive_fail_rounds,
@@ -136,42 +143,46 @@ func LoadOutageStatesTx(ctx context.Context, tx *sql.Tx) (routes, subs map[strin
 		)
 	`)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
 	routes = make(map[string]health.OutageTrackState)
 	subs = make(map[string]health.OutageTrackState)
+	pools = make(map[string]health.OutageTrackState)
 	for rows.Next() {
 		var kind, name string
 		var firstFail, lastFail, probe sql.NullString
 		var state health.OutageTrackState
 		if err := rows.Scan(&kind, &name, &state.State, &state.Reason, &state.EpochKey, &state.CandidateDigest, &state.CurrentCandidateDigest, &state.ConsecutiveFailRounds,
 			&firstFail, &lastFail, &state.LastRoundID, &probe, &state.Open); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if firstFail.Valid {
 			state.FirstFailRoundAt, err = ParseTimestamp(firstFail.String)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		if lastFail.Valid {
 			state.LastFailRoundAt, err = ParseTimestamp(lastFail.String)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		state.LastProbeAt, err = parseNullableHealthTime(probe)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		if kind == "route" {
+		switch kind {
+		case "route":
 			routes[name] = state
-		} else {
+		case "pool":
+			pools[name] = state
+		default:
 			subs[name] = state
 		}
 	}
-	return routes, subs, rows.Err()
+	return routes, subs, pools, rows.Err()
 }
 
 // PersistOverlapSkip records the incoming scheduled tick while the active
@@ -351,6 +362,9 @@ func settleOutageRoundTx(ctx context.Context, s *Store, tx *sql.Tx, req OutageCo
 				return OutageCommitResult{}, err
 			}
 		}
+		if _, err := syncPoolInventoryTx(ctx, tx, req.Inventory.Pools, stamp); err != nil {
+			return OutageCommitResult{}, err
+		}
 	}
 	result.CommitSeq, err = BumpCommitSeqTx(ctx, tx, &req.CompletedAt, true)
 	if err != nil {
@@ -521,7 +535,71 @@ func markSkippedOutageScopesTx(ctx context.Context, tx *sql.Tx, inv health.Outag
 			return err
 		}
 	}
+	for name, state := range eligibility.Pools {
+		if err := upsert("pool", name, state, false); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func syncPoolInventoryTx(ctx context.Context, tx *sql.Tx, pools []health.OutagePool, stamp string) (bool, error) {
+	hasTable, err := hasTelemetryTable(ctx, tx, "pool_inventory_snapshot")
+	if err != nil || !hasTable {
+		return false, err
+	}
+	wanted := make(map[string]health.OutagePool, len(pools))
+	for _, p := range pools {
+		if p.Status == "removed" || p.Reason == "removed" {
+			continue
+		}
+		if p.Kind == "" {
+			p.Kind = "leaf"
+		}
+		wanted[p.Name] = p
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT pool_name, pool_kind, status, reason FROM pool_inventory_snapshot`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	current := make(map[string]struct{ kind, status, reason string })
+	for rows.Next() {
+		var name, kind, status, reason string
+		if err := rows.Scan(&name, &kind, &status, &reason); err != nil {
+			return false, err
+		}
+		current[name] = struct{ kind, status, reason string }{kind, status, reason}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	equal := len(current) == len(wanted)
+	if equal {
+		for name, p := range wanted {
+			cur, ok := current[name]
+			if !ok || cur.kind != p.Kind || cur.status != p.Status || cur.reason != p.Reason {
+				equal = false
+				break
+			}
+		}
+	}
+	if equal {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pool_inventory_snapshot`); err != nil {
+		return false, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(wanted)) {
+		p := wanted[name]
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO pool_inventory_snapshot (pool_name, pool_kind, status, reason, updated_at)
+			VALUES (?, ?, ?, ?, ?)
+		`, p.Name, p.Kind, p.Status, p.Reason, stamp); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // Retirement can commit independently of publication provenance.
@@ -600,7 +678,7 @@ func updateOutageMonitoring(ctx context.Context, tx *sql.Tx, completed time.Time
 }
 
 func commitOutageVerdicts(ctx context.Context, tx *sql.Tx, req OutageCommitRequest, result *OutageCommitResult, sink IncidentSink) (bool, error) {
-	routes, subs, err := LoadOutageStatesTx(ctx, tx)
+	routes, subs, pools, err := LoadOutageStatesWithPoolsTx(ctx, tx)
 	if err != nil {
 		return false, err
 	}
@@ -611,7 +689,8 @@ func commitOutageVerdicts(ctx context.Context, tx *sql.Tx, req OutageCommitReque
 	inventory := activeOutageInventory(req.Inventory)
 	id := result.Round.RoundID
 	verdict := health.EvaluateOutageRound(health.RoundEvaluationInput{
-		OutageInventory: inventory, Config: req.Config, PreviousRoutes: routes, PreviousSubscriptions: subs,
+		OutageInventory: inventory, Config: req.Config,
+		PreviousRoutes: routes, PreviousSubscriptions: subs, PreviousPools: pools,
 		RoundID: id, TriggerKind: req.TriggerKind, StartedAt: req.StartedAt, CompletedAt: req.CompletedAt,
 		EpochKey: req.EpochKey, CurrentEpochKey: currentEpochKey, MissedCadenceGap: req.MissedCadenceGap,
 		ExecutionStatus: req.ExecutionStatus, DirectCheckOutcome: req.DirectCheckOutcome, Outcome: req.Outcome,
@@ -621,11 +700,12 @@ func commitOutageVerdicts(ctx context.Context, tx *sql.Tx, req OutageCommitReque
 		return false, nil
 	}
 	bindCurrentOutageDigests(inventory, verdict)
-	if _, err := persistOutageVerdicts(ctx, tx, routes, subs, verdict, id); err != nil {
+	if _, err := persistOutageVerdicts(ctx, tx, routes, subs, pools, verdict, id); err != nil {
 		return false, err
 	}
 	transitions := appendContinuingOutages(verdict.Transitions, subs, verdict.Subscriptions, id, health.OpenSubscriptionOutage)
 	transitions = appendContinuingOutages(transitions, routes, verdict.Routes, id, health.OpenRouteOutage)
+	transitions = appendContinuingOutages(transitions, pools, verdict.Pools, id, health.OpenPoolOutage)
 	result.EventsEmitted, err = applyOutageTransitions(ctx, tx, sink, inventory, transitions, req.CompletedAt, id)
 	result.HasPartialStreak = hasPartialStreak(verdict)
 	return true, err
@@ -644,7 +724,7 @@ func appendContinuingOutages(transitions []health.OutageTransition, previous, cu
 }
 
 func hasPartialStreak(verdict health.RoundEvaluationOutput) bool {
-	for _, states := range []map[string]health.OutageTrackState{verdict.Routes, verdict.Subscriptions} {
+	for _, states := range []map[string]health.OutageTrackState{verdict.Routes, verdict.Subscriptions, verdict.Pools} {
 		for _, s := range states {
 			if !s.Open && s.ConsecutiveFailRounds > 0 {
 				return true
@@ -662,12 +742,16 @@ func activeOutageInventory(inv health.OutageInventory) health.OutageInventory {
 	inv.Subscriptions = slices.DeleteFunc(inv.Subscriptions, func(s health.OutageSubscription) bool {
 		return s.IneligibleReason == "retired" || s.IneligibleReason == "removed"
 	})
+	inv.Pools = slices.DeleteFunc(inv.Pools, func(p health.OutagePool) bool {
+		return p.Status == "removed" || p.Reason == "removed"
+	})
 	return inv
 }
 
 func outageInventoryWithDigests(inv health.OutageInventory) health.OutageInventory {
 	inv.Routes = slices.Clone(inv.Routes)
 	inv.Subscriptions = slices.Clone(inv.Subscriptions)
+	inv.Pools = slices.Clone(inv.Pools)
 	for i, route := range inv.Routes {
 		if route.CurrentCandidateDigest == "" {
 			inv.Routes[i].CurrentCandidateDigest = health.CandidateDigest([]store.ProvenanceRoute{route.ProvenanceRoute}, nil)
@@ -676,6 +760,11 @@ func outageInventoryWithDigests(inv health.OutageInventory) health.OutageInvento
 	for i, sub := range inv.Subscriptions {
 		if sub.CurrentCandidateDigest == "" {
 			inv.Subscriptions[i].CurrentCandidateDigest = health.CandidateDigest(nil, []store.ProvenanceSubscription{sub.ProvenanceSubscription})
+		}
+	}
+	for i, pool := range inv.Pools {
+		if pool.CurrentCandidateDigest == "" {
+			inv.Pools[i].CurrentCandidateDigest = health.CandidateDigestWithPools(nil, nil, []store.ProvenancePool{pool.ProvenancePool})
 		}
 	}
 	return inv
@@ -695,7 +784,7 @@ func ReconcileOutageInventoryStoreAt(ctx context.Context, s *Store, inv health.O
 		return err
 	}
 	defer tx.Rollback()
-	routes, subs, err := LoadOutageStatesTx(ctx, tx)
+	routes, subs, pools, err := LoadOutageStatesWithPoolsTx(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -706,17 +795,23 @@ func ReconcileOutageInventoryStoreAt(ctx context.Context, s *Store, inv health.O
 	if err != nil {
 		return err
 	}
+	poolsInvChanged, err := syncPoolInventoryTx(ctx, tx, inv.Pools, FormatTimestamp(capturedAt))
+	if err != nil {
+		return err
+	}
+	inventoryChanged = inventoryChanged || poolsInvChanged
 	inv = activeOutageInventory(inv)
-	verdict := health.ReconcileOutageInventory(inv, routes, subs)
-	eligibility := health.ReconcileOutageInventory(inv, nil, nil)
+	verdict := health.ReconcileOutageInventoryWithPools(inv, routes, subs, pools)
+	eligibility := health.ReconcileOutageInventoryWithPools(inv, nil, nil, nil)
 	partial, err := partialOutageSubscriptions(ctx, tx, inv, eligibility)
 	if err != nil {
 		return err
 	}
 	restoreOutageEligibility(verdict.Routes, eligibility.Routes, nil, nil)
 	restoreOutageEligibility(verdict.Subscriptions, eligibility.Subscriptions, subs, partial)
+	restoreOutageEligibility(verdict.Pools, eligibility.Pools, nil, nil)
 	bindCurrentOutageDigests(inv, verdict)
-	changed, err := persistOutageVerdicts(ctx, tx, routes, subs, verdict, 0)
+	changed, err := persistOutageVerdicts(ctx, tx, routes, subs, pools, verdict, 0)
 	if err != nil {
 		return err
 	}
@@ -742,6 +837,13 @@ func partialOutageSubscriptions(ctx context.Context, tx *sql.Tx, inv health.Outa
 	for _, route := range inv.Routes {
 		if eligibility.Routes[route.Name].State != "ineligible" {
 			for _, node := range route.EligibleCandidates {
+				eligibleNodes[node] = true
+			}
+		}
+	}
+	for _, pool := range inv.Pools {
+		if eligibility.Pools[pool.Name].State != "ineligible" {
+			for _, node := range pool.EligibleCandidates {
 				eligibleNodes[node] = true
 			}
 		}
@@ -807,15 +909,25 @@ func bindCurrentOutageDigests(inv health.OutageInventory, verdict health.RoundEv
 			verdict.Subscriptions[sub.RegistrationID] = state
 		}
 	}
+	for _, pool := range inv.Pools {
+		if state, exists := verdict.Pools[pool.Name]; exists {
+			state.CurrentCandidateDigest = pool.CurrentCandidateDigest
+			verdict.Pools[pool.Name] = state
+		}
+	}
 }
 
-func persistOutageVerdicts(ctx context.Context, tx *sql.Tx, routes, subs map[string]health.OutageTrackState, verdict health.RoundEvaluationOutput, probedRoundID int64) (bool, error) {
+func persistOutageVerdicts(ctx context.Context, tx *sql.Tx, routes, subs, pools map[string]health.OutageTrackState, verdict health.RoundEvaluationOutput, probedRoundID int64) (bool, error) {
 	routesChanged, err := persistOutageScopes(ctx, tx, "route", routes, verdict.Routes, probedRoundID)
 	if err != nil {
 		return false, err
 	}
 	subsChanged, err := persistOutageScopes(ctx, tx, "subscription", subs, verdict.Subscriptions, probedRoundID)
-	return routesChanged || subsChanged, err
+	if err != nil {
+		return false, err
+	}
+	poolsChanged, err := persistOutageScopes(ctx, tx, "pool", pools, verdict.Pools, probedRoundID)
+	return routesChanged || subsChanged || poolsChanged, err
 }
 
 func persistOutageScopes(ctx context.Context, tx *sql.Tx, kind string, previous, current map[string]health.OutageTrackState, probedRoundID int64) (bool, error) {
@@ -887,6 +999,8 @@ func applyOutageTransitions(ctx context.Context, tx *sql.Tx, sink IncidentSink, 
 		switch transition.Kind {
 		case health.OpenSubscriptionOutage, health.ResolveSubscriptionOutage, health.SupersedeSubscriptionOutage:
 			kind, eventType = "subscription", "subscription_outage"
+		case health.OpenPoolOutage, health.ResolvePoolOutage, health.SupersedePoolOutage:
+			kind, eventType = "pool", "pool_outage"
 		}
 		key := eventType + ":" + scope
 		source := fmt.Sprintf("outage_round:%d:%s", roundID, key)
@@ -902,7 +1016,8 @@ func applyOutageTransitions(ctx context.Context, tx *sql.Tx, sink IncidentSink, 
 			data["round_id"] = roundID
 		}
 		command := "hoopa health status --route " + scope
-		if kind == "subscription" {
+		switch kind {
+		case "subscription":
 			command = "hoopa health status"
 			for _, s := range inv.Subscriptions {
 				if s.RegistrationID == scope {
@@ -911,7 +1026,15 @@ func applyOutageTransitions(ctx context.Context, tx *sql.Tx, sink IncidentSink, 
 					break
 				}
 			}
-		} else {
+		case "pool":
+			command = "hoopa health status --pool " + scope
+			for _, p := range inv.Pools {
+				if p.Name == scope && p.Kind != "" {
+					data["pool_kind"] = p.Kind
+					break
+				}
+			}
+		default:
 			routeType, err := outageEventRouteType(ctx, tx, inv, scope)
 			if err != nil {
 				return 0, err
@@ -921,7 +1044,7 @@ func applyOutageTransitions(ctx context.Context, tx *sql.Tx, sink IncidentSink, 
 		var emitted bool
 		var err error
 		switch transition.Kind {
-		case health.OpenRouteOutage, health.OpenSubscriptionOutage:
+		case health.OpenRouteOutage, health.OpenSubscriptionOutage, health.OpenPoolOutage:
 			affected := []string{scope}
 			if kind == "subscription" {
 				affected = outageAffectedRoutes(inv, scope)
@@ -929,6 +1052,8 @@ func applyOutageTransitions(ctx context.Context, tx *sql.Tx, sink IncidentSink, 
 			summary := "All tested candidates failed against every verified target"
 			if data["route_type"] == "rule-routed" {
 				summary = "All tested proxied candidates failed against every verified target. Direct traffic may still operate."
+			} else if kind == "pool" {
+				summary = "All tested candidates in pool failed against every verified target."
 			}
 			var occID string
 			occID, emitted, err = sink.ObserveTx(ctx, tx, IncidentObservation{
@@ -939,12 +1064,12 @@ func applyOutageTransitions(ctx context.Context, tx *sql.Tx, sink IncidentSink, 
 			if kind == "subscription" {
 				openedSubscriptions[scope] = occID
 			}
-		case health.ResolveRouteOutage, health.ResolveSubscriptionOutage:
+		case health.ResolveRouteOutage, health.ResolveSubscriptionOutage, health.ResolvePoolOutage:
 			emitted, err = sink.ResolveTx(ctx, tx, IncidentResolution{
 				IncidentKey: key, SourceKey: source, ResolvedAt: now, Context: data,
 				Summary: "A fresh candidate probe succeeded", DiagnosticCommand: command,
 			})
-		case health.SupersedeRouteOutage, health.SupersedeSubscriptionOutage:
+		case health.SupersedeRouteOutage, health.SupersedeSubscriptionOutage, health.SupersedePoolOutage:
 			var supersededBy string
 			for _, regID := range transition.ExplainingRegistrationIDs {
 				supersededBy = openedSubscriptions[regID]

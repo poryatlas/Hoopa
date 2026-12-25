@@ -766,11 +766,13 @@ func readRetiredHealthIncidents(ctx context.Context, tx *sql.Tx) ([]incidentRef,
 var (
 	ErrHealthSubscriptionNotFound = errors.New("subscription not found")
 	ErrHealthRouteNotFound        = errors.New("route not found")
+	ErrHealthPoolNotFound         = errors.New("pool not found")
 )
 
 type HealthQueryOptions struct {
 	Subscription string
 	Route        string
+	Pool         string
 	Now          time.Time
 	Source       string
 	DaemonState  string
@@ -821,6 +823,7 @@ type HealthResponse struct {
 	Monitoring       HealthMonitoring     `json:"monitoring"`
 	Subscriptions    []HealthSubscription `json:"subscriptions"`
 	Routes           []health.RouteHealth `json:"routes"`
+	Pools            []health.PoolHealth  `json:"pools,omitempty"`
 	LastOutageRound  *OutageRoundRecord   `json:"-"`
 }
 
@@ -856,9 +859,14 @@ func QueryHealth(ctx context.Context, db *sql.DB, opts HealthQueryOptions) (Heal
 			return HealthResponse{}, err
 		}
 	}
+	if opts.Pool != "" {
+		if err := store.ValidateRouteName(opts.Pool); err != nil {
+			return HealthResponse{}, err
+		}
+	}
 	out := QueryHealthEmpty(opts)
 	if db == nil {
-		return out, checkHealthFilters(opts, 0, 0)
+		return out, checkHealthFilters(opts, 0, 0, 0)
 	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
@@ -887,7 +895,11 @@ func QueryHealth(ctx context.Context, db *sql.DB, opts HealthQueryOptions) (Heal
 	if err != nil {
 		return HealthResponse{}, err
 	}
-	if err := checkHealthFilters(opts, len(subs), len(routes)); err != nil {
+	pools, err := readHealthPools(ctx, tx, opts.Pool)
+	if err != nil {
+		return HealthResponse{}, err
+	}
+	if err := checkHealthFilters(opts, len(subs), len(routes), len(pools)); err != nil {
 		return HealthResponse{}, err
 	}
 	inputs := make([]health.SubscriptionHealthInput, 0, len(subs))
@@ -915,15 +927,24 @@ func QueryHealth(ctx context.Context, db *sql.DB, opts HealthQueryOptions) (Heal
 		})
 	}
 	out.Routes = summary.Routes
+	if len(pools) > 0 {
+		out.Pools = make([]health.PoolHealth, 0, len(pools))
+		for _, p := range pools {
+			out.Pools = append(out.Pools, health.ProjectPoolHealth(p))
+		}
+	}
 	return out, tx.Commit()
 }
 
-func checkHealthFilters(opts HealthQueryOptions, subs, routes int) error {
+func checkHealthFilters(opts HealthQueryOptions, subs, routes, pools int) error {
 	if opts.Subscription != "" && subs == 0 {
 		return ErrHealthSubscriptionNotFound
 	}
 	if opts.Route != "" && routes == 0 {
 		return ErrHealthRouteNotFound
+	}
+	if opts.Pool != "" && pools == 0 {
+		return ErrHealthPoolNotFound
 	}
 	return nil
 }
@@ -934,6 +955,14 @@ func queryHealthMetadata(ctx context.Context, tx *sql.Tx, out *HealthResponse, t
 	if err != nil {
 		return cfg, err
 	}
+	hasPoolInventory, err := hasTelemetryTable(ctx, tx, "pool_inventory_snapshot")
+	if err != nil {
+		return cfg, err
+	}
+	poolObservation := ""
+	if hasPoolInventory {
+		poolObservation = "\n\t\t\t\tUNION ALL SELECT MAX(updated_at) FROM pool_inventory_snapshot"
+	}
 	var seq uint64
 	var latest, published sql.NullString
 	err = tx.QueryRowContext(ctx, `
@@ -941,7 +970,7 @@ func queryHealthMetadata(ctx context.Context, tx *sql.Tx, out *HealthResponse, t
 			(SELECT MAX(observed_at) FROM (
 				SELECT updated_at AS observed_at FROM monitoring_config_snapshot
 				UNION ALL SELECT last_outage_round_at FROM monitoring_config_snapshot
-				UNION ALL SELECT MAX(updated_at) FROM route_inventory_snapshot
+				UNION ALL SELECT MAX(updated_at) FROM route_inventory_snapshot`+poolObservation+`
 				UNION ALL SELECT MAX(updated_at) FROM subscription_health_state
 				UNION ALL SELECT MAX(last_attempt_at) FROM subscription_health_state
 				UNION ALL SELECT MAX(last_valid_at) FROM subscription_health_state
@@ -1024,6 +1053,46 @@ func readHealthRoutes(ctx context.Context, tx *sql.Tx, filter string) ([]health.
 		}
 		// A settled ineligible outage state can carry a more precise reason
 		// (for example no eligible candidates) than route availability alone.
+		if row.Probe.State == "ineligible" && row.Status == "available" && (row.Reason == "" || row.Reason == "ok") {
+			row.Reason = row.Probe.Reason
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+func readHealthPools(ctx context.Context, tx *sql.Tx, filter string) ([]health.PoolHealthInput, error) {
+	hasTable, err := hasTelemetryTable(ctx, tx, "pool_inventory_snapshot")
+	if err != nil || !hasTable {
+		return nil, err
+	}
+	digests, err := outageDigestColumns(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT p.pool_name, p.pool_kind, p.status, p.reason,
+			`+digests+`COALESCE(o.availability_state, ''), COALESCE(o.reason, ''), COALESCE(o.consecutive_fail_rounds, 0), o.last_probe_at
+		FROM pool_inventory_snapshot AS p
+		LEFT JOIN outage_state AS o ON o.scope_kind = 'pool' AND o.scope_name = p.pool_name
+		WHERE ? = '' OR p.pool_name = ? ORDER BY p.pool_name
+	`, filter, filter)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []health.PoolHealthInput
+	for rows.Next() {
+		var row health.PoolHealthInput
+		var probe sql.NullString
+		if err := rows.Scan(&row.Name, &row.Kind, &row.Status, &row.Reason, &row.Probe.CandidateDigest, &row.Probe.CurrentCandidateDigest,
+			&row.Probe.State, &row.Probe.Reason, &row.Probe.ConsecutiveFailRounds, &probe); err != nil {
+			return nil, err
+		}
+		row.Probe.LastProbeAt, err = parseNullableHealthTime(probe)
+		if err != nil {
+			return nil, err
+		}
 		if row.Probe.State == "ineligible" && row.Status == "available" && (row.Reason == "" || row.Reason == "ok") {
 			row.Reason = row.Probe.Reason
 		}

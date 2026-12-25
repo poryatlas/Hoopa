@@ -45,6 +45,7 @@ func (a App) groupsCommand(inv Invocation, args []string) error {
 	var view struct {
 		Groups []struct {
 			Route           string  `json:"route"`
+			Kind            string  `json:"kind"`
 			AutoGroupName   string  `json:"auto_group_name"`
 			Strategy        string  `json:"strategy"`
 			Now             *string `json:"now"`
@@ -59,16 +60,36 @@ func (a App) groupsCommand(inv Invocation, args []string) error {
 	if err := json.Unmarshal(data, &view); err != nil {
 		return err
 	}
+	hasPools := false
+	for _, row := range view.Groups {
+		if row.Kind == "pool" {
+			hasPools = true
+			break
+		}
+	}
 	table := opsTable(inv.Stdout)
-	fmt.Fprintln(table, "ROUTE\tSTRATEGY\tLIVE\tDESIRED\tEFFECTIVE\tSYNCED\tFALLBACK")
+	if hasPools {
+		fmt.Fprintln(table, "GROUP\tKIND\tSTRATEGY\tLIVE\tDESIRED\tEFFECTIVE\tSYNCED\tFALLBACK")
+	} else {
+		fmt.Fprintln(table, "ROUTE\tSTRATEGY\tLIVE\tDESIRED\tEFFECTIVE\tSYNCED\tFALLBACK")
+	}
 	for _, row := range view.Groups {
 		strategy := row.Strategy
 		if strategy == "" {
 			strategy = "select"
 		}
 		live := formatLiveGroupCell(row.Now, row.AutoGroupName, row.ResolvedNode, row.ResolvedDelayMS)
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%t\t%t\n", opsCell(row.Route), opsCell(strategy), live, opsCell(row.DesiredNode),
-			opsCell(row.EffectiveNode), row.SelectionSynced, row.FallbackActive)
+		if hasPools {
+			kind := row.Kind
+			if kind == "" {
+				kind = "route"
+			}
+			fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%t\n", opsCell(row.Route), kind, opsCell(strategy), live, opsCell(row.DesiredNode),
+				opsCell(row.EffectiveNode), row.SelectionSynced, row.FallbackActive)
+		} else {
+			fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%t\t%t\n", opsCell(row.Route), opsCell(strategy), live, opsCell(row.DesiredNode),
+				opsCell(row.EffectiveNode), row.SelectionSynced, row.FallbackActive)
+		}
 	}
 	return table.Flush()
 }
@@ -78,11 +99,16 @@ func formatLiveGroupCell(now *string, autoGroup string, resolved *string, delayM
 		return "-"
 	}
 	if resolved == nil || *resolved == "" || *resolved == *now {
+		if pool, ok := strings.CutPrefix(*now, "hoopa-pool::"); ok {
+			return opsCell(pool)
+		}
 		return opsCell(*now)
 	}
 	prefix := opsCell(*now)
 	if autoGroup != "" && *now == autoGroup {
 		prefix = "auto"
+	} else if pool, ok := strings.CutPrefix(*now, "hoopa-pool::"); ok {
+		prefix = opsCell(pool)
 	}
 	text := prefix + " -> " + opsCell(*resolved)
 	if delayMS != nil {

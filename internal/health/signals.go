@@ -323,6 +323,49 @@ type RouteHealth struct {
 	NodeAvailability NodeAvailabilitySignal `json:"node_availability"`
 }
 
+type PoolHealthInput struct {
+	Name          string
+	Kind          string
+	Status        string
+	Reason        string
+	EmptyRejected bool
+	Probe         NodeAvailabilitySignal
+}
+
+type PoolHealth struct {
+	Name             string                 `json:"name"`
+	Kind             string                 `json:"kind"`
+	NodeAvailability NodeAvailabilitySignal `json:"node_availability"`
+}
+
+// ProjectPoolHealth projects one pool's node availability signal.
+func ProjectPoolHealth(p PoolHealthInput) PoolHealth {
+	return PoolHealth{
+		Name:             p.Name,
+		Kind:             p.Kind,
+		NodeAvailability: ProjectNodeAvailability(p.Probe, poolIneligibleReason(p.Status, p.Reason, p.EmptyRejected)),
+	}
+}
+
+func poolIneligibleReason(status, reason string, emptyRejected bool) string {
+	switch {
+	case status == "unpublished" || reason == "unpublished":
+		return "unpublished"
+	case reason == "apply_in_progress" || status == "changing":
+		return "changing"
+	case reason == "isolation_unverified" || status == "isolated":
+		return "isolated"
+	case reason != "" && reason != "ok":
+		return reason
+	case emptyRejected:
+		return "empty_rejected"
+	case status != "available":
+		return "unpublished"
+	default:
+		return ""
+	}
+}
+
 type HealthSummary struct {
 	Subscriptions []SubscriptionHealth `json:"subscriptions"`
 	Routes        []RouteHealth        `json:"routes"`

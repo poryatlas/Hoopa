@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -72,6 +73,12 @@ func Open(ctx context.Context, stateRoot *store.Root) (*Store, error) {
 	if err != nil {
 		_ = writerDB.Close()
 		return nil, err
+	}
+	if migrated, err := ensurePoolScopeKinds(ctx, writerDB); err != nil {
+		_ = writerDB.Close()
+		return nil, err
+	} else if migrated {
+		changed = true
 	}
 	tightenWALSidecarModes(stateRoot)
 
@@ -238,6 +245,133 @@ func initLiveDB(ctx context.Context, db *sql.DB) (bool, error) {
 		return false, err
 	}
 	return mutatedRows > 0, nil
+}
+
+// ensurePoolScopeKinds widens legacy outage_state/incidents/events CHECK
+// constraints to allow scope_kind='pool' without losing any historical rows.
+func ensurePoolScopeKinds(ctx context.Context, db *sql.DB) (bool, error) {
+	needs := func(table string) (bool, error) {
+		var ddl string
+		err := db.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&ddl)
+		if err != nil {
+			return false, err
+		}
+		return ddl != "" && !strings.Contains(ddl, "'pool'"), nil
+	}
+	needOutage, err := needs("outage_state")
+	if err != nil {
+		return false, err
+	}
+	needIncidents, err := needs("incidents")
+	if err != nil {
+		return false, err
+	}
+	needEvents, err := needs("events")
+	if err != nil {
+		return false, err
+	}
+	if !needOutage && !needIncidents && !needEvents {
+		return false, nil
+	}
+	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return false, err
+	}
+	defer func() { _, _ = db.ExecContext(ctx, `PRAGMA foreign_keys = ON`) }()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if needOutage {
+		for _, stmt := range []string{
+			`CREATE TABLE outage_state_v2 (
+				scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool')),
+				scope_name TEXT NOT NULL,
+				availability_state TEXT NOT NULL CHECK (availability_state IN ('healthy', 'degraded', 'outage', 'indeterminate', 'unknown', 'ineligible')),
+				reason TEXT NOT NULL DEFAULT '',
+				epoch_key TEXT NOT NULL DEFAULT '',
+				candidate_digest TEXT NOT NULL DEFAULT '',
+				current_candidate_digest TEXT NOT NULL DEFAULT '',
+				consecutive_fail_rounds INTEGER NOT NULL DEFAULT 0,
+				first_fail_round_at TEXT,
+				last_fail_round_at TEXT,
+				last_round_id INTEGER REFERENCES outage_rounds(round_id),
+				last_probe_at TEXT,
+				last_probed_state TEXT NOT NULL DEFAULT '',
+				last_probed_reason TEXT NOT NULL DEFAULT '',
+				PRIMARY KEY (scope_kind, scope_name)
+			)`,
+			`INSERT INTO outage_state_v2 SELECT scope_kind, scope_name, availability_state, reason, epoch_key, candidate_digest, current_candidate_digest, consecutive_fail_rounds, first_fail_round_at, last_fail_round_at, last_round_id, last_probe_at, last_probed_state, last_probed_reason FROM outage_state`,
+			`DROP TABLE outage_state`,
+			`ALTER TABLE outage_state_v2 RENAME TO outage_state`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return false, fmt.Errorf("migrate outage_state scope_kind: %w", err)
+			}
+		}
+	}
+	if needIncidents {
+		for _, stmt := range []string{
+			`CREATE TABLE incidents_v2 (
+				occurrence_id TEXT PRIMARY KEY,
+				incident_key TEXT NOT NULL,
+				event_type TEXT NOT NULL,
+				severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
+				scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool', 'core')),
+				scope_name TEXT NOT NULL,
+				affected_routes_json TEXT NOT NULL,
+				state TEXT NOT NULL CHECK (state IN ('open', 'resolved', 'superseded', 'completed')),
+				superseded_by_occurrence_id TEXT,
+				occurrence_count INTEGER NOT NULL DEFAULT 1,
+				last_source_key TEXT NOT NULL,
+				first_seen_at TEXT NOT NULL,
+				last_seen_at TEXT NOT NULL,
+				resolved_at TEXT
+			)`,
+			`INSERT INTO incidents_v2 SELECT occurrence_id, incident_key, event_type, severity, scope_kind, scope_name, affected_routes_json, state, superseded_by_occurrence_id, occurrence_count, last_source_key, first_seen_at, last_seen_at, resolved_at FROM incidents`,
+			`DROP TABLE incidents`,
+			`ALTER TABLE incidents_v2 RENAME TO incidents`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_open ON incidents(incident_key) WHERE state = 'open'`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return false, fmt.Errorf("migrate incidents scope_kind: %w", err)
+			}
+		}
+	}
+	if needEvents {
+		for _, stmt := range []string{
+			`CREATE TABLE events_v2 (
+				event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+				event_id TEXT NOT NULL UNIQUE,
+				source_key TEXT NOT NULL UNIQUE,
+				occurrence_id TEXT REFERENCES incidents(occurrence_id),
+				transition TEXT NOT NULL CHECK (transition IN ('opened', 'escalated', 'recovered', 'superseded', 'completed', 'test')),
+				event_type TEXT NOT NULL,
+				severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
+				scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool', 'core')),
+				scope_name TEXT NOT NULL,
+				summary TEXT NOT NULL,
+				context_json TEXT NOT NULL,
+				diagnostic_command TEXT NOT NULL,
+				doctor_command TEXT NOT NULL,
+				created_at TEXT NOT NULL
+			)`,
+			`INSERT INTO events_v2 SELECT event_seq, event_id, source_key, occurrence_id, transition, event_type, severity, scope_kind, scope_name, summary, context_json, diagnostic_command, doctor_command, created_at FROM events`,
+			`DROP TABLE events`,
+			`ALTER TABLE events_v2 RENAME TO events`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_events_occ_transition ON events(occurrence_id, transition) WHERE occurrence_id IS NOT NULL AND transition IN ('opened', 'recovered', 'superseded')`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return false, fmt.Errorf("migrate events scope_kind: %w", err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func validateStoredIntervals(ctx context.Context, tx *sql.Tx) error {

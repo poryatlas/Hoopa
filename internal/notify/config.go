@@ -431,7 +431,7 @@ func hasUniqueJSONMembers(decoder *json.Decoder) bool {
 func isOperationalEvent(event string) bool {
 	switch event {
 	case "sub_refresh_failed", "apply_rolled_back", "expiry_warning", "expiry_critical", "expired",
-		"quota_warning", "quota_critical", "quota_exhausted", "route_outage", "subscription_outage":
+		"quota_warning", "quota_critical", "quota_exhausted", "route_outage", "subscription_outage", "pool_outage":
 		return true
 	default:
 		return false

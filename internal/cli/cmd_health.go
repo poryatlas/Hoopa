@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	healthStatusSynopsis = "hoopa health [status] [--sub <name>] [--route <name>] [--offline] [--json]"
+	healthStatusSynopsis = "hoopa health [status] [--sub <name>] [--route <name>] [--pool <name>] [--offline] [--json]"
 	healthCheckSynopsis  = "hoopa health check [--sub <name> | --all] [--outage] [--json]"
 )
 
@@ -40,6 +40,7 @@ func (a App) healthStatus(inv Invocation, args []string) error {
 	flags := commandFlags("health status")
 	name := flags.String("sub", "", "filter by subscription")
 	routeName := flags.String("route", "", "filter by route")
+	poolName := flags.String("pool", "", "filter by pool")
 	offline := flags.Bool("offline", false, "read the offline snapshot")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return commandUsage("Invalid health status arguments", healthStatusSynopsis)
@@ -50,14 +51,20 @@ func (a App) healthStatus(inv Invocation, args []string) error {
 	if flagPresent(flags, "route") && store.ValidateRouteName(*routeName) != nil {
 		return commandUsage("Invalid route name", healthStatusSynopsis)
 	}
+	if flagPresent(flags, "pool") && store.ValidateRouteName(*poolName) != nil {
+		return commandUsage("Invalid pool name", healthStatusSynopsis)
+	}
 
-	opts := meter.HealthQueryOptions{Subscription: *name, Route: *routeName, Source: "offline_snapshot", DaemonState: "unknown"}
+	opts := meter.HealthQueryOptions{Subscription: *name, Route: *routeName, Pool: *poolName, Source: "offline_snapshot", DaemonState: "unknown"}
 	query := url.Values{}
 	if opts.Subscription != "" {
 		query.Set("subscription", opts.Subscription)
 	}
 	if opts.Route != "" {
 		query.Set("route", opts.Route)
+	}
+	if opts.Pool != "" {
+		query.Set("pool", opts.Pool)
 	}
 	ctx, cancel := commandContext(15 * time.Second)
 	defer cancel()
@@ -103,6 +110,8 @@ func readOfflineHealth(ctx context.Context, paths store.Paths, opts meter.Health
 		return nil, quotaSubscriptionNotFound()
 	case errors.Is(err, meter.ErrHealthRouteNotFound):
 		return nil, store.ControlError("not_found", "Route not found", map[string]any{"reason": "route_not_found"})
+	case errors.Is(err, meter.ErrHealthPoolNotFound):
+		return nil, store.ControlError("not_found", "Pool not found", map[string]any{"reason": "pool_not_found"})
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return nil, err
 	case err != nil:
@@ -142,6 +151,15 @@ func printHealthStatus(w io.Writer, status meter.HealthResponse) error {
 		for _, item := range status.Routes {
 			nodes := item.NodeAvailability
 			fmt.Fprintf(table, "%s\t%s\t%s (%s)\n", opsCell(item.Name), item.Type, nodes.State, opsCell(nodes.Reason))
+		}
+		_ = table.Flush()
+	}
+	if len(status.Pools) > 0 {
+		table := opsTable(&out)
+		fmt.Fprintln(table, "POOL\tKIND\tLIVE NODE AVAILABILITY")
+		for _, item := range status.Pools {
+			nodes := item.NodeAvailability
+			fmt.Fprintf(table, "%s\t%s\t%s (%s)\n", opsCell(item.Name), item.Kind, nodes.State, opsCell(nodes.Reason))
 		}
 		_ = table.Flush()
 	}
