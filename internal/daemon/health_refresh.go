@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/meter"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/policy"
@@ -121,12 +122,12 @@ func (s *Server) runScheduledGFWListRefresh(ctx context.Context) (gfwlistRefresh
 	if !routing.GFWList.Enabled || !refresh.Enabled || !refresh.AutoApply {
 		return outcome, nil
 	}
-	applied, err := s.autoApplyGFWList(ctx)
+	applied, err := s.autoApplyManaged(ctx)
 	outcome.Applied = applied
 	return outcome, err
 }
 
-func (s *Server) autoApplyGFWList(ctx context.Context) (bool, error) {
+func (s *Server) autoApplyManaged(ctx context.Context) (bool, error) {
 	applied := false
 	var applyErr error
 	s.mutationResponse(ctx, func(ctx context.Context) (any, error) {
@@ -142,6 +143,108 @@ func (s *Server) autoApplyGFWList(ctx context.Context) (bool, error) {
 		return result, nil
 	})
 	return applied, applyErr
+}
+
+// geodataRefreshLoop runs opt-in periodic GeoData cache refreshes when
+// core.geodata_sources.refresh.enabled is true and at least one GeoData URL
+// is configured. Failures preserve the last valid cache; auto_apply triggers
+// an atomic apply (with LKG rollback) only when a downloaded file digest changes.
+func (s *Server) geodataRefreshLoop() {
+	defer s.telemetryWG.Done()
+	ctx := s.telemetryCtx
+	if s.shutdown.preflightCtx != nil {
+		preflight, cancel := s.shutdown.preflight(ctx)
+		defer cancel()
+		ctx = preflight
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var lastRefresh time.Time
+	for ctx.Err() == nil {
+		readCtx, cancel := context.WithTimeout(ctx, telemetryBarrierTimeout)
+		cfg, err := s.loadEffectiveConfigReadOnly(readCtx)
+		cancel()
+		sources := cfg.Core.GeoDataSources
+		refresh := sources.EffectiveRefresh()
+		switch {
+		case err != nil:
+		case !refresh.Enabled || !sources.HasRefreshSource():
+			lastRefresh = time.Time{}
+		case lastRefresh.IsZero() || time.Since(lastRefresh) >= time.Duration(refresh.IntervalSec)*time.Second:
+			if _, err := s.runScheduledGeoDataRefresh(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("hoopa: scheduled geodata refresh: %s", s.redactHealthError(err.Error()))
+			}
+			lastRefresh = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+type geodataRefreshOutcome struct {
+	Changed bool
+	Applied bool
+}
+
+func (s *Server) cachedGeoDataDigests() map[string]string {
+	digests := make(map[string]string, 2)
+	cache, err := store.OpenRoot(s.paths.CacheDir, false)
+	if err != nil {
+		return digests
+	}
+	defer cache.Close()
+	for _, name := range []string{core.GeoIPFile, core.GeoSiteFile} {
+		if data, _, err := core.ReadGeoData(cache, "", name); err == nil {
+			digests[name] = store.SHA256Hex(data)
+		}
+	}
+	return digests
+}
+
+func (s *Server) runScheduledGeoDataRefresh(ctx context.Context) (geodataRefreshOutcome, error) {
+	readCtx, cancel := context.WithTimeout(ctx, telemetryBarrierTimeout)
+	cfg, err := s.loadEffectiveConfigReadOnly(readCtx)
+	cancel()
+	if err != nil {
+		return geodataRefreshOutcome{}, err
+	}
+	sources := cfg.Core.GeoDataSources
+	refresh := sources.EffectiveRefresh()
+	if !refresh.Enabled || !sources.HasRefreshSource() {
+		return geodataRefreshOutcome{}, nil
+	}
+	before := s.cachedGeoDataDigests()
+	downloaded, err := core.DownloadGeoData(ctx, s.paths, s.explicitFetcher(), sources, store.FetchConfig{})
+	if err != nil {
+		return geodataRefreshOutcome{}, err
+	}
+	changed := false
+	for _, f := range downloaded {
+		if f.SHA256 != "" && before[f.Name] != f.SHA256 {
+			changed = true
+			break
+		}
+	}
+	outcome := geodataRefreshOutcome{Changed: changed}
+	if !changed {
+		return outcome, nil
+	}
+	readCtx, cancel = context.WithTimeout(ctx, telemetryBarrierTimeout)
+	cfg, err = s.loadEffectiveConfigReadOnly(readCtx)
+	cancel()
+	if err != nil {
+		return outcome, err
+	}
+	refresh = cfg.Core.GeoDataSources.EffectiveRefresh()
+	if !refresh.Enabled || !refresh.AutoApply {
+		return outcome, nil
+	}
+	applied, err := s.autoApplyManaged(ctx)
+	outcome.Applied = applied
+	return outcome, err
 }
 
 // healthRefreshLoop admits a refresh batch only with a fresh, enabled config.

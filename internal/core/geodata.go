@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -18,15 +19,48 @@ const (
 	GeoIPFile         = "geoip.metadb"
 	GeoSiteFile       = "geosite.dat"
 	geoDataDir        = "geodata"
+	geoDataMetaFile   = "meta.json"
 	geoDataFetchLimit = 128 << 20
 )
 
 type GeoDataStatus struct {
-	Name    string `json:"name"`
-	Path    string `json:"path"`
-	Present bool   `json:"present"`
-	Valid   bool   `json:"valid"`
-	Error   string `json:"error,omitempty"`
+	Name      string     `json:"name"`
+	Path      string     `json:"path"`
+	Present   bool       `json:"present"`
+	Valid     bool       `json:"valid"`
+	SHA256    string     `json:"sha256,omitempty"`
+	FetchedAt *time.Time `json:"fetched_at,omitempty"`
+	Error     string     `json:"error,omitempty"`
+}
+
+type geoDataMeta struct {
+	Files map[string]geoDataFileMeta `json:"files"`
+}
+
+type geoDataFileMeta struct {
+	SHA256    string    `json:"sha256"`
+	FetchedAt time.Time `json:"fetched_at"`
+}
+
+type GeoDataRefreshUpdate struct {
+	Enabled       *bool
+	IntervalSec   *int
+	AutoApply     *bool
+	SetGeoIPURL   bool
+	GeoIPURL      string
+	SetGeoSiteURL bool
+	GeoSiteURL    string
+	SetFetch      bool
+	Fetch         store.FetchConfig
+}
+
+type GeoDataRefreshView struct {
+	Enabled     bool              `json:"enabled"`
+	IntervalSec int               `json:"interval_sec"`
+	AutoApply   bool              `json:"auto_apply"`
+	GeoIPURL    string            `json:"geoip_url,omitempty"`
+	GeoSiteURL  string            `json:"geosite_url,omitempty"`
+	Fetch       store.FetchConfig `json:"fetch"`
 }
 
 type geoDataDownload struct {
@@ -70,6 +104,7 @@ func CheckGeoData(paths store.Paths) ([]GeoDataStatus, error) {
 	if cache != nil {
 		defer cache.Close()
 	}
+	meta := readGeoDataMeta(cache)
 	var invalid []error
 	files := make([]GeoDataStatus, 0, 2)
 	for _, name := range []string{GeoIPFile, GeoSiteFile} {
@@ -83,6 +118,15 @@ func CheckGeoData(paths store.Paths) ([]GeoDataStatus, error) {
 			err = ValidateGeoData(name, data, nil)
 		}
 		status.Valid = err == nil
+		if status.Valid {
+			status.SHA256 = store.SHA256Hex(data)
+			if fromCache {
+				if entry, ok := meta.Files[name]; ok && entry.SHA256 == status.SHA256 && !entry.FetchedAt.IsZero() {
+					ts := entry.FetchedAt
+					status.FetchedAt = &ts
+				}
+			}
+		}
 		if err != nil {
 			status.Error = store.Redact(err.Error())
 			invalid = append(invalid, fmt.Errorf("%s: %s", name, status.Error))
@@ -93,6 +137,85 @@ func CheckGeoData(paths store.Paths) ([]GeoDataStatus, error) {
 		return files, errors.Join(append([]error{store.ErrValidation}, invalid...)...)
 	}
 	return files, nil
+}
+
+func readGeoDataMeta(cache *store.Root) geoDataMeta {
+	if cache == nil {
+		return geoDataMeta{}
+	}
+	var meta geoDataMeta
+	if err := cache.ReadJSON(filepath.Join(geoDataDir, geoDataMetaFile), &meta); err != nil || meta.Files == nil {
+		return geoDataMeta{}
+	}
+	return meta
+}
+
+func GetGeoDataRefresh(paths store.Paths) (GeoDataRefreshView, error) {
+	lock, err := paths.LockConfig(false)
+	if err != nil {
+		return GeoDataRefreshView{}, err
+	}
+	defer lock.Close()
+	cfg, err := lock.LoadConfig()
+	if err != nil {
+		return GeoDataRefreshView{}, err
+	}
+	return geoDataRefreshView(cfg.Core.GeoDataSources), nil
+}
+
+func SetGeoDataRefresh(paths store.Paths, update GeoDataRefreshUpdate) (GeoDataRefreshView, error) {
+	lock, err := paths.LockConfig(true)
+	if err != nil {
+		return GeoDataRefreshView{}, err
+	}
+	defer lock.Close()
+	cfg, err := lock.LoadConfig()
+	if err != nil {
+		return GeoDataRefreshView{}, err
+	}
+	sources := &cfg.Core.GeoDataSources
+	if update.SetGeoIPURL {
+		sources.GeoIPURL = update.GeoIPURL
+	}
+	if update.SetGeoSiteURL {
+		sources.GeoSiteURL = update.GeoSiteURL
+	}
+	if update.SetFetch {
+		sources.Fetch = update.Fetch
+	}
+	if update.Enabled != nil || update.IntervalSec != nil || update.AutoApply != nil {
+		if sources.Refresh == nil {
+			sources.Refresh = &store.GeoDataRefreshConfig{}
+		}
+		if update.Enabled != nil {
+			v := *update.Enabled
+			sources.Refresh.Enabled = &v
+		}
+		if update.IntervalSec != nil {
+			v := *update.IntervalSec
+			sources.Refresh.IntervalSec = &v
+		}
+		if update.AutoApply != nil {
+			v := *update.AutoApply
+			sources.Refresh.AutoApply = &v
+		}
+	}
+	if err := store.WriteConfig(lock.Root(), cfg); err != nil {
+		return GeoDataRefreshView{}, err
+	}
+	return geoDataRefreshView(cfg.Core.GeoDataSources), nil
+}
+
+func geoDataRefreshView(sources store.GeoDataSources) GeoDataRefreshView {
+	eff := sources.EffectiveRefresh()
+	return GeoDataRefreshView{
+		Enabled:     eff.Enabled,
+		IntervalSec: eff.IntervalSec,
+		AutoApply:   eff.AutoApply,
+		GeoIPURL:    store.RedactPrivateURLs(sources.GeoIPURL),
+		GeoSiteURL:  store.RedactPrivateURLs(sources.GeoSiteURL),
+		Fetch:       sources.Fetch,
+	}
 }
 
 // DownloadGeoData fetches and validates every configured source before
@@ -174,11 +297,23 @@ func DownloadGeoData(ctx context.Context, paths store.Paths, fetcher route.Fetch
 	if err := replaceGeoData(dir, fd, downloads, unix.Renameat); err != nil {
 		return nil, err
 	}
+	now := time.Now().UTC()
+	meta := readGeoDataMeta(cache)
+	if meta.Files == nil {
+		meta.Files = make(map[string]geoDataFileMeta, len(downloads))
+	}
 	files := make([]GeoDataStatus, 0, len(downloads))
 	for _, entry := range downloads {
+		digest := store.SHA256Hex(entry.data)
+		meta.Files[entry.name] = geoDataFileMeta{SHA256: digest, FetchedAt: now}
+		ts := now
 		files = append(files, GeoDataStatus{
-			Name: entry.name, Path: filepath.Join(paths.CacheDir, geoDataDir, entry.name), Present: true, Valid: true,
+			Name: entry.name, Path: filepath.Join(paths.CacheDir, geoDataDir, entry.name),
+			Present: true, Valid: true, SHA256: digest, FetchedAt: &ts,
 		})
+	}
+	if err := dir.WriteJSONAtomic(geoDataMetaFile, meta); err != nil {
+		return files, fmt.Errorf("GeoData updated but metadata write failed: %w", err)
 	}
 	return files, nil
 }

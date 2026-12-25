@@ -223,9 +223,47 @@ type CoreConfig struct {
 }
 
 type GeoDataSources struct {
-	GeoIPURL   string      `yaml:"geoip_url"`
-	GeoSiteURL string      `yaml:"geosite_url"`
-	Fetch      FetchConfig `yaml:"fetch"`
+	GeoIPURL   string                `yaml:"geoip_url"`
+	GeoSiteURL string                `yaml:"geosite_url"`
+	Fetch      FetchConfig           `yaml:"fetch"`
+	Refresh    *GeoDataRefreshConfig `yaml:"refresh,omitempty"`
+}
+
+type GeoDataRefreshConfig struct {
+	Enabled     *bool `yaml:"enabled,omitempty" json:"enabled"`
+	IntervalSec *int  `yaml:"interval_sec,omitempty" json:"interval_sec"`
+	AutoApply   *bool `yaml:"auto_apply,omitempty" json:"auto_apply"`
+}
+
+type EffectiveGeoDataRefreshConfig struct {
+	Enabled     bool `json:"enabled"`
+	IntervalSec int  `json:"interval_sec"`
+	AutoApply   bool `json:"auto_apply"`
+}
+
+func (s GeoDataSources) EffectiveRefresh() EffectiveGeoDataRefreshConfig {
+	eff := EffectiveGeoDataRefreshConfig{
+		Enabled:     false,
+		IntervalSec: 604800,
+		AutoApply:   false,
+	}
+	if s.Refresh == nil {
+		return eff
+	}
+	if s.Refresh.Enabled != nil {
+		eff.Enabled = *s.Refresh.Enabled
+	}
+	if s.Refresh.IntervalSec != nil {
+		eff.IntervalSec = *s.Refresh.IntervalSec
+	}
+	if s.Refresh.AutoApply != nil {
+		eff.AutoApply = *s.Refresh.AutoApply
+	}
+	return eff
+}
+
+func (s GeoDataSources) HasRefreshSource() bool {
+	return s.GeoIPURL != "" || s.GeoSiteURL != ""
 }
 
 type FetchConfig struct {
@@ -345,6 +383,9 @@ func (c Config) ValidateWithDaemonListen(daemonOverride string) error {
 	if err := c.Core.GeoDataSources.Fetch.Validate(); err != nil {
 		return err
 	}
+	if refresh := c.Core.GeoDataSources.EffectiveRefresh(); refresh.IntervalSec < 300 || refresh.IntervalSec > 2592000 {
+		return invalidf("core.geodata_sources.refresh.interval_sec must be between 300 and 2592000")
+	}
 	if err := ValidateProbeURL(c.Probe.URL); err != nil {
 		return err
 	}
@@ -374,8 +415,8 @@ func (c Config) validateV2() error {
 	if m.RetentionDailyDays < 62 {
 		return invalidf("metering.retention_daily_days must be at least 62")
 	}
-	if m.RetentionHourlyDays < 1 || m.RetentionHourlyDays > 30 {
-		return invalidf("metering.retention_hourly_days must be between 1 and 30")
+	if m.RetentionHourlyDays < 1 || m.RetentionHourlyDays > 93 {
+		return invalidf("metering.retention_hourly_days must be between 1 and 93")
 	}
 	if m.RetentionEventsDays < 7 || m.RetentionEventsDays > 365 {
 		return invalidf("metering.retention_events_days must be between 7 and 365")

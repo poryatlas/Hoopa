@@ -83,11 +83,12 @@ func (s *Server) startTelemetry(ctx context.Context) error {
 	if publishInterval <= 0 {
 		publishInterval = 5 * time.Second
 	}
-	s.telemetryWG.Add(6)
+	s.telemetryWG.Add(7)
 	go s.roPublishLoop(publishInterval)
 	go s.telemetryLoop(cfg.EffectiveMetering().Enabled)
 	go s.healthRefreshLoop()
 	go s.gfwlistRefreshLoop()
+	go s.geodataRefreshLoop()
 	go s.outageLoop()
 	go s.notifyEnqueueLoop()
 	return nil
