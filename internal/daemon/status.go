@@ -174,6 +174,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	result["core"] = coreInfo
+	if s.gate != nil {
+		if tsSummary := s.gate.StatusSummary(r.Context()); tsSummary != nil {
+			result["tailscale"] = tsSummary
+		}
+	}
 	writeSuccess(w, result)
 }
 

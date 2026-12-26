@@ -256,10 +256,37 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 	if active != nil {
 		publicationID = fmt.Sprintf("%d:%s:%s", pub.seq, active.ActiveSnapshotID, active.ActiveProvenanceID)
 	}
+	privateTS := make(map[string]bool)
+	if active != nil && active.ActiveSnapshotID != "" && s.state != nil {
+		if bundle, readErr := store.ReadSnapshot(s.state, active.ActiveSnapshotID); readErr == nil {
+			for _, ob := range bundle.Manifest.TailscaleOutbounds {
+				if !ob.PublicProbeEligible {
+					privateTS[ob.ProxyName] = true
+				}
+			}
+		}
+	}
+	filterPublicCandidates := func(cands []string) ([]string, string) {
+		if len(privateTS) == 0 || len(cands) == 0 {
+			return cands, ""
+		}
+		public := make([]string, 0, len(cands))
+		for _, c := range cands {
+			if !privateTS[c] {
+				public = append(public, c)
+			}
+		}
+		if len(public) == 0 {
+			return nil, "private_tailscale_outbound"
+		}
+		return public, ""
+	}
 	for _, entry := range entries {
 		r := routes[entry.RouteName]
 		r.Name, r.Type = entry.RouteName, entry.RouteType
 		coreStopped = coreStopped || entry.Reason == "core_stopped"
+		ineligibleReason := ""
+		r.EligibleCandidates, ineligibleReason = filterPublicCandidates(r.EligibleCandidates)
 		if active != nil {
 			if _, published := active.Routes[entry.RouteName]; published {
 				for _, node := range r.EligibleCandidates {
@@ -269,6 +296,7 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 		}
 		inv.Routes = append(inv.Routes, health.OutageRoute{
 			ProvenanceRoute: r, Status: entry.Status, Reason: entry.Reason,
+			IneligibleReason:       ineligibleReason,
 			CurrentCandidateDigest: outageCandidateDigest(publicationID, r.EligibleCandidates),
 		})
 	}
@@ -306,8 +334,16 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 				backedNodes[node] = true
 			}
 		}
+		ineligibleReason := ""
+		p.EligibleCandidates, ineligibleReason = filterPublicCandidates(p.EligibleCandidates)
+		if status == "available" && ineligibleReason == "" {
+			for _, node := range p.EligibleCandidates {
+				backedNodes[node] = true
+			}
+		}
 		inv.Pools = append(inv.Pools, health.OutagePool{
 			ProvenancePool: p, Status: status, Reason: reason,
+			IneligibleReason:       ineligibleReason,
 			CurrentCandidateDigest: outageCandidateDigest(publicationID, p.EligibleCandidates),
 		})
 	}

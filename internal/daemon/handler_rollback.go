@@ -221,6 +221,13 @@ func (s *Server) rollback(ctx context.Context) (applyResult, error) {
 			return zero, info
 		}
 	}
+	if err == nil {
+		release, fenceErr := s.fenceGateBeforeBind(ctx, nil, target.bundle.Manifest, 0, nil, false)
+		if fenceErr != nil {
+			return zero, fenceErr
+		}
+		defer release()
+	}
 	tx, err := s.beginRollback(ctx, work, lkgID, &target)
 	if err != nil {
 		return zero, err

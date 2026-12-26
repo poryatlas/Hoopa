@@ -52,6 +52,20 @@ func TestMain(m *testing.M) {
 			os.Exit(0)
 		case "_us6-control":
 			os.Exit(us6RunControlHelper(os.Args[2:]))
+		case "_gate-daemon-fixture":
+			if err := runGateDaemonTestProcess(os.Args[2], os.Args[3]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			os.Exit(0)
+		case "-t":
+			if len(os.Args) == 6 && os.Args[2] == "-d" && os.Args[3] == "/proc/self/fd/3" && os.Args[4] == "-f" && os.Args[5] == "/proc/self/fd/4" {
+				if _, err := os.ReadFile(os.Args[5]); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+				os.Exit(0)
+			}
 		case "-d":
 			if len(os.Args) == 5 && os.Args[2] == "/proc/self/fd/3" && os.Args[3] == "-f" && os.Args[4] == "/proc/self/fd/4" {
 				fmt.Fprintln(os.Stderr, runContractController(os.Args[4]))

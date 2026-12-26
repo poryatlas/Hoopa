@@ -140,7 +140,7 @@ func (s *Server) autoApplyManaged(ctx context.Context) (bool, error) {
 		result, err := s.apply(ctx)
 		if err != nil {
 			applyErr = err
-			return nil, err
+			return result, err
 		}
 		applied = true
 		return result, nil

@@ -422,6 +422,12 @@ func (pin meteringPublication) attributeConnection(ctx context.Context, c core.V
 		return out
 	}
 	for _, node := range c.Chains {
+		// The compiler reserves these unnamespaced proxy names for declared
+		// local outbounds. Their usage belongs to the route and pool.
+		if isTailscaleNode(node) {
+			out.TrafficClass, out.NodeName = "proxied", node
+			break
+		}
 		if sub := pin.nodes[node]; sub.registrationID != "" {
 			out.TrafficClass, out.NodeName = "proxied", node
 			out.SubscriptionName, out.RegistrationID = sub.name, sub.registrationID
@@ -429,6 +435,10 @@ func (pin meteringPublication) attributeConnection(ctx context.Context, c core.V
 		}
 	}
 	return out
+}
+
+func isTailscaleNode(name string) bool {
+	return strings.HasPrefix(name, "hoopa-ts-") && store.ValidateTailscaleProxyName(name) == nil
 }
 
 func extractExplicitPool(chains []string) string {

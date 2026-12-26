@@ -1809,6 +1809,7 @@ func us5ConnectionWireFormats(t *testing.T) {
 		}
 	}
 	us1Must(t, s.state.WriteJSONAtomic(store.RuntimeStateFile, s.current))
+	s.publishMemory(s.current)
 	request := func(method, path string) *httptest.ResponseRecorder {
 		return us5InProcessRequest(s, context.Background(), method, path, "")
 	}

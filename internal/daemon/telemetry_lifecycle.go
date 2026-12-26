@@ -116,21 +116,27 @@ func (s *Server) stopTelemetry() error {
 	defer cancel()
 
 	s.drainPendingSettlementHandoffs(finalCtx)
-	cfg, err := s.loadEffectiveConfigReadOnly(finalCtx)
+	configCtx, cancelConfig := context.WithTimeout(finalCtx, 350*time.Millisecond)
+	cfg, err := s.loadEffectiveConfigReadOnly(configCtx)
+	cancelConfig()
 	if err != nil {
 		log.Printf("hoopa: final monitoring config read warning: %s", s.redactHealthError(err.Error()))
 		cfg = store.DefaultConfig()
 	}
 	// Journal ingest prefers the committed thresholds in SQLite. The
 	// defaults let shutdown drain journals even if config.yaml is invalid.
-	if _, importErr := s.importPendingJournalsWithConfig(finalCtx, cfg.EffectiveHealth().Refresh); importErr != nil {
+	journalCtx, cancelJournal := context.WithTimeout(finalCtx, 350*time.Millisecond)
+	if _, importErr := s.importPendingJournalsWithConfig(journalCtx, cfg.EffectiveHealth().Refresh); importErr != nil {
 		log.Printf("hoopa: final subscription journal import warning: %s", s.redactHealthError(importErr.Error()))
 	}
+	cancelJournal()
 	if err == nil {
 		_ = s.telemetry.SyncMonitoringConfig(finalCtx, cfg, time.Now().UTC())
 	}
-	_ = s.syncRouteInventoryBarrier(finalCtx)
-	s.reconcileOutageInventoryBestEffort(finalCtx)
+	inventoryCtx, cancelInventory := context.WithTimeout(finalCtx, 350*time.Millisecond)
+	_ = s.syncRouteInventoryBarrier(inventoryCtx)
+	s.reconcileOutageInventoryBestEffort(inventoryCtx)
+	cancelInventory()
 	if s.telemetry.IsDirty() || !s.telemetry.HasPublishedSnapshot() {
 		if err := s.telemetry.PublishReadOnlySnapshot(finalCtx, meter.PublishOptions{
 			Now:         time.Now().UTC(),

@@ -94,7 +94,8 @@ func (s *Server) hotCompatible(work *activation, manifest store.RuntimeSnapshot)
 	if work.runtime == nil || work.ambiguousMutation || work.logSinkUnverified || work.runtime.LoadedGeoDataDigests == nil ||
 		work.runtime.ControllerListen != manifest.ControllerListen ||
 		!maps.Equal(work.runtime.LoadedGeoDataDigests, manifest.GeoDataDigests) ||
-		!maps.Equal(work.runtime.LoadedRuleSetDigests, manifest.RuleSetDigests) {
+		!maps.Equal(work.runtime.LoadedRuleSetDigests, manifest.RuleSetDigests) ||
+		!maps.Equal(work.runtime.LoadedTailscaleOutbounds, core.MihomoNativeTailscaleDigests(manifest.TailscaleOutbounds)) {
 		return false, nil
 	}
 	taint, err := s.taintedGroups(work.runtime)
@@ -114,10 +115,34 @@ func (s *Server) reload(ctx context.Context, txID string, work *activation, snap
 		return err
 	}
 	defer client.CloseIdleConnections()
+	var endpoint *store.UserspaceSOCKSEndpoint
 	if snapshotID != "" {
+		bundle, err := s.managedBundle(snapshotID)
+		if err != nil {
+			return err
+		}
+		if store.SHA256Hex(payload) != bundle.Manifest.MihomoConfigSHA256 {
+			return store.ErrSnapshotCorrupt
+		}
+		if len(work.runtime.LoadedTailscaleOutbounds) > 0 {
+			if !maps.Equal(work.runtime.LoadedTailscaleOutbounds, core.MihomoNativeTailscaleDigests(bundle.Manifest.TailscaleOutbounds)) {
+				return errors.New("snapshot does not match the live Mihomo Tailscale definitions")
+			}
+			// Matching fingerprints establish that the live log sink received
+			// these exact keys at startup. Update it for the rest of the config.
+			payload, _, err = core.InjectTailscaleAuthKeys(payload, bundle.Manifest.TailscaleOutbounds)
+			if err != nil {
+				return err
+			}
+		}
 		if err := core.UpdateLogRedactions(ctx, s.state, work.runtime, snapshotID); err != nil {
 			work.logSinkUnverified = true
 			return fmt.Errorf("could not confirm Mihomo log redactions: %w", err)
+		}
+		endpoint = s.mihomoSOCKS(bundle.Manifest)
+		payload, err = core.BindUserspaceSOCKS(payload, bundle.Manifest, endpoint)
+		if err != nil {
+			return err
 		}
 	}
 	rpc, cancel := context.WithTimeout(ctx, activationWait)
@@ -137,10 +162,44 @@ func (s *Server) reload(ctx context.Context, txID string, work *activation, snap
 	} else if mutation.WroteAnyByte {
 		work.ambiguousMutation = true
 	}
+	if err == nil {
+		s.recordSOCKSBinding(endpoint)
+	}
 	return err
 }
 
+func (s *Server) mihomoSOCKS(manifest store.RuntimeSnapshot) *store.UserspaceSOCKSEndpoint {
+	if s.gate == nil || manifest.UserspaceSOCKSProxyName() == "" {
+		return nil
+	}
+	return s.gate.MihomoSOCKSEndpoint()
+}
+
+func (s *Server) recordSOCKSBinding(endpoint *store.UserspaceSOCKSEndpoint) {
+	s.coreSOCKSFingerprint = ""
+	if endpoint != nil {
+		s.coreSOCKSFingerprint = endpoint.Fingerprint
+	}
+}
+
+func (s *Server) needsSOCKSBinding(manifest store.RuntimeSnapshot) bool {
+	if s.gate == nil || manifest.UserspaceSOCKSProxyName() == "" {
+		return false
+	}
+	endpoint := s.mihomoSOCKS(manifest)
+	return endpoint == nil || endpoint.Fingerprint != s.coreSOCKSFingerprint
+}
+
 func (s *Server) launch(ctx context.Context, tx store.ApplyTransaction, work *activation, binary *os.File, bundle store.SnapshotBundle) error {
+	manifest, err := core.UseCurrentTailscaleAuthKeyDigests(bundle.Manifest)
+	if err != nil {
+		return err
+	}
+	bundle.Manifest = manifest
+	return s.launchCandidate(ctx, tx, work, binary, bundle)
+}
+
+func (s *Server) launchCandidate(ctx context.Context, tx store.ApplyTransaction, work *activation, binary *os.File, bundle store.SnapshotBundle) error {
 	if err := s.clearPIDGuards(); err != nil {
 		s.noteUnsynced(err)
 		return err
@@ -152,7 +211,8 @@ func (s *Server) launch(ctx context.Context, tx store.ApplyTransaction, work *ac
 	if s.opts.beforeLaunch != nil {
 		s.opts.beforeLaunch(ctx)
 	}
-	result, err := core.Start(ctx, s.state, tx.TxID, binary, bundle, secret, s.opts.PeerVerify)
+	endpoint := s.mihomoSOCKS(bundle.Manifest)
+	result, err := core.Start(ctx, s.state, tx.TxID, binary, bundle, secret, s.opts.PeerVerify, endpoint)
 	if result.Started {
 		work.starts++
 		s.recordDispatches(tx.TxID, work)
@@ -165,6 +225,9 @@ func (s *Server) launch(ctx context.Context, tx store.ApplyTransaction, work *ac
 		work.logSinkUnverified = false
 		work.controllerConfirmed = result.ControllerConfirmed
 		work.version = result.Version
+	}
+	if err == nil {
+		s.recordSOCKSBinding(endpoint)
 	}
 	return err
 }
@@ -356,6 +419,15 @@ func (s *Server) finishSelections(work *activation, selections ManualSelections,
 }
 
 func (s *Server) validateBundle(ctx context.Context, binary *os.File, bundle store.SnapshotBundle) error {
+	manifest, err := core.UseCurrentTailscaleAuthKeyDigests(bundle.Manifest)
+	if err != nil {
+		return err
+	}
+	bundle.Manifest = manifest
+	return s.validateCandidate(ctx, binary, bundle)
+}
+
+func (s *Server) validateCandidate(ctx context.Context, binary *os.File, bundle store.SnapshotBundle) error {
 	scratch, err := store.OpenRoot(s.paths.TmpDir, true)
 	if err != nil {
 		return store.ControlError("internal_error", fmt.Sprintf("open validation scratch directory: %v", err), nil)
@@ -383,7 +455,7 @@ func (s *Server) checkRollbackLaunch(bundle store.SnapshotBundle) error {
 	} else if bundleSecret != secret {
 		return store.ControlError("internal_error", "persistent Mihomo secret does not match snapshot configuration", nil)
 	}
-	if err := core.CheckLaunchPaths(s.state); err != nil {
+	if err := core.CheckLaunchPathsForManifest(s.state, bundle.Manifest); err != nil {
 		return fmt.Errorf("check Mihomo launch paths: %w", err)
 	}
 	return nil
@@ -439,6 +511,10 @@ func (s *Server) effectiveListen() string {
 		return s.discovery.Listen
 	}
 	return s.opts.Listen
+}
+
+func (s *Server) fenceAutomaticRestore(ctx context.Context, bundle store.SnapshotBundle) (func(), error) {
+	return s.fenceGateBeforeBind(ctx, nil, bundle.Manifest, 0, nil, true)
 }
 
 func (s *Server) restartLKG(ctx context.Context, tx *store.ApplyTransaction, work *activation, target rollbackTarget, requireFullRelease bool) error {
