@@ -21,7 +21,7 @@
 
 ---
 
-> **Project status** — This branch includes the Linux `v0.2.2` multi-target routing, named outbound pools, controlled rule-sets, and bidirectional traffic guardrail enhancements on top of `v0.2.1`, plus unreleased `v0.3` extensible launch profiles and layered `doctor` diagnostics. A single Go binary provides the standalone CLI, user daemon, and authenticated loopback Control API. In addition to managing routes and pools, you can track usage, estimate subscription quotas, check health, diagnose routing layers, and receive alerts.
+> **Project status** — This branch includes the Linux `v0.2.2` multi-target routing, named outbound pools, controlled rule-sets, and bidirectional traffic guardrail enhancements on top of `v0.2.1`, plus unreleased `v0.3` extensible launch profiles, layered `doctor` diagnostics, and unified userspace/host Tailscale egress & time-bounded Gate orchestration. A single Go binary provides the standalone CLI, user daemon, and authenticated loopback Control API. In addition to managing routes and pools, you can track usage, estimate subscription quotas, check health, diagnose routing layers, manage Tailscale outbound/Gate leases, and receive alerts.
 
 ## Why Hoopa?
 
@@ -29,7 +29,7 @@ Desktop GUI proxy clients such as Clash Verge Rev excel at single-user desktop w
 
 Hoopa bridges that gap by combining:
 
-- **Official unmodified data planes** — no custom core forks or binary lock-in; orchestrates official Mihomo (upgraded independently), existing external proxies, and (planned) non-root userspace `tailscaled`.
+- **Official unmodified data planes** — no custom core forks or binary lock-in; orchestrates official Mihomo (upgraded independently), existing external proxies, and official unmodified `tailscaled` / `tailscale` (both host-shared and non-root userspace).
 - **First-class logical routes** — unify existing external proxies (e.g., a local or corporate HTTP proxy) and multiple Mihomo subscriptions/listeners under one route table so concurrent sessions can use different exits without interfering with one another.
 - **Fail-Closed safety** — layered config compilation with pre-apply validation and runtime rollback; pinned routes fail explicitly instead of silently falling back to `DIRECT` or another region.
 - **Terminal-first & tool-agnostic ergonomics** — instant per-terminal session proxy toggling (`on` / `switch` / `off` with exact state restoration), copy-ready snippets for shells, Node, Docker, dotenv/IDEs, and reusable `exec` wrappers, plus user-configurable `env.profiles` with zero vendor lock-in.
@@ -46,15 +46,15 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 
 The CLI reports `0.2.2`. The configuration schema, compiler, and Control API remain at `v1`.
 
-The [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) covers core setup and testing. The [v0.2 quickstart](specs/002-metering-health-alerts/quickstart.md) covers metering and alerts. Use the [v0.3 M1 validation guide](specs/003-nvim-agents-diagnostics/quickstart.md) for diagnostics test commands and evidence checks.
+The [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) covers core setup and testing. The [v0.2 quickstart](specs/002-metering-health-alerts/quickstart.md) covers metering and alerts. Use the [v0.3 M1 validation guide](specs/003-nvim-agents-diagnostics/quickstart.md) for diagnostics test commands and evidence checks, and the [v0.3 Tailscale quickstart](specs/004-userspace-tailscale/quickstart.md) for unified userspace/host Tailscale workflows.
 
 Tier 1 requires `/bin/bash` and `/bin/zsh` for native shell tests. It also tests `fish` and PowerShell (`pwsh`) when available on `PATH`. The race detector needs CGO and a C compiler. The evidence checker uses Python 3.
 
 | Tier | Verification scope |
 | --- | --- |
 | **1 — Offline unit and contract tests** | Requires no Mihomo binary. Validate the Go test results with `scripts/check-test-evidence.py --mode tier1`. |
-| **2 — Local integration tests** | Uses an isolated setup with official, unmodified `/bin/mihomo` (`v1.19.9+`) and local fixtures. Validate the combined Tier 1 and Tier 2 results with `scripts/check-test-evidence.py --mode full`. |
-| **3 — Live external verification** | Opt-in manual verification outside offline CI using real clients, external services, real subscription URLs, or live DingTalk or Feishu webhooks. This repository currently has no automated Go test target wired to `HOOPA_LIVE_TESTS=1`. [`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) explicitly reports Tier 3 as unexecuted. |
+| **2 — Local integration tests** | Uses an isolated setup with official, unmodified `/bin/mihomo` (`v1.19.9+`, with CI pinned to `v1.19.36`) and local fixtures. Validate the combined Tier 1 and Tier 2 results with `scripts/check-test-evidence.py --mode full`. |
+| **3 — Live external verification** | Opt-in manual verification outside offline CI using real clients, external services, real subscription URLs, real Tailnet/Headscale control planes, or live DingTalk or Feishu webhooks. This repository currently has no automated Go test target wired to `HOOPA_LIVE_TESTS=1`. [`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) explicitly reports Tier 3 as unexecuted. |
 
 ## Route and session management
 
@@ -177,7 +177,7 @@ env:
 
 An explicit `--home` or `HOOPA_HOME` is captured at launch export. Under XDG, replay with the same XDG directories and no home override. Ordinary static environment snippets capture point-in-time settings. Start a fresh client session when a tool may reuse a resident background process.
 
-Bare `doctor` checks route eligibility, local listener reachability, and subscription health without sending an external probe. It uses the live daemon when available. `--offline` reads local evidence with no network access or writes. Historical signals carry their observation time. A successful listener check alone leaves **client path unknown**.
+Bare `doctor` checks route eligibility, local listener reachability, and subscription health without sending external probes, even when Tailscale is configured. It uses the live daemon when available. `doctor --tailscale` requests a live Tailscale `netcheck` unless `--offline` is set. `--offline` reads local evidence with no network access or writes. Historical signals carry their observation time. A successful listener check alone leaves **client path unknown**.
 
 | Explicit action on one `--route` | What the result means |
 | --- | --- |
@@ -186,6 +186,47 @@ Bare `doctor` checks route eligibility, local listener reachability, and subscri
 | `--self-check -- <adapter> [args...]` | A trusted adapter can run **twice**. The second run uses a reserved, closed proxy port. A fresh reply indicates bypass risk. This can incur upstream costs or send a request outside the intended route. |
 
 Use only a repeatable, noninteractive [adapter implementing the challenge protocol](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#self-check-adapter). The default total timeout is 10 seconds (`--timeout 1s` to `60s`). Ctrl+C cancels diagnosis with exit 130. For JSON, read both the [exit code](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#doctor-output-and-exits) and the report. A completed report may have `ok:true` with exit 1 for a finding or 6 for an unavailable named route.
+
+## Unified Tailscale egress and time-bounded Gate (`v0.3`)
+
+Tailscale integration is **opt-in and disabled by default**. An absent `config/tailscale.yaml`, or `mode: disabled` with both `coexistence.direct_tailnet_cidrs` and `coexistence.direct_ts_net_suffix` false and an empty `extra_mihomo_outbounds` list, yields byte-identical compiled Mihomo configuration and desired-input digest. With no recorded Gate provider, ordinary `doctor` and `status` omit Tailscale fields in that baseline.
+
+The coexistence flags and extra native outbounds are independent of provider mode and of each other. Turning off the primary Gate provider leaves explicitly configured direct rules and extra outbounds in effect. While the managed node is in `NeedsLogin`, unrelated Hoopa routes still compile, apply, and carry traffic. Gate opens on that node and connections using its Tailscale outbound fail closed until authentication completes.
+
+To avoid multi-identity node proliferation on one host, Hoopa models one primary Tailscale provider in `config/tailscale.yaml` plus optional Mihomo-native secondary outbounds:
+
+- **`mode: host`** — reuses an already-running system `tailscaled` via `DIRECT` coexistence rules (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) for outbound traffic and uses `tailscale serve` (requiring `sudo tailscale set --operator=$USER`) for non-destructive per-mapping Gate leases without touching pre-existing host serve rules or stopping the host daemon.
+- **`mode: userspace`** — runs one Hoopa-managed non-root `tailscaled --tun=userspace-networking` in an isolated `0700` state directory and private Unix socket. One node can serve both time-bounded multi-port Gates and optional Mihomo outbound through Hoopa’s loopback SOCKS5 guard (`hoopa-ts-default`). The guard requires a running node and, when configured, an online exit node that matches the configured IP or name. Mihomo also fails closed when Hoopa cannot bind the configured guard port or loses the listener. Unrelated routes remain available. New connections fail closed when the guard cannot refresh stale status. In Tailnet-only mode it limits connections to known Tailnet IPs, known peer names, and accepted non-default subnet routes. Stopping the Hoopa daemon (`hoopa daemon stop`) tears down active Gates Fail-Closed and stops any Hoopa-managed userspace `tailscaled`.
+- **`extra_mihomo_outbounds`** (optional) — declares secondary Tailnets or Headscale networks compiled into official Mihomo `type: tailscale` proxies (`hoopa-ts-<name>`) with isolated `0700` `state-dir`s outside read-only `mihomo-home` (scoped via controlled `SAFE_PATHS`) and optional portless internal `ts://` MagicDNS (`enhanced-mode: redir-host`). Remote subscriptions are never allowed to supply `type: tailscale` or `*-dir` fields.
+
+```sh
+# Declarative setup (offline-safe under config lock)
+hoopa tailscale mode set userspace
+hoopa tailscale userspace set --hostname devbox-hoopa --outbound true --udp-port 41645
+hoopa pool add tailnet --tailscale default
+hoopa apply
+
+# Interactive authentication & time-bounded private Tailnet Gate
+hoopa gate login
+hoopa gate open web --target http://127.0.0.1:5173 --ttl 2h         # defaults to --proto https --port 443
+hoopa gate open proxy --route overseas-us --port 28080 --ttl 1h     # --proto tcp (configurable port)
+hoopa gate list
+hoopa gate status --netcheck
+hoopa gate extend web --ttl 4h
+hoopa gate close --all
+
+# Diagnostics & Gate audit trail
+hoopa doctor --tailscale
+hoopa events list --scope-kind gate
+```
+
+`hoopa gate login` displays the authentication URL before waiting. Ctrl+C or a login timeout cleans up the unauthenticated Gate-only process for the current login attempt. In `hoopa gate status --netcheck --json`, unmeasured flags are omitted and probe failures appear in `netcheck_error`. Peer paths distinguish direct, peer relay, DERP, idle, and unknown.
+
+If Gate cleanup fails, a mapping may remain exposed even when the active lease count is zero. `hoopa status` and `hoopa gate list` warn about pending cleanup, and `hoopa doctor --tailscale` reports a failure. Use `hoopa gate status` to inspect the provider and retry a failed lease with `hoopa gate close <name>`.
+
+**Security red lines and networking boundaries**:
+- Gates are strictly **private Tailnet `serve`** (public `funnel` is unconditionally rejected), accept only loopback addresses or published Hoopa routes (no static file/directory serving, no Unix sockets, no reserved Hoopa control/outbound ports), redact `auth-key` secrets from all logs/JSON/events, and enforce mandatory bounded TTLs with crash-restart `pidfd` reconciliation.
+- Managed `userspace` `tailscaled` strips all ambient `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY` variables by default (`control_proxy.mode: direct`) so direct UDP NAT traversal works cleanly. Optional `control_proxy.mode: route` injects `HTTP_PROXY`/`HTTPS_PROXY` solely for control-plane HTTPS and TCP DERP fallback through an explicit non-Tailscale Hoopa route (with anti-loop guards); it does **not** proxy UDP WireGuard packets.
 
 ## v0.2 metering, health, and alerts
 
@@ -238,20 +279,20 @@ With `--offline`, usage, quota, health status, and event queries read the publis
 ## Architecture
 
 ```text
-  [Upstream Sources]     Multiple Mihomo Subscriptions  +  External Proxies  +  (Planned) Tailscale
+  [Upstream Sources]     Multiple Mihomo Subscriptions  +  External Proxies  +  Local Tailscale Outbounds
           │
           ▼
   [Policy Compiler]      Local Whitelist/Reject/Blacklist + GFWList + Controlled Rule-Sets
-                         Named Pool DAG + Multi-Target & Pinned Rules (mihomo -t · Fail-Closed · Rollback)
+                         Named Pool DAG + Tailscale Coexistence & Outbounds (mihomo -t · Fail-Closed · Rollback)
           │
           ▼
-  [Data Plane]           Official Unmodified Mihomo (Rule & Pinned Listeners)
+  [Data Plane]           Official Unmodified Mihomo (Rule & Pinned Listeners · Native type: tailscale)
                          + External Proxy Passthrough
-                         + (Planned) Official Userspace tailscaled (On-Demand Gate)
+                         + Official tailscaled (Userspace Shared Node / Host Non-Destructive Gate)
           │
           ▼
   [Hoopa Control Plane]  Single Go Binary: CLI · User Daemon · Local Control API
-                         SQLite Metering · Health Checks · Diagnostics · Alerts
+                         SQLite Metering · Health Checks · Diagnostics · Gate Leases · Alerts
           │
           ▼
   [Clients]              Shell env · Extensible Launch Profiles · JSON / NDJSON · Optional UIs

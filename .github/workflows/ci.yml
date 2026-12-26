@@ -132,21 +132,48 @@ jobs:
         run: |
           json_out=$(mktemp)
           trap 'rm -f "$json_out"' EXIT
+          tier2_tests=$(python3 scripts/check-test-evidence.py --tier2-pattern)
           rc=0
-          scripts/ci-go-test.sh -mod=vendor -count=1 -race -json ./... \
-            -run '^(TestUnitStore|TestUnitRoute|TestUS3EnvAndRun|TestUnitCompiler|TestUnitApplyDryRun|TestUnitSub|TestUnitPolicy|TestUnitOps|TestUnitControlAPISecurity$|TestUnitHomeRedirectionAndPermissions$|TestUnitGeodata|TestContractRegression|TestAppVersionAndUsage$|TestUnitPlatformPidfdAndDeletedExecutable$|TestRunStartupLatencySC005$|TestV2UnitStore|TestV2UnitCoreWS|TestV2UnitPlatformProc|TestV2UnitSub|TestV2UnitMeter|TestV2UnitHealth|TestV2UnitNotify|TestV2ContractRegression|TestV2UnitCLIFallbackCausesMatrix$|TestV3Doctor|TestV3Contract|TestV3Agent|TestV3Startup)' >"$json_out" || rc=$?
+          scripts/ci-go-test.sh -mod=vendor -count=1 -race -timeout=20m -json ./... \
+            -skip "$tier2_tests" >"$json_out" || rc=$?
           python3 scripts/check-test-evidence.py --mode tier1 --rc "$rc" "$json_out"
 
-      - name: Go test (Full Tier 1 + Tier 2 with /bin/mihomo)
-        if: hashFiles('go.mod') != ''
+  mihomo:
+    name: Verify (Tier 1 and Tier 2 with Mihomo)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Prepare required shells for native session tests
         run: |
-          if [ -x /bin/mihomo ]; then
-            /bin/mihomo -v
-            json_out=$(mktemp)
-            trap 'rm -f "$json_out"' EXIT
-            rc=0
-            scripts/ci-go-test.sh -mod=vendor -count=1 -race -timeout=20m -json ./... >"$json_out" || rc=$?
-            python3 scripts/check-test-evidence.py --mode full --rc "$rc" "$json_out"
-          else
-            echo '/bin/mihomo is absent or not executable on this runner. Tier 2 was not executed. Tier 3 (live external network / real webhooks, HOOPA_LIVE_TESTS=1) unexecuted.'
+          if [ ! -x /bin/zsh ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zsh
           fi
+
+      - name: Install pinned official Mihomo v1.19.36
+        run: |
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl --fail --silent --show-error --location \
+            https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-amd64-v1.19.36.gz \
+            -o "$tmp_dir/mihomo.gz"
+          printf '%s  %s\n' '05b3d60ccfd828ce62f5b70e1e24f15b8e4cda312e4795d82775ed3ce0c0ffcf' \
+            "$tmp_dir/mihomo.gz" | sha256sum --check
+          gzip -dc "$tmp_dir/mihomo.gz" >"$tmp_dir/mihomo"
+          sudo install -m 0755 "$tmp_dir/mihomo" /bin/mihomo
+          /bin/mihomo -v
+
+      - name: Go test (full Tier 1 and Tier 2)
+        run: |
+          json_out=$(mktemp)
+          trap 'rm -f "$json_out"' EXIT
+          rc=0
+          scripts/ci-go-test.sh -mod=vendor -count=1 -race -timeout=20m -json ./... >"$json_out" || rc=$?
+          python3 scripts/check-test-evidence.py --mode full --rc "$rc" "$json_out"

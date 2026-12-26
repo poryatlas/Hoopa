@@ -21,7 +21,7 @@
 
 ---
 
-> **项目状态** — 本分支在 `v0.2.1` 基础上包含 Linux `v0.2.2` 单端口多目标分流、命名出口池（DAG）、受控托管规则集与双向异常流量风控增强，以及尚未发布的 `v0.3` 通用可扩展启动配置与分层 `doctor` 诊断能力。单个 Go 可执行文件 `hoopa` 提供独立可用的 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理多出口路由与出口池，还可以统计用量、估算订阅配额、检查健康状态、分层排障并接收告警。
+> **项目状态** — 本分支在 `v0.2.1` 基础上包含 Linux `v0.2.2` 单端口多目标分流、命名出口池（DAG）、受控托管规则集与双向异常流量风控增强，以及尚未发布的 `v0.3` 通用可扩展启动配置、分层 `doctor` 诊断与统一用户态/宿主机 Tailscale 出入站（Gate）编排能力。单个 Go 可执行文件 `hoopa` 提供独立可用的 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理多出口路由与出口池，还可以统计用量、估算订阅配额、检查健康状态、分层排障、管理 Tailscale 限时入口并接收告警。
 
 ## 为什么做 Hoopa？
 
@@ -29,7 +29,7 @@
 
 Hoopa 旨在补齐这一空白，核心特征包括：
 
-- **坚持官方原生数据面**：绝不魔改或锁死定制内核；独立编排官方 Mihomo、已有外部代理，以及（规划中的）免 root 用户态 `tailscaled`。
+- **坚持官方原生数据面**：绝不魔改或锁死定制内核；独立编排官方 Mihomo、已有外部代理，以及官方未修改的 `tailscaled` / `tailscale`（支持宿主机复用与免 root 用户态）。
 - **逻辑路由（Route）为一等公民**：把已有外部代理（如本地或内网 HTTP 代理）与多份 Mihomo 订阅、多监听端口纳入同一张路由表，让多个并发会话独立选路、互不干扰。
 - **默认 Fail-Closed 安全护栏**：借鉴 Clash Verge 的分层配置编译思想，叠加变更前校验与运行态回滚；锁定出口失效时明确报错，绝不静默回退到 `DIRECT` 或其他地区。
 - **终端优先、零工具链绑定**：支持当前终端会话一键启停与切换代理（关闭时精确恢复原环境变量），一键输出 Shell、Node、Docker、dotenv/IDE 与可复用 `exec` 包装片段，并通过配置化的 `env.profiles` 干净适配任意外部工具。
@@ -46,15 +46,15 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o ./bin/hoopa 
 
 CLI 版本为 `0.2.2`。配置格式、编译器和 Control API 均沿用 `v1`。
 
-[v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)介绍计量和告警。分层诊断的测试命令和证据检查见 [v0.3 M1 验证指南](specs/003-nvim-agents-diagnostics/quickstart.md)。
+[v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)介绍计量和告警。分层诊断的测试命令和证据检查见 [v0.3 M1 验证指南](specs/003-nvim-agents-diagnostics/quickstart.md)，统一用户态/宿主机 Tailscale 指南见 [v0.3 Tailscale 快速入门](specs/004-userspace-tailscale/quickstart.md)。
 
 Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试。如果在 `PATH` 中找到 `fish` 或 PowerShell（`pwsh`），也会运行对应的原生测试。竞态检测需要启用 CGO 并安装 C 编译器，测试结果校验脚本需要 Python 3。
 
 | 层级 | 验证范围 |
 | --- | --- |
 | **Tier 1 — 离线单元与契约测试** | 无需 Mihomo 二进制文件。使用 `scripts/check-test-evidence.py --mode tier1` 校验 Go 测试结果。 |
-| **Tier 2 — 本地集成测试** | 在隔离环境中使用未经修改的官方 `/bin/mihomo`（`v1.19.9+`）和本地测试夹具。使用 `scripts/check-test-evidence.py --mode full` 校验 Tier 1 和 Tier 2 的完整结果。 |
-| **Tier 3 — 外部实网验证** | 在离线 CI 之外按需手动验证，使用真实客户端、外部服务、真实订阅 URL 或真实的钉钉、飞书 Webhook。当前仓库没有由 `HOOPA_LIVE_TESTS=1` 启用的自动化 Go 测试目标。[`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) 会明确将 Tier 3 报告为未执行。 |
+| **Tier 2 — 本地集成测试** | 在隔离环境中使用未经修改的官方 `/bin/mihomo`（`v1.19.9+`，CI 固定使用 `v1.19.36`）和本地测试夹具。使用 `scripts/check-test-evidence.py --mode full` 校验 Tier 1 和 Tier 2 的完整结果。 |
+| **Tier 3 — 外部实网验证** | 在离线 CI 之外按需手动验证，使用真实客户端、外部服务、真实订阅 URL、真实 Tailnet/Headscale 控制面或真实的钉钉、飞书 Webhook。当前仓库没有由 `HOOPA_LIVE_TESTS=1` 启用的自动化 Go 测试目标。[`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) 会明确将 Tier 3 报告为未执行。 |
 
 ## 路由与终端会话管理
 
@@ -160,7 +160,7 @@ env:
 
 导出可复用启动片段时会固定显式指定的 `--home` 或 `HOOPA_HOME`。使用 XDG 时，重放命令需沿用相同的 XDG 目录，并保持 `HOOPA_HOME` 未设置。普通静态环境片段记录导出时的即时设置。若目标工具可能复用常驻后台进程，建议开启新会话。
 
-直接运行 `doctor` 会检查路由是否可用、本机入口是否可达以及订阅健康状态，不会发起外部探测。守护进程可用时读取实时数据。`--offline` 只读取本地证据，不联网、不写入，历史信号会标注观测时间。仅确认入口可达时，报告仍显示 **client path unknown**（客户端路径未知）。
+直接运行 `doctor` 会检查路由是否可用、本机入口是否可达以及订阅健康状态，即使已配置 Tailscale 也不会发起外部探测。守护进程可用时读取实时数据。`doctor --tailscale` 会请求实时 Tailscale `netcheck`，加上 `--offline` 时跳过该探测。`--offline` 只读取本地证据，不联网、不写入，历史信号会标注观测时间。仅确认入口可达时，报告仍显示 **client path unknown**（客户端路径未知）。
 
 | 单条 `--route` 上的显式操作 | 结果含义 |
 | --- | --- |
@@ -169,6 +169,47 @@ env:
 | `--self-check -- <adapter> [args...]` | 受信任的适配器最多执行**两次**。第二次使用保留但不监听的代理端口，若仍获得新响应则提示绕过风险。测试可能产生上游费用，也可能经预期路由之外的路径发出请求。 |
 
 自检仅适用于可重复、非交互并[实现挑战应答协议的适配器](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#self-check-adapter)。命令总时限默认为 10 秒，`--timeout` 可设为 `1s` 至 `60s`。Ctrl+C 取消诊断时退出码为 130。处理 JSON 时请同时读取[退出码](specs/003-nvim-agents-diagnostics/contracts/cli-and-exit-codes-v3.md#doctor-output-and-exits)和报告。完整报告即使是 `ok:true`，也可能因发现问题退出 1，或因指定路由不可用退出 6。
+
+## 统一 Tailscale 出站与限时入站 Gate（`v0.3`）
+
+Tailscale 集成**默认关闭，按需启用**。`config/tailscale.yaml` 不存在，或 `mode: disabled` 且 `coexistence.direct_tailnet_cidrs` 和 `coexistence.direct_ts_net_suffix` 均为 false、`extra_mihomo_outbounds` 列表为空时，编译后的 Mihomo 配置与期望输入摘要均逐字节一致。在此基线下，且无已记录的 Gate 提供方时，常规 `doctor` 和 `status` 省略 Tailscale 字段。
+
+共存开关和附加的原生出站各自独立，也独立于主节点模式。关闭主 Gate 提供方后，显式配置的直连规则和附加出站仍然生效。托管节点处于 `NeedsLogin` 时，无关的 Hoopa 路由仍可编译、应用和转发流量。此节点上的 Gate 开启请求和经其 Tailscale 出站的连接保持 Fail-Closed，直至完成认证。
+
+为避免同一台机器重复注册多个重叠的 Tailnet 节点身份，Hoopa 在 `config/tailscale.yaml` 中采用**单主身份模型**，并按需提供次级 Mihomo 原生多 Tailnet 出站：
+
+- **`mode: host`（复用宿主机原生 `tailscaled`）**：出站通过 `DIRECT` 共存规则（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`、`*.ts.net`）直连宿主机 Tailnet；入站 Gate 在 `sudo tailscale set --operator=$USER` 授权下采用非破坏式逐映射管理，保护宿主机既有 `:443` 等规则且绝不停止系统级 `tailscaled`。
+- **`mode: userspace`（免 root 用户态单节点）**：由 Hoopa 守护进程在独立 `0700` 状态目录和私有 Unix Socket 下编排官方 `tailscaled --tun=userspace-networking`，同一节点可同时承担限时多端口入站 Gate 与经 Hoopa 回环 SOCKS5 守卫提供可选出站代理（`hoopa-ts-default`）。守卫要求节点处于运行状态。配置出口节点时，实际出口节点必须在线，且与配置的 IP 或名称一致。Hoopa 无法绑定配置的守卫端口或失去监听时，Mihomo 对该出站执行 Fail-Closed，其他路由仍可用。状态过期且无法刷新时，守卫拒绝新连接。仅 Tailnet 模式只允许访问已知 Tailnet 地址、已知对等节点名称和已接受的非默认子网路由。执行 `hoopa daemon stop` 时，先 Fail-Closed 回收所有入站映射，并完整停止 Hoopa 托管的 `userspace` `tailscaled` 进程。
+- **`extra_mihomo_outbounds`（可选多 Tailnet 出站）**：将次级 Tailnet / 自建 Headscale 声明编译为官方 Mihomo 原生 `type: tailscale` 节点（`hoopa-ts-<name>`），使用只读 `mihomo-home` 之外的独立 `0700` `state-dir`（通过受控 `SAFE_PATHS` 授权）及可选无端口内部 `ts://` MagicDNS（`enhanced-mode: redir-host`）。严禁不受信任的外部订阅注入 `type: tailscale` 或任意 `*-dir` 路径字段。
+
+```sh
+# 声明式配置（配置锁保护，支持离线编辑）
+hoopa tailscale mode set userspace
+hoopa tailscale userspace set --hostname devbox-hoopa --outbound true --udp-port 41645
+hoopa pool add tailnet --tailscale default
+hoopa apply
+
+# 交互认证与限时私网 Gate
+hoopa gate login
+hoopa gate open web --target http://127.0.0.1:5173 --ttl 2h         # 默认 --proto https --port 443
+hoopa gate open proxy --route overseas-us --port 28080 --ttl 1h     # 暴露路由走 --proto tcp（端口可配）
+hoopa gate list
+hoopa gate status --netcheck
+hoopa gate extend web --ttl 4h
+hoopa gate close --all
+
+# 连通性诊断与 Gate 审计事件
+hoopa doctor --tailscale
+hoopa events list --scope-kind gate
+```
+
+`hoopa gate login` 会先显示认证 URL，再等待登录。按 Ctrl+C 或登录超时会清理当前登录尝试中尚未认证的仅 Gate 进程。`hoopa gate status --netcheck --json` 会省略未测量的字段，并通过 `netcheck_error` 报告探测失败。对等节点路径区分直连、对等中继、DERP、空闲和未知。
+
+Gate 清理失败时，即使活动租约数为零，入口仍可能处于开放状态。`hoopa status` 和 `hoopa gate list` 会提示仍有待清理的入口，`hoopa doctor --tailscale` 会报告失败。可用 `hoopa gate status` 查看提供方状态，并用 `hoopa gate close <name>` 重试清理对应的租约。
+
+**安全红线与网络加速边界**：
+- Gate 仅限**私有 Tailnet `serve`**（无条件拒绝公网 `funnel`），仅允许转发本机回环地址或已发布的 Hoopa 路由（禁止静态文件/目录托管、Unix Socket 及 Hoopa 保留控制/出站端口），`auth-key` 凭证严格脱敏绝不进入日志/JSON/事件，并强制执行有界 TTL 与崩溃重启 `pidfd` 补偿回收。
+- 托管 `userspace` `tailscaled` 默认剥离终端环境中的 `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`（`control_proxy.mode: direct`），确保 UDP 直连打洞不被代理互殴破坏；显式配置 `control_proxy.mode: route` 时，仅通过非 Tailscale 路由（含防回环校验）代理控制面 HTTPS 与 TCP DERP 中继，**不代理 UDP WireGuard 报文**。
 
 ## v0.2 用量计量、订阅健康与告警
 
@@ -221,20 +262,20 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
 ## 架构总览
 
 ```text
-  [上游代理源]     多份 Mihomo 订阅缓存  +  已有外部本地代理  +  (规划中) Tailscale
+  [上游代理源]     多份 Mihomo 订阅缓存  +  已有外部本地代理  +  本地 Tailscale 出站声明
         │
         ▼
   [分层策略编译]   本地白/拒/黑名单 + GFWList + 受控开源规则集 + 命名出口池 DAG
-                   (单端口多目标 / 锁定出口分层主备 · mihomo -t · Fail-Closed · 回滚)
+                   (Tailscale 共存直连 / 单端口多目标 / 锁定出口 · mihomo -t · Fail-Closed · 回滚)
         │
         ▼
-  [数据面转发]     官方原生 Mihomo (规则分流 / 锁定出口 Listeners)
+  [数据面转发]     官方原生 Mihomo (规则分流 / 锁定出口 Listeners · 原生 type: tailscale)
                    + 外部代理直通
-                   + (规划中) 官方用户态 tailscaled (按需临时 Gate)
+                   + 官方 tailscaled (用户态共享节点 / 宿主机非破坏式 Gate)
         │
         ▼
   [Hoopa 控制面]   Go 单二进制：CLI · 用户级守护进程 · 本地 Control API
-                   SQLite 计量 · 健康检查 · 分层诊断 · 告警通知
+                   SQLite 计量 · 健康检查 · 分层诊断 · Gate 租约 · 告警通知
         │
         ▼
   [客户端]         终端 Shell env · 可扩展启动 Profile · JSON / NDJSON · 可选 UI
