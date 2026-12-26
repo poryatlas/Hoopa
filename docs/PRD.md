@@ -18,7 +18,7 @@ Parallel terminal sessions, automation pipelines, containers, and multi-agent co
 - **Official Data Plane Separation**: Hoopa does **not** fork, patch, or embed heavy forwarding engines. It orchestrates:
   - **Official, unmodified Mihomo** (installed and upgraded independently) for multi-subscription routing, local split-tunnel policies, and optional native `type: tailscale` outbound;
   - **Existing external proxies** (such as a local or corporate HTTP/SOCKS proxy);
-  - **Official, unmodified `tailscaled`** in non-root userspace networking mode (`--tun=userspace-networking`, planned) for optional on-demand Tailnet ingress.
+  - **Official, unmodified `tailscaled`** (both host-shared via `--operator` and non-root userspace `--tun=userspace-networking`) for optional single-identity outbound and time-bounded Tailnet ingress.
 - **Pluggable Optional Frontends**:
   - Core usability never depends on a fullscreen UI; the standalone CLI remains fast, copy-friendly, and complete.
   - Thin optional UIs — such as a Neovim control client (`hoopa-ring.nvim`), a lean standalone Go TUI, or a lightweight Web console — can be added incrementally on top of the exact same Control API without duplicating business logic.
@@ -60,11 +60,11 @@ Hoopa explicitly distinguishes **three route semantics** (crucial because Mihomo
 
 Portless **Named Outbound Pools** (`config/pools.yaml`) complement routes as internal strategy groups (leaf pools or bounded acyclic composite DAGs up to 3 levels supporting `select`, `url-test`, and `fallback`) referenced by multi-target `rule-routed` policies without occupying extra local ports or sharing selectors with `pinned` routes.
 
-### On-Demand Userspace Tailscale Gate (`Gates` — Ingress, Planned)
+### On-Demand Userspace / Host Tailscale Gate (`Gates` — Ingress)
 A symmetric, strictly optional control-plane abstraction for **time-bounded inbound access** to loopback services on headless workstations:
-- Managed by Hoopa's user daemon using official unmodified `tailscaled --tun=userspace-networking` and `tailscale serve` in an isolated `0700` state directory.
-- Single userspace node serving multiple declared ports/paths, restricted to private Tailnet access by default (public Funnel disabled by default) and limited to local loopback targets (`127.0.0.1` / `[::1]`) or Hoopa routes.
-- Enforces TTL-bounded leases with automatic teardown on expiry or daemon restart so temporary ingress never turns into a forgotten permanent exposure.
+- Managed by Hoopa's user daemon using official unmodified `tailscaled` and `tailscale serve` in either `mode: userspace` (isolated `0700` state directory and private Unix socket, optionally sharing one identity with outbound) or `mode: host` (non-destructive per-mapping leases on system `tailscaled` via `--operator`).
+- A single node serves multiple declared ports and paths with private Tailnet access to local loopback targets (`127.0.0.1` / `[::1]`) or Hoopa routes. Hoopa never enables or supports public Funnel and rejects host ports with Funnel enabled.
+- Gate leases have a mandatory TTL. Graceful shutdown (`hoopa daemon stop`, `SIGTERM`, or `SIGINT`) revokes all Gate mappings immediately. After a crash such as `SIGKILL`, daemon startup immediately cleans up expired leases and resumes TTL timers for unexpired leases. Closing the last Gate on a shared userspace outbound node resets Serve and keeps the managed `tailscaled` running for outbound traffic.
 
 ---
 
@@ -73,7 +73,7 @@ A symmetric, strictly optional control-plane abstraction for **time-bounded inbo
 ### 4.1 Multi-Source Layered Configuration & Core Lifecycle
 - **Multi-Subscription Coexistence**: Cache and validate multiple subscriptions offline, isolate node names via subscription namespaces, safely skip built-in non-remote pseudo-nodes (`direct`, `reject`, `reject-drop`, `pass`, `compatible`), sanitize supported inline subscription `rules:`, and compile them into one official Mihomo runtime configuration so different routes can use different subscriptions concurrently.
 - **Layered Enhancement Pipeline** (inspired by Clash Verge Rev):
-  1. Raw subscription caches + external proxy declarations (+ planned local Tailscale outbound declarations);
+  1. Raw subscription caches + external proxy declarations + optional local Tailscale outbound declarations;
   2. Local routing policy (whitelist, reject, blacklist, optional GFWList with conservative domain-level `@@` direct exceptions, controlled open-source rule-sets fetched/sanitized by the control plane as inlined text/YAML or pinned local-only `.mrs` `type: file` providers, and ordered multi-target `rules:`) preserved across all refreshes, verifiable offline via `policy test`;
   3. Named outbound pools (portless leaf and bounded DAG composite pools) and logical route definitions (rule-routed listeners with `custom`/`hybrid`/`subscription`/`rules` modes, pinned Fail-Closed listeners with optional inline failover `tiers:`, and route/pool-level `select`/`url-test`/`fallback` failover strategies with manual override and `auto` return);
   4. Machine runtime settings (bind addresses, controller API, DNS, GeoData paths with opt-in scheduled refresh) + optional validated override escape hatch.
@@ -128,14 +128,15 @@ Hoopa strictly separates three distinct signals so users can diagnose issues imm
   - **Layer 3 (Anti-Leak Self-Check)**: Run a trusted, repeatable challenge-response adapter against the route and against a reserved, guaranteed-closed local proxy port; if the closed-port run still produces a fresh reply, report bypass risk (`NO_PROXY`, ambient overrides, or resident process reuse).
 - Application-level API checks (such as comparing AI provider model catalogs or streaming endpoints across routes) remain outside Hoopa's scope; callers needing them can invoke `hoopa run <route> -- <command>` from external scripts or upper-layer tools.
 
-### 4.5 Userspace Tailscale Egress & On-Demand Gate (Planned)
-- **Outbound Tailscale Support (Mihomo + Coexistence)**:
-  - Support local, user-declared Tailscale outbounds (backed by official Mihomo `type: tailscale` or userspace `tailscaled` outbound proxy) with isolated `0700` `state-dir`, optional `exit-node`, `accept-routes`, custom Headscale `control-url`, and MagicDNS `ts://` + `100.64.0.0/10` / `*.ts.net` routing rules. Untrusted remote subscriptions never control local Tailscale state directories.
-  - Provide clean coexistence defaults so local Tailnet traffic (`100.64.0.0/10`, `*.ts.net`) is not accidentally hijacked into unrelated overseas routes when a host already runs native `tailscaled`.
-- **On-Demand Single-Node Multi-Port Gate (`tailscaled --tun=userspace-networking`)**:
-  - Orchestrate official unmodified `tailscaled` in non-root userspace mode with isolated `0700` state directory and private Unix socket (zero conflict with system `/var/run/tailscale`).
-  - Expose declared loopback HTTP/TCP targets (`127.0.0.1:<port>` / `[::1]:<port>`) or selected Hoopa routes on one managed Tailnet node via `tailscale serve` (private Tailnet only; public Funnel disabled by default; static directory serving disallowed).
-  - Manage leases with mandatory/default TTL (`open`, `list`, `extend`, `close`), automatic teardown on expiry or daemon restart, ephemeral node cleanup, secret redaction (`auth-key` never logged), and event/notification integration.
+### 4.5 Unified Userspace & Host Tailscale Egress and On-Demand Gate
+- **Unified Single-Identity Model (`config/tailscale.yaml`, disabled by default)**:
+  - **`mode: host`**: Reuses existing system `tailscaled` via `DIRECT` coexistence rules (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) and non-destructive per-mapping `tailscale serve` leases (requires `--operator`, never runs `serve reset` or stops host `tailscaled`).
+  - **`mode: userspace`**: Orchestrates one Hoopa-managed non-root `tailscaled --tun=userspace-networking` in an isolated `0700` state directory and private Unix socket (zero conflict with `/var/run/tailscale`), optionally sharing the same Tailnet identity for Mihomo outbound through the Hoopa loopback SOCKS5 guard (`hoopa-ts-default`). The guard rejects connections until the node is running, requires an online exit when configured, and limits Tailnet-only connections to known Tailnet IPs, known peer names, and accepted non-default subnet routes. Stopping the Hoopa daemon tears down Gates Fail-Closed and stops any Hoopa-managed `userspace` `tailscaled`.
+  - **`extra_mihomo_outbounds` (optional)**: Compiles secondary Tailnets/Headscale networks into official Mihomo native `type: tailscale` proxies (`hoopa-ts-<name>`) with isolated `0700` `state-dir`s outside read-only `mihomo-home` (via explicit controlled `SAFE_PATHS`), scratch `TmpDir` substitution during `mihomo -t`, and optional portless internal `ts://` MagicDNS (`enhanced-mode: redir-host`). Untrusted remote subscriptions never control local Tailscale state directories.
+- **On-Demand Single-Node Multi-Port Gate & NAT Stabilization**:
+  - Expose declared loopback HTTP/TCP targets (`127.0.0.1:<port>` / `[::1]:<port>`) or published Hoopa routes (`--proto tcp` with configurable exposed port) on one node via private Tailnet `tailscale serve`. Hoopa never enables or supports public Funnel and rejects host ports with Funnel enabled. Static directory serving and reserved Hoopa ports are prohibited.
+  - Manage bounded TTL leases (`open`, `list`, `extend`, `close`, `login`, `logout`, `logs`) and revoke mappings on expiry, exposed-route removal, port change, circuit-breaker trip, or graceful daemon shutdown. After a crash, startup verifies managed process identity with `pidfd`, cleans up expired leases immediately, and resumes unexpired TTL timers. Closing the last Gate on a shared userspace outbound node resets Serve while `tailscaled` continues to serve outbound traffic. Gate lifecycle also includes ephemeral node cleanup (`--state=mem:` + `logout`), strict secret redaction (`auth-key` never logged), and event/notification integration (`scope_kind: gate`).
+  - Strip ambient proxy env variables by default (`control_proxy.mode: direct`) to avoid breaking UDP NAT traversal; support fixed `--udp-port`, explicit anti-loop `control_proxy.mode: route` (HTTPS control plane and TCP DERP fallback only — UDP WireGuard is not proxied), and structured `direct` vs `DERP` / `netcheck` diagnostics in `gate status` and `doctor --tailscale`.
 
 ### 4.6 Event Bus & Extensible Notifications
 - **Pluggable Notification System**:
@@ -173,7 +174,7 @@ hoopa/
 │   ├── health/         # Subscription health & anti-false-positive outage detection
 │   ├── doctor/         # Layered diagnostics, TCP path attribution & anti-leak self-check
 │   ├── notify/         # Async deduplicated event bus & DingTalk/Webhook sinks
-│   ├── tailscale/      # Planned: official userspace tailscaled & Tailscale outbound/gate control
+│   ├── tailscale/      # Official userspace/host tailscaled & Tailscale outbound/gate control
 │   └── platform/       # OS-specific exec/proc/paths/ACL/socket adapters
 ├── clients/            # Optional thin API frontends (e.g., Neovim plugin, added on demand)
 ├── docs/               # PRD, ROADMAP & architecture docs

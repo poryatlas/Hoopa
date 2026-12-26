@@ -18,7 +18,7 @@
 - **官方数据面分离**：Hoopa **绝不魔改、补丁或内嵌重型转发内核**，而是编排官方未修改的外部数据面：
   - **官方原生 Mihomo**（独立安装、独立升级）：承担多订阅路由、本地分流策略与可选的原生 `type: tailscale` 出站；
   - **已有外部代理**（如本地或内网 HTTP/SOCKS 代理）；
-  - **官方原生 `tailscaled`**（非 root 用户态网络模式 `--tun=userspace-networking`，规划中）：承担可选的按需 Tailnet 临时入口。
+  - **官方原生 `tailscaled`**（支持宿主机 `--operator` 复用及非 root 用户态 `--tun=userspace-networking`）：承担可选的单身份出站与按需限时 Tailnet 入站。
 - **可插拔的可选前端**：
   - 核心体验不依赖全屏 UI，独立 CLI 始终保持克制、稳定、支持终端选区复制；
   - 薄交互前端（如 Neovim 控制插件 `hoopa-ring.nvim`、轻量独立 Go TUI 或轻量 Web 控制台）均按需复用同一套本地 Control API 接入，绝不在 UI 层复制业务逻辑。
@@ -60,11 +60,11 @@
 
 无端口**命名出口池（Named Outbound Pools，`config/pools.yaml`）**作为内部策略组补充逻辑路由（支持叶子池或最大 3 层有界无环组合池 DAG，支持 `select`、`url-test` 与 `fallback`），供多目标 `rule-routed` 分流策略引用，不占用额外本地端口，也不与 `pinned` 专口共享选择器。
 
-### 按需用户态 Tailscale 入口（`Gates` — 入站，规划中）
+### 按需用户态 / 宿主机 Tailscale 入口（`Gates` — 入站）
 与逻辑路由对称、严格可选的**限时入站访问抽象**，用于将无头开发机上的本地回环服务临时安全地暴露给自己的 Tailnet 设备：
-- 由 Hoopa 用户级守护进程在独立 `0700` 目录下编排官方未修改的 `tailscaled --tun=userspace-networking` 与 `tailscale serve`。
-- 采用**单入口节点、多端口/路径转发**模型，默认仅限私有 Tailnet 访问（默认禁用公网 Funnel），且仅允许转发到本机回环地址（`127.0.0.1` / `[::1]`）或 Hoopa 逻辑路由。
-- 强制/默认采用 TTL 租约管理，到期或守护进程重启补偿时自动关闭并回收临时节点，彻底消除“临时开了入口却忘了关”的风险。
+- 由 Hoopa 用户级守护进程编排官方未修改的 `tailscaled` 与 `tailscale serve`，支持 `mode: userspace`（独立 `0700` 状态目录与私有 Unix Socket，可与出站共享单身份）及 `mode: host`（通过 `--operator` 在宿主机 `tailscaled` 上进行非破坏式逐映射管理）。
+- 采用**单入口节点、多端口/路径转发**模型，仅允许通过私有 Tailnet 访问本机回环地址（`127.0.0.1` / `[::1]`）或 Hoopa 逻辑路由。Hoopa 始终禁止启用公网 Funnel，也不支持 Funnel，并拒绝宿主机上已启用 Funnel 的端口。
+- Gate 租约必须设置 TTL。守护进程正常关闭时（`hoopa daemon stop`、`SIGTERM` 或 `SIGINT`）立即撤销全部 Gate 映射。若进程因 `SIGKILL` 等原因异常退出，重启时立即清理已到期的租约，并恢复未到期租约的 TTL 计时。在用户态出站与 Gate 共用节点时，关闭最后一个 Gate 会重置 Serve，并保留受管 `tailscaled` 继续处理出站流量。
 
 ---
 
@@ -73,7 +73,7 @@
 ### 4.1 多源分层配置编译与内核管控
 - **多订阅并存**：离线缓存并校验多份订阅，通过订阅级命名空间隔离节点名，导入时安全跳过内置非远程伪节点（`direct`、`reject`、`reject-drop`、`pass`、`compatible`）并清洗解析支持的订阅内联 `rules:`，编译进同一份官方 Mihomo 运行配置，使不同路由可同时使用不同订阅。
 - **四层配置编译管线**（借鉴 Clash Verge Rev 分层增强）：
-  1. 原始订阅缓存 + 外部代理声明（+ 规划中的本地 Tailscale 出站声明）；
+  1. 原始订阅缓存 + 外部代理声明 + 可选的本地 Tailscale 出站声明；
   2. 本地分流策略（白名单直连、拒绝规则、黑名单代理、支持保守域级 `@@` 直连例外的可选 GFWList、由控制面受控拉取清洗的内联文本/YAML 或本地固化 `.mrs` `type: file` 开源规则集，以及有序多目标 `rules:`），跨订阅刷新持久保留并支持 `policy test` 纯离线模拟；
   3. 命名出口池（无端口叶子池与有界无环组合池）与逻辑路由定义（支持 `custom`/`hybrid`/`subscription`/`rules` 规则模式的规则分流端口、支持独立内联主备 `tiers:` 的锁定出口 Fail-Closed listeners，以及支持手动覆盖与 `auto` 切回的路由/池级 `select`/`url-test`/`fallback` 故障转移策略）；
   4. 本机运行参数（监听地址、控制 API、DNS、支持可选定时刷新的 GeoData 路径）+ 可选校验级覆盖出口。
@@ -128,14 +128,15 @@ Hoopa 严格将**「套餐用量」「订阅更新状态」「节点实际可用
   - **防泄露自检**：使用可重复、非交互的挑战应答适配器，分别经目标路由与故意保留的关闭本地代理端口测试；若关闭端口下仍收到新响应，明确提示排查 `NO_PROXY`、环境变量覆盖或常驻进程复用。
 - 应用层 API 验证（例如跨路由对比 AI 服务商的模型列表与流式响应）不属于代理控制面职责，有需要时由外层脚本或上层工具直接调用 `hoopa run <route> -- <command>` 完成。
 
-### 4.5 用户态 Tailscale 出入站管理（规划中）
-- **Tailscale 出站支持（Mihomo + 共存）**：
-  - 支持用户在本机显式声明 Tailscale 出站（复用官方 Mihomo 原生 `type: tailscale` 或用户态 `tailscaled` 出站代理），提供隔离的 `0700` `state-dir`、可选 `exit-node`、`accept-routes`、自建 Headscale `control-url`，以及 `ts://` MagicDNS 与 `100.64.0.0/10` / `*.ts.net` 分流规则。不受信任的外部订阅绝不允许控制本机 Tailscale 状态目录。
-  - 提供清晰的共存默认配置，避免当宿主机已运行原生 `tailscaled` 时，Tailnet 内网地址（`100.64.0.0/10`、`*.ts.net`）被误送进海外代理路由。
-- **按需单入口多端口临时 Gate（`tailscaled --tun=userspace-networking`）**：
-  - 由守护进程编排官方未修改的 `tailscaled` 用户态模式，使用独立 `0700` 状态目录和私有 Unix Socket，免 root 且与系统级 `/var/run/tailscale` 零冲突。
-  - 通过 `tailscale serve` 在单一受管 Tailnet 节点上按端口/路径暴露本机回环 HTTP/TCP 目标（`127.0.0.1:<port>` / `[::1]:<port>`）或指定 Hoopa 路由（默认仅 Tailnet 可达，禁用公网 Funnel，禁止静态目录托管）。
-  - 提供租约与生命周期管理（`open` / `list` / `extend` / `close`）、强制/默认 TTL 到期自动关闭（含守护进程重启补偿）、临时节点（ephemeral）回收、凭证严格脱敏（`auth-key` 绝不入日志）以及事件告警接入。
+### 4.5 统一用户态与宿主机 Tailscale 出入站管理
+- **统一单身份模型（`config/tailscale.yaml`，默认关闭）**：
+  - **`mode: host`**：复用宿主机已运行的系统级 `tailscaled`，通过 `DIRECT` 共存规则（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`、`*.ts.net`）保障直连，并在 `--operator` 授权下以非破坏式逐映射方式管理 `tailscale serve`（绝不执行 `serve reset` 或停止宿主机 `tailscaled`）。
+  - **`mode: userspace`**：在独立 `0700` 状态目录与私有 Unix Socket 下编排单一免 root 官方 `tailscaled --tun=userspace-networking`（与系统 `/var/run/tailscale` 零冲突），可由同一节点同时提供限时 Gate 与经 Hoopa 回环 SOCKS5 守卫提供可选 Mihomo 出站（`hoopa-ts-default`）。守卫要求节点已运行且配置的出口在线，仅 Tailnet 模式只允许访问已知 Tailnet 地址、已知对等节点名称和已接受的非默认子网路由。停止 Hoopa 守护进程时 Fail-Closed 回收全部 Gate 并停止受管 `userspace` `tailscaled`。
+  - **`extra_mihomo_outbounds`（可选）**：将次级 Tailnet / 自建 Headscale 编译为官方 Mihomo 原生 `type: tailscale` 代理（`hoopa-ts-<name>`），使用只读 `mihomo-home` 之外的独立 `0700` `state-dir`（经受控 `SAFE_PATHS` 授权）、在 `mihomo -t` 校验阶段替换为临时 `TmpDir` 沙箱目录，并支持无端口内部 `ts://` MagicDNS（`enhanced-mode: redir-host`）。不受信任的外部订阅绝不允许控制本机 Tailscale 状态目录。
+- **按需单入口多端口 Gate 与 NAT/DERP 稳定化**：
+  - 通过私有 Tailnet 的 `tailscale serve` 在单一节点上按端口和路径暴露本机回环 HTTP/TCP 目标（`127.0.0.1:<port>` / `[::1]:<port>`）或已发布的 Hoopa 路由（`--proto tcp`，暴露端口可配）。Hoopa 始终禁止启用公网 Funnel，也不支持 Funnel，并拒绝宿主机上已启用 Funnel 的端口。禁止静态目录托管及使用 Hoopa 保留端口。
+  - 管理有界 TTL 租约（`open` / `list` / `extend` / `close` / `login` / `logout` / `logs`），并在租约到期、暴露路由下线、端口变更、熔断或守护进程正常关闭时撤销映射。异常退出后，守护进程重启时通过 `pidfd` 验证受管进程身份，立即清理到期租约，并恢复未到期租约的 TTL 计时。用户态出站与 Gate 共用节点时，关闭最后一个 Gate 会重置 Serve，`tailscaled` 会继续处理出站流量。租约生命周期还包括临时节点清理（`--state=mem:` + `logout`）、凭证严格脱敏（`auth-key` 绝不入日志）及 `scope_kind: gate` 事件告警接入。
+  - 启动子进程默认严格剥离终端代理环境变量（`control_proxy.mode: direct`），防止破坏 UDP 打洞；支持固定 `--udp-port` 与显式防回环的 `control_proxy.mode: route`（仅代理控制面 HTTPS 与 TCP DERP 中继，不代理 UDP WireGuard 报文），并在 `gate status` 与 `doctor --tailscale` 中提供 `direct` vs `DERP` / `netcheck` 结构化诊断。
 
 ### 4.6 事件总线与可扩展通知
 - **可插拔通知体系**：
@@ -173,7 +174,7 @@ hoopa/
 │   ├── health/         # 订阅健康与防误报全灭探测
 │   ├── doctor/         # 分层诊断、TCP 路径归因与防泄露自检
 │   ├── notify/         # 异步去重事件总线与钉钉/Webhook 通道
-│   ├── tailscale/      # 规划中：官方用户态 tailscaled 与 Tailscale 出入站管控
+│   ├── tailscale/      # 官方用户态/宿主机 tailscaled 与 Tailscale 出入站管控
 │   └── platform/       # Linux / macOS / Windows 平台差异适配层
 ├── clients/            # 可选薄 API 前端（如 Neovim 插件，按需补充）
 ├── docs/               # PRD、ROADMAP 与架构文档

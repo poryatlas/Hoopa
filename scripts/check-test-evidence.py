@@ -70,6 +70,78 @@ TIER1 = (
     ("internal/doctor", "TestV3DoctorProbe"),
     ("internal/daemon", "TestV3ContractControl"),
     ("internal/cli", "TestV3DoctorSecurity"),
+    # Keep the V4 groups in sync with the feature quickstart's evidence table.
+    ("internal/cli", "TestV4ApplyDryRun*"),
+    ("internal/cli", "TestV4Doctor*"),
+    ("internal/cli", "TestV4Gate*"),
+    ("internal/cli", "TestV4RoutePool*"),
+    ("internal/cli", "TestV4Tailscale*"),
+    ("internal/compiler", "TestV4Compiler*"),
+    ("internal/compiler", "TestV4MihomoOutbound*"),
+    ("internal/core", "TestV4MihomoOutbound*"),
+    ("internal/daemon", "TestV4Events*"),
+    ("internal/daemon", "TestV4GateControlProxy*"),
+    ("internal/daemon", "TestV4GateCredentials*"),
+    ("internal/daemon", "TestV4GateEventJournal*"),
+    ("internal/daemon", "TestV4GateExpiry*"),
+    ("internal/daemon", "TestV4GateExternalControlProxy*"),
+    ("internal/daemon", "TestV4GateIntegration*"),
+    ("internal/daemon", "TestV4GateLogin*"),
+    ("internal/daemon", "TestV4GateLogout*"),
+    ("internal/daemon", "TestV4GateOpen*"),
+    ("internal/daemon", "TestV4GateOutboundSummary*"),
+    ("internal/daemon", "TestV4GateProcess*"),
+    ("internal/daemon", "TestV4GateRawHTTP*"),
+    ("internal/daemon", "TestV4GateRevokes*"),
+    ("internal/daemon", "TestV4GateSharedExpiry*"),
+    ("internal/daemon", "TestV4GateStatus*"),
+    ("internal/daemon", "TestV4GateWarning*"),
+    ("internal/daemon", "TestV4Mihomo*"),
+    ("internal/daemon", "TestV4TailscaleNodeAttribution"),
+    ("internal/doctor", "TestV4Doctor*"),
+    ("internal/meter", "TestV4Events*"),
+    ("internal/notify", "TestV4Events*"),
+    ("internal/store", "TestV4Tailscale*"),
+    ("internal/sub", "TestV4Tailscale*"),
+    ("internal/tailscale", "TestV4ControlProxy*"),
+    ("internal/tailscale", "TestV4Diagnose*"),
+    ("internal/tailscale", "TestV4Doctor*"),
+    ("internal/tailscale", "TestV4Gate*"),
+    ("internal/tailscale", "TestV4HostServe*"),
+    ("internal/tailscale", "TestV4ManagedProcess*"),
+    ("internal/tailscale", "TestV4SocksGuard*"),
+    ("internal/tailscale", "TestV4TailscaleEnv*"),
+    ("internal/tailscale", "TestV4UserspaceProcess*"),
+    # Phase 11 regressions each need their own pass, even when a prefix above matches.
+    ("internal/cli", "TestV4GateCLIOwnershipRecovery"),
+    ("internal/cli", "TestV4TailscaleCLIExternalControlProxyAliases"),
+    ("internal/daemon", "TestV4GatePreBindRevocationWaitsForValidation"),
+    ("internal/daemon", "TestV4GateApplyFencesRemovedRouteWhileHostCleanupFails"),
+    ("internal/daemon", "TestV4GateExternalProxyFollowsPublishedManagedAlias"),
+    ("internal/daemon", "TestV4GateRevokesExternalAliasExposureBeforeProxyUse"),
+    ("internal/daemon", "TestV4GateGuardKeepsAppliedPreferencesDuringUnrelatedOpen"),
+    ("internal/daemon", "TestV4GateProcessRejectedOwnershipRecoversAfterRepair"),
+    ("internal/daemon", "TestV4GateControlProxyRequiresPublishedMixedCandidates"),
+    ("internal/daemon", "TestV4GateRevokesLiveRoutesOnCoreOrBreakerLoss"),
+    ("internal/daemon", "TestV4GateKnownOwnershipSurvivesRejectedFile"),
+    ("internal/daemon", "TestV4GateUnreadableOwnershipFencesApply"),
+    ("internal/daemon", "TestV4GateOpenValidatesBeforeReservedCleanup"),
+    ("internal/daemon", "TestV4GateOnlyExpiryStopsOnServeFailure"),
+    ("internal/daemon", "TestV4GateExpiryDeadlineIncludesConcurrentClose"),
+    ("internal/daemon", "TestV4GatePersistentResetSurvivesEphemeralIdentity"),
+    ("internal/daemon", "TestV4GateTTLSchedulerDeliversExpiryAndOneWarningRecovery"),
+    ("internal/daemon", "TestV4GateExpiryReplaysAfterFailedBootOrInterruptedHandoff"),
+    ("internal/daemon", "TestV4GateRouteCleanupRetryKeepsOriginalReason"),
+    ("internal/daemon", "TestV4GateExplicitLogoutReportsCleanupFailure"),
+    ("internal/daemon", "TestV4GateProcessCleanupFailuresAreReportedOnCloseAndExpiry"),
+    ("internal/daemon", "TestV4GateProcessDaemonStopReportsUserspaceCleanupFailures"),
+    ("internal/doctor", "TestV4DoctorOfflineManagedGateSocket"),
+    *(("internal/daemon", f"TestV4GateRound4/T{task}") for task in range(101, 114)),
+    ("internal/daemon", "TestV4GateIntegrationApplyRejectsControlProxyLoop"),
+    *(("internal/daemon", f"TestV4GateRound5/T{task}") for task in (114, 115, 117, 118, 119, 120, 121)),
+    ("internal/daemon", "TestV4GateApplyDetectsRouteDeletionBeforeWAL"),
+    ("internal/daemon", "TestV4GatePinnedRestartRequiresCommittedOutbound"),
+    ("internal/daemon", "TestV4GateVerifiesFiftyPublishedListeners"),
 )
 
 TIER2 = (
@@ -86,6 +158,14 @@ TIER2 = (
     ("internal/daemon", "TestV2US5NotifyDelivery*"),
     ("internal/daemon", "TestV3US2DoctorMihomo"),
     ("internal/daemon", "TestV3US1AgentMihomo"),
+    ("internal/daemon", "TestV4Tier2Mihomo*"),
+    ("internal/daemon", "TestV4Tier2MihomoGateOwnershipRepair"),
+    ("internal/daemon", "TestV4Tier2MihomoGateMixedControlProxy"),
+    ("internal/daemon", "TestV4Tier2MihomoGateLiveRouteRevocation"),
+    ("internal/daemon", "TestV4Tier2MihomoOccupiedUserspaceOutbound"),
+    ("internal/daemon", "TestV4Tier2MihomoLogoutSuppressesPendingApply"),
+    ("internal/daemon", "TestV4Tier2MihomoTailscaleValidation/userspace_socks5_and_coexistence_direct_rules"),
+    ("internal/daemon", "TestV4Tier2MihomoTailscaleValidation/native_outbounds_safe_paths_and_dns"),
 )
 
 
@@ -118,10 +198,25 @@ def report_error(message):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", required=True, choices=("tier1", "full"))
+    operation = parser.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--mode", choices=("tier1", "full"))
+    operation.add_argument("--tier2-pattern", action="store_true",
+                           help="print the Go test pattern for Tier 2 top-level tests")
     parser.add_argument("--rc", type=int, default=0)
-    parser.add_argument("json_path", type=Path)
+    parser.add_argument("json_path", type=Path, nargs="?")
     args = parser.parse_args()
+
+    tier2_names = {name.partition("/")[0] for _, name in TIER2}
+    tier2_patterns = [
+        re.escape(name.rstrip("*")) + (".*" if name.endswith("*") else "")
+        for name in sorted(tier2_names)
+    ]
+    tier2_pattern = re.compile("^(" + "|".join(tier2_patterns) + ")$")
+    if args.tier2_pattern:
+        print(tier2_pattern.pattern)
+        return 0
+    if args.json_path is None:
+        parser.error("json_path is required with --mode")
 
     required = TIER1 + TIER2 if args.mode == "full" else TIER1
     groups = []
@@ -134,6 +229,7 @@ def main():
     package_failures = []
     all_failures = []
     all_skips = []
+    unexpected_tier2 = []
     invalid_lines = 0
     failure_status = args.rc if 1 <= args.rc <= 255 else 1
     errors = []
@@ -194,6 +290,11 @@ def main():
                 all_skips.append(f"{package}:{test}")
 
             top_level = test.partition("/")[0]
+            if (
+                args.mode == "tier1" and action == "pass"
+                and test == top_level and tier2_pattern.fullmatch(test)
+            ):
+                unexpected_tier2.append(f"{package}:{test}")
             for required_package, label, pattern in groups:
                 if package != required_package:
                     continue
@@ -211,6 +312,8 @@ def main():
         errors.append("failed tests: " + ", ".join(all_failures[:20]))
     if all_skips:
         errors.append("unexpected skipped tests: " + ", ".join(all_skips[:20]))
+    if unexpected_tier2:
+        errors.append("unexpected Tier 2 tests in Tier 1 evidence: " + ", ".join(unexpected_tier2[:20]))
     for _, label, _ in groups:
         print(f"{label}: pass={passes[label]} skip={skips[label]}")
         if passes[label] == 0:
@@ -223,10 +326,10 @@ def main():
         return failure_status
 
     if args.mode == "tier1":
-        scope = "Tier 1 verified; Tier 2 (local /bin/mihomo) not run in tier1 mode;"
+        print(f"Tier 1 verified ({len(TIER1)} groups).")
     else:
-        scope = "Tier 1 + Tier 2 (local /bin/mihomo) verified;"
-    print(f"{scope} Tier 3 (live external network / real webhooks, HOOPA_LIVE_TESTS=1) unexecuted.")
+        print(f"Tier 1 and Tier 2 verified ({len(TIER1)} + {len(TIER2)} groups).")
+    print("Tier 3 (live external network / real webhooks, HOOPA_LIVE_TESTS=1) unexecuted.")
     return 0
 
 

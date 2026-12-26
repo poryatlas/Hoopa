@@ -136,16 +136,17 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
   - Layer 1 ingress reachability, listener ownership, subscription health, and explicit exit-IP probing.
   - Layer 2 foreground child TCP path attribution (explicit `client path unknown` when unproven).
   - Layer 3 invalid-port anti-leak / background-reuse self-check with challenge-response adapters.
-- **Userspace Tailscale Egress & On-Demand Gate** *(next milestone)*:
-  - First-class local Tailscale outbound support via official Mihomo `type: tailscale` (isolated `0700` `state-dir`, optional `exit-node`, `accept-routes`, Headscale `control-url`, `ts://` MagicDNS) plus clean coexistence rules (`100.64.0.0/10`, `*.ts.net`) when a host runs native `tailscaled`.
-  - Daemon-managed single-node, multi-port temporary Tailnet ingress (`gate`) orchestrating official unmodified `tailscaled --tun=userspace-networking` + `tailscale serve` in an isolated `0700` directory: private Tailnet only by default (Funnel disabled), loopback-only targets, TTL auto-shutdown (including restart cleanup), ephemeral node lifecycle, and event/notification hooks.
+- **Unified Userspace & Host Tailscale Egress and On-Demand Gate** *(implemented)*:
+  - Opt-in single-identity `config/tailscale.yaml` (`mode: disabled | host | userspace`): `host` mode reuses native `tailscaled` via `DIRECT` coexistence rules (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) and non-destructive `--operator` per-mapping serve leases; `userspace` mode orchestrates one isolated `0700` non-root `tailscaled --tun=userspace-networking` sharing optional outbound (`hoopa-ts-default`) and multi-port TTL Gates (`hoopa gate`), stopping cleanly on `hoopa daemon stop`.
+  - Optional `extra_mihomo_outbounds` compiled into official Mihomo `type: tailscale` proxies (`hoopa-ts-<name>`) with isolated `0700` `state-dir` outside read-only `mihomo-home` (controlled `SAFE_PATHS`), scratch `TmpDir` `mihomo -t` validation, and portless internal `ts://` MagicDNS.
+  - Strict child proxy-env isolation (`control_proxy.mode: direct` default), fixed `--udp-port`, explicit anti-loop `control_proxy.mode: route` (control-plane HTTPS & TCP DERP fallback only), `direct` vs `DERP` / `netcheck` diagnostics in `gate status` and `doctor --tailscale`, and `scope_kind: gate` events & notifications.
 
 > **Scope decisions**: Cross-route AI model catalog/streaming `diff` is intentionally outside Hoopa's network control-plane boundary. Interactive UI clients (`hoopa-ring.nvim`, standalone TUI) are decoupled from v0.3 so the standalone CLI ships clean and battle-tested first.
 
 ### Exit Criteria
 - Updating a route port or upstream in Hoopa propagates automatically to all saved `exec` / `--launch` invocations (built-in and custom `env.profiles`) with zero edits to external configs.
 - `doctor` accurately attributes verified client paths and catches bypass / `NO_PROXY` leaks in invalid-port trials.
-- Userspace Tailscale outbound connects without root and coexists cleanly with host Tailnet traffic; temporary Tailnet gates expose declared loopback ports over Tailnet, enforce TTL expiry (including across daemon restarts), and never enable public Funnel by default.
+- Userspace Tailscale outbound connects without root and coexists with host Tailnet traffic. Temporary Gates expose declared loopback ports to the private Tailnet and enforce TTL expiry across daemon restarts. Hoopa never enables or supports public Funnel and rejects host ports with Funnel enabled.
 - Live Tier 3 dogfooding validates real subscriptions, real notifications, and daily SSH workflows before cutting a public release.
 
 ---
