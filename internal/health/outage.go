@@ -106,6 +106,7 @@ type OutageRoute struct {
 	store.ProvenanceRoute
 	Status                 string // "available" represents a verified, published route.
 	Reason                 string
+	IneligibleReason       string
 	CurrentCandidateDigest string // Optional membership to compare against the last probe.
 }
 
@@ -119,6 +120,7 @@ type OutagePool struct {
 	store.ProvenancePool
 	Status                 string
 	Reason                 string
+	IneligibleReason       string
 	CurrentCandidateDigest string
 }
 
@@ -239,6 +241,9 @@ func ReconcileOutageInventoryWithPools(inventory OutageInventory, previousRoutes
 }
 
 func (p OutagePool) ineligibleReason() string {
+	if p.IneligibleReason != "" {
+		return p.IneligibleReason
+	}
 	reason := poolIneligibleReason(p.Status, p.Reason, p.EmptyRejected)
 	switch {
 	case reason != "":
@@ -251,6 +256,9 @@ func (p OutagePool) ineligibleReason() string {
 }
 
 func (r OutageRoute) ineligibleReason() string {
+	if r.IneligibleReason != "" {
+		return r.IneligibleReason
+	}
 	reason := routeIneligibleReason(r.Type, r.Status, r.Reason, r.EmptyRejected)
 	switch {
 	case reason != "":
@@ -282,7 +290,7 @@ func (out *RoundEvaluationOutput) reconcileScope(state OutageTrackState, scope, 
 	switch reason {
 	case "unpublished", "empty_rejected", "core_stopped", "removed":
 		supersede = true
-	case "external_route", "isolated", "no_eligible_candidates":
+	case "external_route", "isolated", "no_eligible_candidates", "private_tailscale_outbound":
 		supersede = kind == SupersedeRouteOutage || kind == SupersedePoolOutage
 	}
 	if state.Open && supersede {

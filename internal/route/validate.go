@@ -61,7 +61,8 @@ func ValidateNamespacedNode(node string) error {
 }
 
 // ValidateSelectionNode verifies that a persisted route or pool selection targets
-// either a namespaced remote node or a managed auto/pool group.
+// either a namespaced remote node, a local compiled Tailscale outbound, or a
+// managed auto/pool group.
 func ValidateSelectionNode(node string) error {
 	for _, prefix := range []string{"hoopa-auto::", "hoopa-pool::", "hoopa-pool-auto::"} {
 		if target, ok := strings.CutPrefix(node, prefix); ok {
@@ -70,6 +71,9 @@ func ValidateSelectionNode(node string) error {
 			}
 			return nil
 		}
+	}
+	if strings.HasPrefix(node, "hoopa-ts-") {
+		return store.ValidateTailscaleProxyName(node)
 	}
 	return ValidateNamespacedNode(node)
 }
@@ -80,7 +84,7 @@ func (r Route) Validate() error {
 	}
 	switch r.Type {
 	case External:
-		if r.ListenHost != "" || r.ListenPort != 0 || len(r.Subscriptions) != 0 || len(r.Tiers) != 0 ||
+		if r.ListenHost != "" || r.ListenPort != 0 || len(r.Subscriptions) != 0 || len(r.Tailscale) != 0 || len(r.Tiers) != 0 ||
 			len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 ||
 			r.EmptyPolicy != "" || r.Strategy != "" || r.StrategyOptions != nil ||
 			r.RuleMode != "" || r.RuleSource != "" || r.DefaultTarget != "" {
@@ -108,6 +112,9 @@ func (r Route) validateManaged() error {
 	default:
 		return invalidf("route %q empty_policy must be block or reject", r.Name)
 	}
+	if len(r.Tailscale) > 0 && r.Type != Pinned {
+		return invalidf("route %q tailscale outbounds are only supported on pinned routes (use a named pool for rule-routed routes)", r.Name)
+	}
 	if len(r.Tiers) > 0 {
 		if r.Type != Pinned {
 			return invalidf("route %q tiers are only supported on pinned routes", r.Name)
@@ -115,8 +122,8 @@ func (r Route) validateManaged() error {
 		if len(r.Tiers) > 8 {
 			return invalidf("route %q supports at most 8 failover tiers", r.Name)
 		}
-		if len(r.Subscriptions) != 0 || len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 {
-			return invalidf("route %q tiers cannot be combined with top-level subscriptions or filter", r.Name)
+		if len(r.Subscriptions) != 0 || len(r.Tailscale) != 0 || len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 {
+			return invalidf("route %q tiers cannot be combined with top-level subscriptions, tailscale, or filter", r.Name)
 		}
 		if r.Strategy != "" && r.Strategy != "fallback" {
 			return invalidf("tiered pinned route %q strategy must be omitted or fallback", r.Name)
@@ -143,8 +150,8 @@ func (r Route) validateManaged() error {
 		}
 	} else {
 		pureDispatcher := r.IsPureDispatcher()
-		if len(r.Subscriptions) == 0 && !pureDispatcher {
-			return invalidf("route %q requires at least one subscription", r.Name)
+		if len(r.Subscriptions) == 0 && len(r.Tailscale) == 0 && !pureDispatcher {
+			return invalidf("route %q requires at least one subscription or tailscale outbound", r.Name)
 		}
 		if pureDispatcher {
 			if len(r.Filter.Include) != 0 || len(r.Filter.Exclude) != 0 || len(r.Filter.Nodes) != 0 ||
@@ -157,7 +164,10 @@ func (r Route) validateManaged() error {
 				return invalidf("route %q has an invalid subscription name", r.Name)
 			}
 		}
-		if err := validateFilter(fmt.Sprintf("route %q", r.Name), r.Filter, r.Subscriptions); err != nil {
+		if err := validateTailscaleRefs(fmt.Sprintf("route %q", r.Name), r.Tailscale); err != nil {
+			return err
+		}
+		if err := validateFilterWithTailscale(fmt.Sprintf("route %q", r.Name), r.Filter, r.Subscriptions, r.Tailscale); err != nil {
 			return err
 		}
 		if err := validateStrategy(fmt.Sprintf("route %q", r.Name), r.EffectiveStrategy(), r.StrategyOptions); err != nil {
@@ -239,6 +249,12 @@ func matchesOne(patterns []*regexp.Regexp, name string) bool {
 // ValidateRoutes validates the whole desired route set against the actual
 // subscription declarations and the effective daemon/controller listen ports.
 func ValidateRoutes(routes []Route, cfg store.Config, daemonListen string, subscriptions map[string]struct{}) error {
+	return ValidateRoutesWithTailscale(routes, cfg, daemonListen, subscriptions, store.DefaultTailscaleConfig())
+}
+
+// ValidateRoutesWithTailscale validates routes including Tailscale outbound
+// references and userspace.outbound.listen port reservation.
+func ValidateRoutesWithTailscale(routes []Route, cfg store.Config, daemonListen string, subscriptions map[string]struct{}, tsCfg store.TailscaleConfig) error {
 	if daemonListen == "" {
 		daemonListen = cfg.Daemon.Listen
 	}
@@ -255,6 +271,17 @@ func ValidateRoutes(routes []Route, cfg store.Config, daemonListen string, subsc
 	}
 
 	ports := map[uint16]string{daemon.Port(): "daemon", controller.Port(): "core controller"}
+	if tsListen := tsCfg.ReservedOutboundListen(); tsListen != "" {
+		tsAP, err := store.ParseLoopbackAddrPort(tsListen)
+		if err != nil {
+			return err
+		}
+		if other, exists := ports[tsAP.Port()]; exists {
+			return invalidf("tailscale userspace outbound shares port %d with %q", tsAP.Port(), other)
+		}
+		ports[tsAP.Port()] = "tailscale userspace outbound"
+	}
+	tsOutbounds := tsCfg.DeclaredOutbounds()
 	names := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
 		if err := r.Validate(); err != nil {
@@ -277,6 +304,11 @@ func ValidateRoutes(routes []Route, cfg store.Config, daemonListen string, subsc
 		for _, sub := range r.AllSubscriptions() {
 			if _, exists := subscriptions[sub]; !exists {
 				return invalidf("route %q references undeclared subscription %q", r.Name, sub)
+			}
+		}
+		for _, ts := range r.Tailscale {
+			if _, exists := tsOutbounds[ts]; !exists {
+				return invalidf("route %q references undeclared or inactive tailscale outbound %q", r.Name, ts)
 			}
 		}
 	}

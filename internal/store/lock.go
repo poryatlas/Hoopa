@@ -470,6 +470,10 @@ func (l *ConfigLock) ReadPools() ([]byte, error) {
 	return l.root.ReadFile(PoolsFile)
 }
 
+func (l *ConfigLock) ReadTailscale() ([]byte, error) {
+	return l.root.ReadFile(TailscaleFile)
+}
+
 // RemoveRouteClearDefault journals the paired desired-state edit before
 // changing either file. On interruption a later exclusive lock can replay it.
 func (l *ConfigLock) RemoveRouteClearDefault(name string) error {

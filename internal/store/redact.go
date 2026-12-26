@@ -1,7 +1,10 @@
 package store
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -9,7 +12,7 @@ import (
 
 const redacted = "<redacted>"
 
-const credentialKeys = `secret|password|uuid|psk|auth[-_]str|private[-_]key|pre[-_]shared[-_]key|authorization|(?:access[-_]?)?token|api[-_]key|x[-_]api[-_]key|(?:raw|subscription|webhook)[-_]?(?:url|token|secret)|client[-_]secret|bot[-_]token|sign(?:ature)?|cookie|set[-_]cookie`
+const credentialKeys = `secret|password|uuid|psk|auth[-_]str|auth[-_]?key|private[-_]key|pre[-_]shared[-_]key|authorization|(?:(?:access|refresh|id)[-_]?)?token|api[-_]key|x[-_]api[-_]key|(?:raw|subscription|webhook)[-_]?(?:url|token|secret)|client[-_]secret|bot[-_]token|sign(?:ature)?|cookie|set[-_]cookie`
 
 const urlOpeners, urlClosers = "'([{", "')]}"
 
@@ -21,6 +24,7 @@ var (
 	credentialTextTightColon = regexp.MustCompile(`(?i)(\b(?:` + credentialKeys + `)\b["']?:)(?:"(?:\\.|[^"\\\r\n])*"|'(?:''|[^'\r\n])*'|[^: \t\r\n,;\]}][^ \t\r\n,;\]}]*)`)
 	authorizationText        = regexp.MustCompile(`(?i)(\bauthorization\b["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:''|[^'\r\n])*'|[^\r\n]+)`)
 	bearerToken              = regexp.MustCompile(`(?i)(\bBearer[ \t]+)[^\s"'<>\\,;\]}]+`)
+	tailscaleKeyToken        = regexp.MustCompile(`(?i)(?:tskey-[a-z0-9_-]+|gh[pousr]_[a-z0-9_]+|github_pat_[a-z0-9_]+)`)
 	urlSchemeStart           = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://`)
 	urlItemSeparator         = regexp.MustCompile(`[,;)\]}']['(\[{]*(?:[A-Za-z0-9_.-]+[:=]['(\[{]*)?$`)
 	privateKeyBlock          = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
@@ -28,6 +32,85 @@ var (
 
 // SensitiveField identifies structured credentials that are redacted in full.
 func SensitiveField(name string) bool { return credentialKey.MatchString(name) }
+
+// CredentialBearing reports recognized credentials in an identifier or endpoint,
+// including percent-escaped forms that can appear in HTTP paths.
+func CredentialBearing(value string, secrets ...string) bool {
+	for {
+		if Redact(value, secrets...) != value {
+			return true
+		}
+		decoded, err := url.PathUnescape(value)
+		if err != nil || decoded == value {
+			return false
+		}
+		value = decoded
+	}
+}
+
+// RedactIdentifier keeps ordinary scope names and gives sensitive names a
+// stable opaque identity for event matching, incident resolution and replay.
+func RedactIdentifier(value string, secrets ...string) string {
+	if CredentialBearing(value, secrets...) {
+		return "redacted-" + SHA256Hex([]byte(value))
+	}
+	return value
+}
+
+// RedactValue copies JSON-shaped data and scrubs credentials at every depth.
+// auth_url is handled as a regular URL, preserving a clean interactive login
+// URL while still redacting credentials in the URL or in extraSecrets.
+func RedactValue(v any, extraSecrets ...string) any {
+	switch typed := v.(type) {
+	case json.Number:
+		return typed
+	case json.RawMessage:
+		if !json.Valid(typed) {
+			return redacted
+		}
+		decoder := json.NewDecoder(bytes.NewReader(typed))
+		decoder.UseNumber()
+		var decoded any
+		if err := decoder.Decode(&decoded); err != nil {
+			return redacted
+		}
+		return RedactValue(decoded, extraSecrets...)
+	}
+	value := reflect.ValueOf(v)
+	switch value.Kind() {
+	case reflect.String:
+		return Redact(value.String(), extraSecrets...)
+	case reflect.Map:
+		if value.Type().Key().Kind() != reflect.String {
+			return v
+		}
+		var cleaned map[string]any
+		if !value.IsNil() {
+			cleaned = make(map[string]any, value.Len())
+			for iter := value.MapRange(); iter.Next(); {
+				key := iter.Key().String()
+				safeKey := Redact(key, extraSecrets...)
+				if SensitiveField(key) {
+					cleaned[safeKey] = redacted
+				} else {
+					cleaned[safeKey] = RedactValue(iter.Value().Interface(), extraSecrets...)
+				}
+			}
+		}
+		return cleaned
+	case reflect.Array, reflect.Slice:
+		if value.Kind() == reflect.Slice && value.IsNil() {
+			return v
+		}
+		cleaned := make([]any, value.Len())
+		for i := range cleaned {
+			cleaned[i] = RedactValue(value.Index(i).Interface(), extraSecrets...)
+		}
+		return cleaned
+	default:
+		return v
+	}
+}
 
 // Redact removes credentials from diagnostic text. Callers that handle
 // subscription URLs or other opaque secrets pass their original values so
@@ -48,6 +131,7 @@ func Redact(text string, sensitive ...string) string {
 	text = redactURLsInText(text, RedactURL)
 	text = authorizationText.ReplaceAllString(text, "${1}"+redacted)
 	text = bearerToken.ReplaceAllString(text, "${1}"+redacted)
+	text = tailscaleKeyToken.ReplaceAllString(text, redacted)
 	text = credentialLineAssign.ReplaceAllString(text, "${1}"+redacted)
 	text = credentialLineTightColon.ReplaceAllString(text, "${1}"+redacted)
 	text = credentialTextAssign.ReplaceAllString(text, "${1}"+redacted)

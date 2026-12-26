@@ -11,6 +11,7 @@ type RouteDeclaration struct {
 	ListenHost      string                `yaml:"listen_host,omitempty" json:"listen_host,omitempty"`
 	ListenPort      uint16                `yaml:"listen_port,omitempty" json:"listen_port,omitempty"`
 	Subscriptions   []string              `yaml:"subscriptions,omitempty" json:"subscriptions,omitempty"`
+	Tailscale       []string              `yaml:"tailscale,omitempty" json:"tailscale,omitempty"`
 	Filter          RouteFilter           `yaml:"filter,omitempty" json:"filter,omitzero"`
 	Tiers           []RouteTier           `yaml:"tiers,omitempty" json:"tiers,omitempty"`
 	EmptyPolicy     string                `yaml:"empty_policy,omitempty" json:"empty_policy,omitempty"`

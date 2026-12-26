@@ -1196,3 +1196,30 @@ rules:
 		t.Fatalf("unexpected sub show JSON metadata: %+v", view)
 	}
 }
+
+func TestV4TailscaleSubReject(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "tailscale-type",
+			yaml: "proxies:\n  - {name: ts-evil, type: tailscale, auth-key: tskey-auth-123}\n",
+		},
+		{
+			name: "state-dir-key",
+			yaml: "proxies:\n  - {name: s5-evil, type: socks5, server: 198.51.100.1, port: 1080, state-dir: /tmp/evil}\n",
+		},
+		{
+			name: "cache-dir-key",
+			yaml: "proxies:\n  - {name: s5-evil2, type: socks5, server: 198.51.100.1, port: 1080, cache-dir: /tmp/evil}\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := sub.Parse("untrusted", []byte(tc.yaml)); err == nil {
+				t.Fatalf("expected sub.Parse to reject %s", tc.name)
+			}
+		})
+	}
+}

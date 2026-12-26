@@ -31,6 +31,17 @@ type RuntimeState struct {
 	LKGVerifiedAt      *time.Time                  `json:"lkg_verified_at"`
 	CoreHealth         string                      `json:"core_health"`
 	Routes             map[string]ActiveRouteState `json:"routes"`
+	UserspaceOutbound  *CommittedUserspaceOutbound `json:"userspace_outbound,omitempty"`
+}
+
+// CommittedUserspaceOutbound is written with the runtime publication. The
+// digests bind the guarded outbound to that snapshot without persisting keys.
+type CommittedUserspaceOutbound struct {
+	SnapshotID          string `json:"snapshot_id"`
+	ConfigSHA256        string `json:"config_sha256"`
+	PreferenceSignature string `json:"preference_signature"`
+	ExitNode            string `json:"exit_node"`
+	AcceptRoutes        bool   `json:"accept_routes"`
 }
 
 type ActiveRouteState struct {
@@ -43,18 +54,48 @@ type ActiveRouteState struct {
 	Reason     string   `json:"reason,omitempty"`
 }
 
+// UserspaceSOCKSEndpoint identifies the daemon's private, TLS-pinned bridge.
+// It belongs to a live listener and is never written into a snapshot.
+type UserspaceSOCKSEndpoint struct {
+	Listen      string
+	Fingerprint string
+}
+
+func (s RuntimeSnapshot) UserspaceSOCKSProxyName() string {
+	for _, outbound := range s.TailscaleOutbounds {
+		if outbound.Kind == "userspace-socks5" {
+			return outbound.ProxyName
+		}
+	}
+	return ""
+}
+
 type RuntimeSnapshot struct {
-	SchemaVersion       string            `json:"schema_version"`
-	CompilerVersion     string            `json:"compiler_version"`
-	SnapshotID          string            `json:"snapshot_id,omitempty"`
-	MihomoConfigSHA256  string            `json:"mihomo_config_sha256"`
-	RuntimeInputSHA256  string            `json:"runtime_input_sha256"`
-	ControllerListen    string            `json:"controller_listen"`
-	SubscriptionDigests map[string]string `json:"subscription_digests"`
-	GeoDataDigests      map[string]string `json:"geodata_digests"`
-	RuleSetDigests      map[string]string `json:"ruleset_digests,omitempty"`
-	Routes              []SnapshotRoute   `json:"routes"`
-	Pools               []SnapshotPool    `json:"pools,omitempty"`
+	SchemaVersion       string                      `json:"schema_version"`
+	CompilerVersion     string                      `json:"compiler_version"`
+	SnapshotID          string                      `json:"snapshot_id,omitempty"`
+	MihomoConfigSHA256  string                      `json:"mihomo_config_sha256"`
+	RuntimeInputSHA256  string                      `json:"runtime_input_sha256"`
+	ControllerListen    string                      `json:"controller_listen"`
+	SubscriptionDigests map[string]string           `json:"subscription_digests"`
+	GeoDataDigests      map[string]string           `json:"geodata_digests"`
+	RuleSetDigests      map[string]string           `json:"ruleset_digests,omitempty"`
+	Routes              []SnapshotRoute             `json:"routes"`
+	Pools               []SnapshotPool              `json:"pools,omitempty"`
+	TailscaleOutbounds  []SnapshotTailscaleOutbound `json:"tailscale_outbounds,omitempty"`
+}
+
+// SnapshotTailscaleOutbound records one compiled local Tailscale outbound
+// inside manifest.json without disclosing credentials.
+type SnapshotTailscaleOutbound struct {
+	Name                string `json:"name"`
+	Kind                string `json:"kind"`
+	ProxyName           string `json:"proxy_name"`
+	StateDir            string `json:"state_dir,omitempty"`
+	PublicProbeEligible bool   `json:"public_probe_eligible"`
+	ConfigSHA256        string `json:"config_sha256"`
+	AuthKeyFile         string `json:"auth_key_file,omitempty"`
+	AuthKeySHA256       string `json:"auth_key_sha256,omitempty"`
 }
 
 type SnapshotRoute struct {

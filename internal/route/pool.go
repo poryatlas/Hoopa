@@ -93,10 +93,10 @@ func (p Pool) Validate() error {
 	default:
 		return invalidf("pool %q empty_policy must be block or reject", p.Name)
 	}
-	hasSubs := len(p.Subscriptions) > 0
+	hasLeafSources := len(p.Subscriptions) > 0 || len(p.Tailscale) > 0
 	hasPools := len(p.Pools) > 0
-	if hasSubs == hasPools {
-		return invalidf("pool %q must declare either subscriptions or pools (not both and not neither)", p.Name)
+	if hasLeafSources == hasPools {
+		return invalidf("pool %q must declare either subscriptions/tailscale or pools (not both and not neither)", p.Name)
 	}
 	if hasPools {
 		if len(p.Filter.Include) != 0 || len(p.Filter.Exclude) != 0 || len(p.Filter.Nodes) != 0 {
@@ -121,7 +121,10 @@ func (p Pool) Validate() error {
 				return invalidf("pool %q has an invalid subscription name", p.Name)
 			}
 		}
-		if err := validateFilter(fmt.Sprintf("pool %q", p.Name), p.Filter, p.Subscriptions); err != nil {
+		if err := validateTailscaleRefs(fmt.Sprintf("pool %q", p.Name), p.Tailscale); err != nil {
+			return err
+		}
+		if err := validateFilterWithTailscale(fmt.Sprintf("pool %q", p.Name), p.Filter, p.Subscriptions, p.Tailscale); err != nil {
 			return err
 		}
 	}
@@ -135,6 +138,12 @@ func (p Pool) FilterCandidates(available []string) []string {
 // ValidatePools verifies every pool declaration, global name uniqueness against
 // routes, subscription existence, and bounded acyclic DAG composition (<= MaxPoolDepth).
 func ValidatePools(pools []Pool, routes []Route, subscriptions map[string]struct{}) error {
+	return ValidatePoolsWithTailscale(pools, routes, subscriptions, nil)
+}
+
+// ValidatePoolsWithTailscale verifies pool declarations including declared
+// active Tailscale outbounds from config/tailscale.yaml.
+func ValidatePoolsWithTailscale(pools []Pool, routes []Route, subscriptions map[string]struct{}, tailscaleOutbounds map[string]store.DeclaredTailscaleOutbound) error {
 	routeNames := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
 		routeNames[r.Name] = struct{}{}
@@ -154,6 +163,11 @@ func ValidatePools(pools []Pool, routes []Route, subscriptions map[string]struct
 		for _, sub := range p.Subscriptions {
 			if _, ok := subscriptions[sub]; !ok {
 				return invalidf("pool %q references undeclared subscription %q", p.Name, sub)
+			}
+		}
+		for _, ts := range p.Tailscale {
+			if _, ok := tailscaleOutbounds[ts]; !ok {
+				return invalidf("pool %q references undeclared or inactive tailscale outbound %q", p.Name, ts)
 			}
 		}
 	}
@@ -253,7 +267,27 @@ func TopologicalPools(pools []Pool) ([]Pool, error) {
 	return ordered, nil
 }
 
+func validateTailscaleRefs(owner string, refs []string) error {
+	seen := make(map[string]struct{}, len(refs))
+	for _, alias := range refs {
+		if alias != "default" {
+			if err := store.ValidateTailscaleOutboundName(alias); err != nil {
+				return invalidf("%s has an invalid tailscale outbound name %q", owner, alias)
+			}
+		}
+		if _, dup := seen[alias]; dup {
+			return invalidf("%s lists duplicate tailscale outbound %q", owner, alias)
+		}
+		seen[alias] = struct{}{}
+	}
+	return nil
+}
+
 func validateFilter(owner string, filter Filter, subscriptions []string) error {
+	return validateFilterWithTailscale(owner, filter, subscriptions, nil)
+}
+
+func validateFilterWithTailscale(owner string, filter Filter, subscriptions, tailscale []string) error {
 	for _, patterns := range [][]string{filter.Include, filter.Exclude} {
 		for _, pattern := range patterns {
 			if _, err := regexp.Compile(pattern); err != nil {
@@ -262,6 +296,12 @@ func validateFilter(owner string, filter Filter, subscriptions []string) error {
 		}
 	}
 	for _, node := range filter.Nodes {
+		if alias, isTS := strings.CutPrefix(node, "hoopa-ts-"); isTS && alias != "" {
+			if !slices.Contains(tailscale, alias) {
+				return invalidf("%s filter.nodes references undeclared tailscale outbound %q", owner, node)
+			}
+			continue
+		}
 		sub, raw, ok := strings.Cut(node, "::")
 		if !ok || strings.TrimSpace(raw) == "" || !slices.Contains(subscriptions, sub) {
 			return invalidf("%s filter.nodes requires <subscription>::<node> in a declared subscription", owner)

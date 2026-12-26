@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -74,7 +75,7 @@ func Open(ctx context.Context, stateRoot *store.Root) (*Store, error) {
 		_ = writerDB.Close()
 		return nil, err
 	}
-	if migrated, err := ensurePoolScopeKinds(ctx, writerDB); err != nil {
+	if migrated, err := ensureExtendedScopeKinds(ctx, writerDB); err != nil {
 		_ = writerDB.Close()
 		return nil, err
 	} else if migrated {
@@ -247,154 +248,156 @@ func initLiveDB(ctx context.Context, db *sql.DB) (bool, error) {
 	return mutatedRows > 0, nil
 }
 
-// ensurePoolScopeKinds widens legacy outage_state/incidents/events CHECK
-// constraints to allow scope_kind='pool' without losing any historical rows.
-func ensurePoolScopeKinds(ctx context.Context, db *sql.DB) (migrated bool, retErr error) {
-	needs := func(table string) (bool, error) {
-		var ddl string
-		err := db.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&ddl)
-		if err != nil {
+// ensureExtendedScopeKinds widens the affected CHECK constraints independently.
+// The original table definitions preserve column defaults, foreign keys and any
+// other constraints. Rebuilding the tables also requires restoring their
+// explicit indexes and triggers and the events AUTOINCREMENT high-water mark.
+func ensureExtendedScopeKinds(ctx context.Context, db *sql.DB) (bool, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+
+	type check struct {
+		column string
+		values []string
+	}
+	tables := []struct {
+		name   string
+		checks []check
+	}{
+		{"outage_state", []check{
+			{"scope_kind", []string{"pool"}},
+			{"availability_state", []string{"ineligible"}},
+		}},
+		{"incidents", []check{{"scope_kind", []string{"pool", "gate"}}}},
+		{"events", []check{{"scope_kind", []string{"pool", "gate"}}}},
+	}
+	type rebuild struct{ table, ddl string }
+	var pending []rebuild
+	for _, table := range tables {
+		var original string
+		if err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, table.name).Scan(&original); err != nil {
 			return false, err
 		}
-		return ddl != "" && !strings.Contains(ddl, "'pool'"), nil
+		ddl := original
+		for _, constraint := range table.checks {
+			pattern := regexp.MustCompile(`(?i)CHECK\s*\(\s*` + constraint.column + `\s+IN\s*\(([^)]*)\)`)
+			match := pattern.FindStringSubmatchIndex(ddl)
+			if match == nil {
+				return false, fmt.Errorf("cannot find %s.%s CHECK constraint", table.name, constraint.column)
+			}
+			var added string
+			for _, value := range constraint.values {
+				token := "'" + value + "'"
+				if !strings.Contains(ddl[match[2]:match[3]], token) {
+					added += ", " + token
+				}
+			}
+			ddl = ddl[:match[3]] + added + ddl[match[3]:]
+		}
+		if ddl != original {
+			pending = append(pending, rebuild{table.name, ddl})
+		}
 	}
-	needOutage, err := needs("outage_state")
-	if err != nil {
-		return false, err
-	}
-	needIncidents, err := needs("incidents")
-	if err != nil {
-		return false, err
-	}
-	needEvents, err := needs("events")
-	if err != nil {
-		return false, err
-	}
-	if !needOutage && !needIncidents && !needEvents {
+	if len(pending) == 0 {
 		return false, nil
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+
+	// These are connection-scoped pragmas and must be set outside the
+	// transaction. Legacy rename keeps views and other tables' trigger bodies
+	// valid when the original table is temporarily absent.
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;`); err != nil {
 		return false, err
 	}
-	defer func() {
-		if _, fkErr := db.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`); fkErr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("re-enable foreign_keys: %w", fkErr))
+	migrationErr := func() error {
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
 		}
+		defer tx.Rollback()
+		for _, item := range pending {
+			if err := rebuildTelemetryTable(ctx, tx, item.table, item.ddl); err != nil {
+				return fmt.Errorf("migrate %s CHECK constraints: %w", item.table, err)
+			}
+		}
+		var table string
+		switch err := tx.QueryRowContext(ctx, `SELECT "table" FROM pragma_foreign_key_check LIMIT 1`).Scan(&table); {
+		case err == nil:
+			return fmt.Errorf("foreign key violation in %s after telemetry migration", table)
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		if _, err := BumpCommitSeqTx(ctx, tx, nil, false); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}()
+	_, restoreErr := conn.ExecContext(context.Background(), `PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;`)
+	return migrationErr == nil, errors.Join(migrationErr, restoreErr)
+}
 
-	tx, err := db.BeginTx(ctx, nil)
+func rebuildTelemetryTable(ctx context.Context, tx *sql.Tx, table, ddl string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT sql FROM sqlite_master
+		WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL
+		ORDER BY type, name`, table)
 	if err != nil {
-		return false, err
+		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer rows.Close()
+	var objects []string
+	for rows.Next() {
+		var stmt string
+		if err := rows.Scan(&stmt); err != nil {
+			return err
+		}
+		objects = append(objects, stmt)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
 
-	if needOutage {
-		for _, stmt := range []string{
-			`CREATE TABLE outage_state_v2 (
-				scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool')),
-				scope_name TEXT NOT NULL,
-				availability_state TEXT NOT NULL CHECK (availability_state IN ('healthy', 'degraded', 'outage', 'indeterminate', 'unknown', 'ineligible')),
-				reason TEXT NOT NULL DEFAULT '',
-				epoch_key TEXT NOT NULL DEFAULT '',
-				candidate_digest TEXT NOT NULL DEFAULT '',
-				current_candidate_digest TEXT NOT NULL DEFAULT '',
-				consecutive_fail_rounds INTEGER NOT NULL DEFAULT 0,
-				first_fail_round_at TEXT,
-				last_fail_round_at TEXT,
-				last_round_id INTEGER REFERENCES outage_rounds(round_id),
-				last_probe_at TEXT,
-				last_probed_state TEXT NOT NULL DEFAULT '',
-				last_probed_reason TEXT NOT NULL DEFAULT '',
-				PRIMARY KEY (scope_kind, scope_name)
-			)`,
-			`INSERT INTO outage_state_v2 SELECT scope_kind, scope_name, availability_state, reason, epoch_key, candidate_digest, current_candidate_digest, consecutive_fail_rounds, first_fail_round_at, last_fail_round_at, last_round_id, last_probe_at, last_probed_state, last_probed_reason FROM outage_state`,
-			`DROP TABLE outage_state`,
-			`ALTER TABLE outage_state_v2 RENAME TO outage_state`,
-		} {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				return false, fmt.Errorf("migrate outage_state scope_kind: %w", err)
-			}
+	var sequence sql.NullInt64
+	if table == "events" {
+		if err := tx.QueryRowContext(ctx, `SELECT MAX(seq) FROM sqlite_sequence WHERE name = ?`, table).Scan(&sequence); err != nil {
+			return err
 		}
 	}
-	if needIncidents {
-		for _, stmt := range []string{
-			`CREATE TABLE incidents_v2 (
-				occurrence_id TEXT PRIMARY KEY,
-				incident_key TEXT NOT NULL,
-				event_type TEXT NOT NULL,
-				severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
-				scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool', 'core')),
-				scope_name TEXT NOT NULL,
-				affected_routes_json TEXT NOT NULL,
-				state TEXT NOT NULL CHECK (state IN ('open', 'resolved', 'superseded', 'completed')),
-				superseded_by_occurrence_id TEXT,
-				occurrence_count INTEGER NOT NULL DEFAULT 1,
-				last_source_key TEXT NOT NULL,
-				first_seen_at TEXT NOT NULL,
-				last_seen_at TEXT NOT NULL,
-				resolved_at TEXT
-			)`,
-			`INSERT INTO incidents_v2 SELECT occurrence_id, incident_key, event_type, severity, scope_kind, scope_name, affected_routes_json, state, superseded_by_occurrence_id, occurrence_count, last_source_key, first_seen_at, last_seen_at, resolved_at FROM incidents`,
-			`DROP TABLE incidents`,
-			`ALTER TABLE incidents_v2 RENAME TO incidents`,
-			`CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_open ON incidents(incident_key) WHERE state = 'open'`,
-		} {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				return false, fmt.Errorf("migrate incidents scope_kind: %w", err)
-			}
+
+	temp := table + "_migration"
+	columns := ddl[strings.IndexByte(ddl, '('):]
+	for _, stmt := range []string{
+		"CREATE TABLE " + temp + columns,
+		"INSERT INTO " + temp + " SELECT * FROM " + table,
+		"DROP TABLE " + table,
+		"ALTER TABLE " + temp + " RENAME TO " + table,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
 		}
 	}
-	if needEvents {
-		var maxEventSeq int64
-		var hasSeqTable int
-		_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`).Scan(&hasSeqTable)
-		if hasSeqTable > 0 {
-			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'events'`).Scan(&maxEventSeq)
-		}
-		var maxTableSeq int64
-		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(event_seq), 0) FROM events`).Scan(&maxTableSeq)
-		if maxTableSeq > maxEventSeq {
-			maxEventSeq = maxTableSeq
-		}
-		for _, stmt := range []string{
-			`CREATE TABLE events_v2 (
-				event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-				event_id TEXT NOT NULL UNIQUE,
-				source_key TEXT NOT NULL UNIQUE,
-				occurrence_id TEXT REFERENCES incidents(occurrence_id),
-				transition TEXT NOT NULL CHECK (transition IN ('opened', 'escalated', 'recovered', 'superseded', 'completed', 'test')),
-				event_type TEXT NOT NULL,
-				severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
-				scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool', 'core')),
-				scope_name TEXT NOT NULL,
-				summary TEXT NOT NULL,
-				context_json TEXT NOT NULL,
-				diagnostic_command TEXT NOT NULL,
-				doctor_command TEXT NOT NULL,
-				created_at TEXT NOT NULL
-			)`,
-			`INSERT INTO events_v2 SELECT event_seq, event_id, source_key, occurrence_id, transition, event_type, severity, scope_kind, scope_name, summary, context_json, diagnostic_command, doctor_command, created_at FROM events`,
-			`DROP TABLE events`,
-			`ALTER TABLE events_v2 RENAME TO events`,
-			`CREATE UNIQUE INDEX IF NOT EXISTS idx_events_occ_transition ON events(occurrence_id, transition) WHERE occurrence_id IS NOT NULL AND transition IN ('opened', 'recovered', 'superseded')`,
-		} {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				return false, fmt.Errorf("migrate events scope_kind: %w", err)
-			}
-		}
-		if maxEventSeq > 0 {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM sqlite_sequence WHERE name = 'events'`); err != nil {
-				return false, fmt.Errorf("reset events sqlite_sequence: %w", err)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO sqlite_sequence (name, seq) VALUES ('events', ?)`, maxEventSeq); err != nil {
-				return false, fmt.Errorf("restore events sqlite_sequence: %w", err)
-			}
+	for _, stmt := range objects {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
+
+	if sequence.Valid {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sqlite_sequence(name, seq)
+			SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)`,
+			table, sequence.Int64, table); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?`, sequence.Int64, table); err != nil {
+			return err
+		}
 	}
-	return true, nil
+	return nil
 }
 
 func validateStoredIntervals(ctx context.Context, tx *sql.Tx) error {

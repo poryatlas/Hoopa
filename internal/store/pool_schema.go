@@ -9,6 +9,7 @@ type PoolDeclaration struct {
 	Name            string                `yaml:"name" json:"name"`
 	Description     string                `yaml:"description,omitempty" json:"description,omitempty"`
 	Subscriptions   []string              `yaml:"subscriptions,omitempty" json:"subscriptions,omitempty"`
+	Tailscale       []string              `yaml:"tailscale,omitempty" json:"tailscale,omitempty"`
 	Filter          RouteFilter           `yaml:"filter,omitempty" json:"filter,omitzero"`
 	Pools           []string              `yaml:"pools,omitempty" json:"pools,omitempty"`
 	Strategy        string                `yaml:"strategy,omitempty" json:"strategy,omitempty"`
