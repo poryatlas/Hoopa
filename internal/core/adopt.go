@@ -23,11 +23,28 @@ var ErrIdentityUnverified = errors.New("Mihomo executable identity could not be 
 
 type CoreRuntimeState struct {
 	platform.ProcessIdentity
-	ExePath              string            `json:"exe_path"`
-	ControllerListen     string            `json:"controller_listen"`
-	LoadedGeoDataDigests map[string]string `json:"loaded_geodata_digests"`
-	LoadedRuleSetDigests map[string]string `json:"loaded_ruleset_digests,omitempty"`
-	StartedAt            time.Time         `json:"started_at"`
+	ExePath                  string            `json:"exe_path"`
+	ControllerListen         string            `json:"controller_listen"`
+	LoadedGeoDataDigests     map[string]string `json:"loaded_geodata_digests"`
+	LoadedRuleSetDigests     map[string]string `json:"loaded_ruleset_digests,omitempty"`
+	LoadedTailscaleOutbounds map[string]string `json:"loaded_tailscale_outbounds,omitempty"`
+	StartedAt                time.Time         `json:"started_at"`
+}
+
+// MihomoNativeTailscaleDigests fingerprints each native outbound's definition
+// and credential. It returns nil when the manifest has no native outbounds.
+func MihomoNativeTailscaleDigests(outbounds []store.SnapshotTailscaleOutbound) map[string]string {
+	var digests map[string]string
+	for _, ob := range outbounds {
+		if ob.Kind != "mihomo-native" {
+			continue
+		}
+		if digests == nil {
+			digests = make(map[string]string)
+		}
+		digests[ob.Name] = ob.ConfigSHA256 + ":" + ob.AuthKeySHA256
+	}
+	return digests
 }
 
 func ReadRuntime(state *store.Root) (*CoreRuntimeState, error) {

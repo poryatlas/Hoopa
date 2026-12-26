@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -31,8 +32,13 @@ type LaunchResult struct {
 }
 
 // CheckLaunchPaths is the read-only preflight for managed log and home paths.
-// The launch also verifies every descriptor before using it.
 func CheckLaunchPaths(state *store.Root) error {
+	return CheckLaunchPathsForManifest(state, store.RuntimeSnapshot{})
+}
+
+// CheckLaunchPathsForManifest also checks the egress directories the snapshot
+// will use. The launch verifies its descriptors again before using them.
+func CheckLaunchPathsForManifest(state *store.Root, manifest store.RuntimeSnapshot) error {
 	logFD, err := state.OpenDirFD(logDir)
 	if err == nil {
 		var st unix.Stat_t
@@ -56,15 +62,89 @@ func CheckLaunchPaths(state *store.Root) error {
 		return err
 	}
 	home, err := state.OpenDir(HomeDir)
+	if err == nil {
+		defer home.Close()
+		if _, err := checkHomeEntries(home); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return checkTailscaleEgressPaths(state, manifest.TailscaleOutbounds)
+}
+
+func checkTailscaleEgressPaths(state *store.Root, outbounds []store.SnapshotTailscaleOutbound) error {
+	if !slices.ContainsFunc(outbounds, func(ob store.SnapshotTailscaleOutbound) bool {
+		return ob.Kind == "mihomo-native"
+	}) {
+		return nil
+	}
+	egressFD, err := state.OpenDirFD("tailscale/egress")
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	defer home.Close()
-	_, err = checkHomeEntries(home)
-	return err
+	egressDir, err := store.RootFromDirFD(egressFD)
+	if err != nil {
+		return err
+	}
+	defer egressDir.Close()
+	for _, ob := range outbounds {
+		if ob.Kind != "mihomo-native" {
+			continue
+		}
+		if err := store.ValidateTailscaleOutboundName(ob.Name); err != nil {
+			return err
+		}
+		subFD, err := egressDir.OpenDirFD(ob.Name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		subFD.Close()
+	}
+	return nil
+}
+
+func prepareTailscaleEgressDirs(state *store.Root, manifest store.RuntimeSnapshot) (string, error) {
+	var native []store.SnapshotTailscaleOutbound
+	for _, ob := range manifest.TailscaleOutbounds {
+		if ob.Kind == "mihomo-native" {
+			native = append(native, ob)
+		}
+	}
+	if len(native) == 0 {
+		return "", nil
+	}
+	egressRoot, err := state.MkdirAll(path.Join("tailscale", "egress"))
+	if err != nil {
+		return "", err
+	}
+	defer egressRoot.Close()
+	if err := egressRoot.SetDirMode(store.PrivateDirMode); err != nil {
+		return "", err
+	}
+	egressPath := filepath.Join(state.Path(), "tailscale", "egress")
+	for _, ob := range native {
+		wantDir := filepath.Join(egressPath, ob.Name)
+		if ob.StateDir != wantDir {
+			return "", validationFailed("unexpected state-dir for Tailscale outbound " + ob.Name)
+		}
+		sub, err := egressRoot.MkdirAll(ob.Name)
+		if err != nil {
+			return "", err
+		}
+		if err := sub.SetDirMode(store.PrivateDirMode); err != nil {
+			sub.Close()
+			return "", err
+		}
+		sub.Close()
+	}
+	return egressPath, nil
 }
 
 func checkHomeEntries(home *store.Root) ([]string, error) {
@@ -220,11 +300,15 @@ func stageHome(state *store.Root, bundle store.SnapshotBundle) (err error) {
 
 // Start uses the caller's validated executable FD. The daemon must hold its
 // runtime mutex, publish the WAL, and verify any prior process has stopped.
-func Start(ctx context.Context, state *store.Root, runID string, bin *os.File, bundle store.SnapshotBundle, secret string, verify PeerVerifyFunc) (LaunchResult, error) {
+func Start(ctx context.Context, state *store.Root, runID string, bin *os.File, bundle store.SnapshotBundle, secret string, verify PeerVerifyFunc, endpoint *store.UserspaceSOCKSEndpoint) (LaunchResult, error) {
 	if err := ctx.Err(); err != nil {
 		return LaunchResult{}, err
 	}
 	if err := stageHome(state, bundle); err != nil {
+		return LaunchResult{}, err
+	}
+	safePaths, err := prepareTailscaleEgressDirs(state, bundle.Manifest)
+	if err != nil {
 		return LaunchResult{}, err
 	}
 	home, err := state.OpenPinnedSubdirFD(HomeDir)
@@ -256,22 +340,37 @@ func Start(ctx context.Context, state *store.Root, runID string, bin *os.File, b
 	if store.SHA256Hex(yamlBytes) != bundle.Manifest.MihomoConfigSHA256 {
 		return LaunchResult{}, store.ErrSnapshotCorrupt
 	}
-	if _, err := cfg.Seek(0, io.SeekStart); err != nil {
+	injected, authKeys, err := InjectTailscaleAuthKeys(yamlBytes, bundle.Manifest.TailscaleOutbounds)
+	if err != nil {
+		return LaunchResult{}, err
+	}
+	injected, err = BindUserspaceSOCKS(injected, bundle.Manifest, endpoint)
+	if err != nil {
+		return LaunchResult{}, err
+	}
+	launchConfigFD := cfg
+	if len(authKeys) > 0 || bundle.Manifest.UserspaceSOCKSProxyName() != "" {
+		launchConfigFD, err = openAnonymousMihomoConfig(injected)
+		if err != nil {
+			return LaunchResult{}, err
+		}
+		defer launchConfigFD.Close()
+	} else if _, err := cfg.Seek(0, io.SeekStart); err != nil {
 		return LaunchResult{}, err
 	}
 	sensitive, err := logSensitiveValues(yamlBytes, secret)
 	if err != nil {
 		return LaunchResult{}, err
 	}
-	log, err := startLogSink(ctx, state, runID, bundle.Manifest.SnapshotID, sensitive)
+	log, err := startLogSink(ctx, state, runID, bundle.Manifest.SnapshotID, append(sensitive, authKeys...))
 	if err != nil {
 		return LaunchResult{}, err
 	}
 	defer log.Close()
-	return startCore(ctx, state, bin, home, cfg, log, bundle.Manifest, secret, verify)
+	return startCore(ctx, state, bin, home, launchConfigFD, log, bundle.Manifest, secret, safePaths, verify)
 }
 
-func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.File, manifest store.RuntimeSnapshot, secret string, verify PeerVerifyFunc) (LaunchResult, error) {
+func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.File, manifest store.RuntimeSnapshot, secret, safePaths string, verify PeerVerifyFunc) (LaunchResult, error) {
 	var result LaunchResult
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -296,7 +395,11 @@ func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.F
 	}
 	defer errR.Close()
 	defer errW.Close()
-	cmd := exec.Command("/proc/self/exe", "_core-launch", "--live")
+	launchArgs := []string{"_core-launch", "--live"}
+	if safePaths != "" {
+		launchArgs = append(launchArgs, "--safe-paths="+safePaths)
+	}
+	cmd := exec.Command("/proc/self/exe", launchArgs...)
 	cmd.Env = BuildMihomoChildEnv(launchHome)
 	cmd.ExtraFiles = []*os.File{home, cfg, bin, goR, errW}
 	cmd.Stdout, cmd.Stderr = log, log
@@ -326,13 +429,18 @@ func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.F
 	if len(manifest.RuleSetDigests) > 0 {
 		rsDigests = maps.Clone(manifest.RuleSetDigests)
 	}
+	var tsDigests map[string]string
+	if len(manifest.TailscaleOutbounds) > 0 {
+		tsDigests = MihomoNativeTailscaleDigests(manifest.TailscaleOutbounds)
+	}
 	record := &CoreRuntimeState{
 		ProcessIdentity: platform.ProcessIdentity{
 			CoreIdentity: route.CoreIdentity{BootID: bootID, PID: pid, Starttime: start},
 			UID:          os.Geteuid(), ExeDev: uint64(binary.Dev), ExeIno: binary.Ino,
 		},
 		ExePath: bin.Name(), ControllerListen: manifest.ControllerListen,
-		LoadedGeoDataDigests: digests, LoadedRuleSetDigests: rsDigests, StartedAt: time.Now().UTC(),
+		LoadedGeoDataDigests: digests, LoadedRuleSetDigests: rsDigests,
+		LoadedTailscaleOutbounds: tsDigests, StartedAt: time.Now().UTC(),
 	}
 	if err := state.WriteJSONAtomic(RuntimeFile, record); err != nil {
 		return result, err
@@ -387,7 +495,7 @@ func logSensitiveValues(config []byte, secret string) ([]string, error) {
 			for i := 0; i < len(node.Content); i += 2 {
 				key := node.Content[i].Value
 				switch key {
-				case "uuid", "psk", "auth", "auth-str", "username", "token", "password", "private-key", "pre-shared-key":
+				case "uuid", "psk", "auth", "auth-str", "auth-key", "auth_key", "username", "token", "password", "private-key", "pre-shared-key":
 					walk(node.Content[i+1], true)
 				default:
 					walk(node.Content[i+1], sensitive || store.SensitiveField(key))

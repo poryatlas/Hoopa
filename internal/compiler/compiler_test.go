@@ -865,10 +865,6 @@ func TestMihomoCompilerValidate(t *testing.T) {
 			t.Fatalf("did not replace the pinned executable inode: %v", err)
 		}
 		decoy := t.TempDir()
-		badConfig := filepath.Join(decoy, "mihomo.yaml")
-		if err := os.WriteFile(badConfig, []byte("bad: ["), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		var output []byte
 		run := func(ctx context.Context, dir, config, bin *os.File) ([]byte, error) {
 			var actual unix.Stat_t
@@ -877,8 +873,11 @@ func TestMihomoCompilerValidate(t *testing.T) {
 				t.Fatalf("binary FD identity changed: %v", err)
 			}
 			defer swapTestPath(t, dir.Name(), decoy)()
-			defer swapTestPath(t, config.Name(), badConfig)()
-			var err error
+			const requiredSeals = unix.F_SEAL_WRITE | unix.F_SEAL_GROW | unix.F_SEAL_SHRINK | unix.F_SEAL_SEAL
+			seals, err := unix.FcntlInt(config.Fd(), unix.F_GET_SEALS, 0)
+			if err != nil || seals&requiredSeals != requiredSeals {
+				t.Fatalf("validation config must be anonymous and sealed (seals=%x): %v", seals, err)
+			}
 			output, err = runPinnedTestHelper(ctx, hoopa, dir, config, bin)
 			return output, err
 		}
@@ -886,7 +885,7 @@ func TestMihomoCompilerValidate(t *testing.T) {
 		defer cancel()
 		if err := Validate(ctx, openTestRoot(t, f.paths.TmpDir), pinned, c.SnapshotBundle, run); err != nil ||
 			!bytes.Contains(output, []byte("test is successful")) {
-			t.Fatalf("validation after binary, -d and -f swaps: %v\n%s", err, output)
+			t.Fatalf("validation with a sealed config after binary and -d swaps: %v\n%s", err, output)
 		}
 		f.assertNoState()
 	})

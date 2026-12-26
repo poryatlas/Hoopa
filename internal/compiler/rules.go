@@ -64,11 +64,33 @@ func compiledFromSubRule(entry sub.SubRule, target string) CompiledRule {
 	}
 }
 
+func tailscaleCoexistenceRules(coex store.EffectiveCoexistenceConfig) []CompiledRule {
+	var rules []CompiledRule
+	if coex.DirectTailnetCIDRs {
+		rules = append(rules,
+			CompiledRule{Source: "tailscale-coexistence", MatchType: "IP-CIDR", Value: "100.64.0.0/10", Target: "DIRECT", NoResolve: true},
+			CompiledRule{Source: "tailscale-coexistence", MatchType: "IP-CIDR6", Value: "fd7a:115c:a1e0::/48", Target: "DIRECT", NoResolve: true},
+		)
+	}
+	if coex.DirectTSNetSuffix {
+		rules = append(rules,
+			CompiledRule{Source: "tailscale-coexistence", MatchType: "DOMAIN-SUFFIX", Value: "ts.net", Target: "DIRECT"},
+		)
+	}
+	return rules
+}
+
 // compileSplitRules produces the ordered, deduplicated rule stack for a
 // rule-routed listener. In custom and hybrid modes, local priority is
 // whitelist -> reject -> blacklist -> gfwlist/subscription -> MATCH.
 func compileSplitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string) []CompiledRule {
-	rules := make([]CompiledRule, 0, len(p.Whitelist)+len(p.Reject)+len(p.Blacklist)+len(gfw.DirectDomains)+len(gfw.ProxyDomains)+len(subRules)+1)
+	return compileSplitRulesWithCoexistence(mode, p, gfw, subRules, target, store.EffectiveCoexistenceConfig{})
+}
+
+func compileSplitRulesWithCoexistence(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string, coex store.EffectiveCoexistenceConfig) []CompiledRule {
+	coexRules := tailscaleCoexistenceRules(coex)
+	rules := make([]CompiledRule, 0, len(coexRules)+len(p.Whitelist)+len(p.Reject)+len(p.Blacklist)+len(gfw.DirectDomains)+len(gfw.ProxyDomains)+len(subRules)+1)
+	rules = append(rules, coexRules...)
 	terminal := CompiledRule{Source: "match", MatchType: "MATCH", Target: "DIRECT"}
 	switch mode {
 	case "", "custom":
@@ -155,11 +177,16 @@ type RuleSetCompiledInput struct {
 // compileOrderedRules builds the Mihomo sub-rule sequence for rule_mode: rules
 // using routing.yaml's global ordered rules: list and the route's default_target.
 func compileOrderedRules(p policy.RoutingPolicy, gfw policy.GFWListRules, rsInput RuleSetCompiledInput, routeTarget, defaultTarget string, poolTargets map[string]string, routeNames map[string]struct{}) ([]CompiledRule, error) {
+	return compileOrderedRulesWithCoexistence(p, gfw, rsInput, routeTarget, defaultTarget, poolTargets, routeNames, store.EffectiveCoexistenceConfig{})
+}
+
+func compileOrderedRulesWithCoexistence(p policy.RoutingPolicy, gfw policy.GFWListRules, rsInput RuleSetCompiledInput, routeTarget, defaultTarget string, poolTargets map[string]string, routeNames map[string]struct{}, coex store.EffectiveCoexistenceConfig) ([]CompiledRule, error) {
 	resolvedDefault, err := resolveRuleTarget(defaultTarget, routeTarget, poolTargets, routeNames)
 	if err != nil {
 		return nil, err
 	}
-	rules := make([]CompiledRule, 0, len(p.Rules)+1)
+	coexRules := tailscaleCoexistenceRules(coex)
+	rules := make([]CompiledRule, 0, len(p.Rules)+len(coexRules)+1)
 	for _, entry := range p.Rules {
 		resolvedTarget, err := resolveRuleTarget(entry.Target, routeTarget, poolTargets, routeNames)
 		if err != nil {
@@ -207,6 +234,10 @@ func compileOrderedRules(p policy.RoutingPolicy, gfw policy.GFWListRules, rsInpu
 			rules = append(rules, compiledFromPolicyRule("rules", policy.Rule{Type: entry.Type, Value: entry.Value}, resolvedTarget))
 		}
 	}
+	// In rule_mode: rules, place Tailscale coexistence DIRECT rules after
+	// user-authored rules: and immediately before terminal MATCH so explicit
+	// user rules win while unmatched Tailnet traffic bypasses default_target.
+	rules = append(rules, coexRules...)
 	seen := make(map[string]struct{}, len(rules))
 	unique := rules[:0]
 	for _, entry := range rules {
@@ -229,6 +260,10 @@ func renderCompiledRules(compiled []CompiledRule) []string {
 
 func splitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string) []string {
 	return renderCompiledRules(compileSplitRules(mode, p, gfw, subRules, target))
+}
+
+func splitRulesWithCoexistence(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string, coex store.EffectiveCoexistenceConfig) []string {
+	return renderCompiledRules(compileSplitRulesWithCoexistence(mode, p, gfw, subRules, target, coex))
 }
 
 // PolicyTestResult describes the deterministic offline rule evaluation outcome
@@ -316,6 +351,11 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 	if err != nil {
 		return PolicyTestResult{}, err
 	}
+	tsCfg, _, err := store.LoadTailscaleConfig(lock.Root())
+	if err != nil {
+		return PolicyTestResult{}, err
+	}
+	coex := tsCfg.EffectiveCoexistence()
 	ruleMode := selected.EffectiveRuleMode()
 	base.RuleMode = ruleMode
 	var compiled []CompiledRule
@@ -340,7 +380,7 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 		if err != nil {
 			return PolicyTestResult{}, err
 		}
-		compiled, err = compileOrderedRules(routing, gfwlist, rsInput, routeTarget, selected.EffectiveDefaultTarget(), poolTargets, routeNames)
+		compiled, err = compileOrderedRulesWithCoexistence(routing, gfwlist, rsInput, routeTarget, selected.EffectiveDefaultTarget(), poolTargets, routeNames, coex)
 		if err != nil {
 			return PolicyTestResult{}, err
 		}
@@ -360,7 +400,7 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 			subRules = cached.Rules
 		}
 		target := "hoopa-route::" + selected.Name
-		compiled = compileSplitRules(ruleMode, routing, gfwlist, subRules, target)
+		compiled = compileSplitRulesWithCoexistence(ruleMode, routing, gfwlist, subRules, target, coex)
 	}
 
 	var geoSiteData, geoIPData []byte

@@ -18,6 +18,7 @@ import (
 
 type DryRunResult struct {
 	Action              string            `json:"action"`
+	PlannedExecMode     string            `json:"planned_exec_mode,omitempty"`
 	Starts              int               `json:"starts"`
 	Reloads             int               `json:"reloads"`
 	EphemeralSecret     bool              `json:"ephemeral_secret"`
@@ -91,6 +92,7 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 	}
 	candidate, err := Compile(lock, cache, Options{
 		DaemonListen:   daemonListen,
+		StateDir:       paths.StateDir,
 		PriorRoutes:    current.Routes,
 		Secret:         secret,
 		ActiveBreakers: activeBreakers,
@@ -113,6 +115,25 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 			return DryRunResult{}, invalidf("active snapshot is missing or corrupt")
 		}
 	}
+	nativeDigests := core.MihomoNativeTailscaleDigests(manifest.TailscaleOutbounds)
+	verified := prior.Manifest
+	if current.VerifiedAt == nil {
+		verified = store.RuntimeSnapshot{}
+		if current.LKGVerifiedAt != nil {
+			lkg := prior
+			if current.LKGSnapshotID != current.ActiveSnapshotID {
+				lkg, err = store.ReadSnapshot(state, current.LKGSnapshotID)
+				if err != nil {
+					return DryRunResult{}, invalidf("last known good snapshot is missing or corrupt")
+				}
+			}
+			verified = lkg.Manifest
+		}
+	}
+	plannedExecMode := ""
+	if verified.SnapshotID != "" && !maps.Equal(core.MihomoNativeTailscaleDigests(verified.TailscaleOutbounds), nativeDigests) {
+		plannedExecMode = "restart"
+	}
 	diff, err := compareSnapshots(prior, candidate.SnapshotBundle)
 	if err != nil {
 		return DryRunResult{}, err
@@ -131,6 +152,7 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 	if live != nil && !ephemeral && live.LoadedGeoDataDigests != nil &&
 		maps.Equal(live.LoadedGeoDataDigests, manifest.GeoDataDigests) &&
 		maps.Equal(live.LoadedRuleSetDigests, manifest.RuleSetDigests) &&
+		maps.Equal(live.LoadedTailscaleOutbounds, nativeDigests) &&
 		(identity.Dev != live.ExeDev || identity.Ino != live.ExeIno) {
 		taint, err := route.ReadSelectorTaint(state)
 		if err != nil {
@@ -154,10 +176,27 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 		listeners = append(listeners, plannedListener{r.Name, "tcp", r.ListenHost, r.ListenPort, r.ProxyURL})
 	}
 	return DryRunResult{
-		Action: "dry_run", EphemeralSecret: ephemeral, CandidateSnapshotID: manifest.SnapshotID,
+		Action: "dry_run", PlannedExecMode: plannedExecMode, EphemeralSecret: ephemeral, CandidateSnapshotID: manifest.SnapshotID,
 		MihomoConfigSHA256: manifest.MihomoConfigSHA256, RuntimeInputSHA256: manifest.RuntimeInputSHA256,
 		PlannedListeners: listeners, RouteDiff: diff,
 	}, nil
+}
+
+// NativeTailscaleOutboundChanged compares a desired definition and auth-key
+// reference with the active manifest using the compiler's outbound digest.
+func NativeTailscaleOutboundChanged(desired store.ExtraMihomoOutbound, active store.SnapshotTailscaleOutbound) bool {
+	if desired.AuthKeyFile != active.AuthKeyFile {
+		return true
+	}
+	_, digest, err := buildMihomoTailscaleProxyNode(desired, active.ProxyName, active.StateDir)
+	if err != nil || digest != active.ConfigSHA256 {
+		return true
+	}
+	if desired.AuthKeyFile == "" {
+		return false
+	}
+	key, err := store.ReadTailscaleAuthKeyFile(desired.AuthKeyFile)
+	return err == nil && store.SHA256Hex([]byte(key)) != active.AuthKeySHA256
 }
 
 func confirmLiveController(ctx context.Context, live *core.CoreRuntimeState, secret string) bool {
@@ -233,7 +272,7 @@ func diffConfigFor(config []byte) (diffConfig, error) {
 	}
 	// Remaining top-level settings are the scalar override fields. The
 	// effective log level has its own projection even when overridden.
-	for _, key := range []string{"mixed-port", "allow-lan", "mode", "external-controller", "secret", "profile", "proxy-groups", "listeners", "rules", "rule-providers"} {
+	for _, key := range []string{"mixed-port", "allow-lan", "mode", "external-controller", "secret", "profile", "proxy-groups", "listeners", "rules", "rule-providers", "dns"} {
 		delete(out.Extra, key)
 	}
 	return out, nil
@@ -258,6 +297,7 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 			fieldChange{"log_level", oldConfig.LogLevel != newConfig.LogLevel},
 			fieldChange{"override", !maps.EqualFunc(oldConfig.Extra, newConfig.Extra, reflect.DeepEqual)},
 			fieldChange{"proxy_definitions", !slices.EqualFunc(oldConfig.Proxies, newConfig.Proxies, reflect.DeepEqual)},
+			fieldChange{"tailscale_outbounds", !slices.Equal(prior.Manifest.TailscaleOutbounds, candidate.Manifest.TailscaleOutbounds)},
 		)
 	}
 	oldGroups := selectorByName(oldConfig.ProxyGroups)
