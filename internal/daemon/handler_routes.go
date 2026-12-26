@@ -416,6 +416,10 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	for _, proxy := range config.Proxies {
 		types[proxy.Name] = proxy.Type
 	}
+	if userspace := view.bundle.Manifest.UserspaceSOCKSProxyName(); userspace != "" {
+		// The durable reject placeholder still represents a SOCKS5 node.
+		types[userspace] = "socks5"
+	}
 	keyword := strings.ToLower(query.Get("q"))
 	nodes := make([]nodeView, 0, len(group.All))
 	for i, candidate := range group.All {
@@ -424,7 +428,9 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		}
 		subscription, raw, _ := strings.Cut(candidate, "::")
 		nodeType := types[candidate]
-		if childPool, isPool := strings.CutPrefix(candidate, "hoopa-pool::"); isPool {
+		if isTailscaleNode(candidate) {
+			subscription, raw = "", candidate
+		} else if childPool, isPool := strings.CutPrefix(candidate, "hoopa-pool::"); isPool {
 			subscription, raw, nodeType = "pool", childPool, "pool"
 		}
 		nodes = append(nodes, nodeView{

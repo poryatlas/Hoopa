@@ -14,6 +14,7 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/store"
+	"github.com/poryatlas/hoopa/internal/tailscale"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/sys/unix"
 )
@@ -109,6 +110,7 @@ type coreStartResult struct {
 	Core              coreIdentityView       `json:"core"`
 	VerifiedListeners []verifiedListener     `json:"verified_listeners"`
 	FallbackNotices   []store.FallbackNotice `json:"fallback_notices"`
+	gatePublication   *tailscale.ApplyPublication
 }
 
 func lifecycleResult(action string, result applyResult) coreStartResult {
@@ -116,6 +118,7 @@ func lifecycleResult(action string, result applyResult) coreStartResult {
 		Action: action, Starts: result.Starts, Reloads: result.Reloads, Generation: result.Generation,
 		SnapshotID: result.SnapshotID, Core: result.core,
 		VerifiedListeners: result.VerifiedListeners, FallbackNotices: result.FallbackNotices,
+		gatePublication: result.gatePublication,
 	}
 }
 
@@ -176,10 +179,7 @@ func (s *Server) startManagedCore(ctx context.Context) (any, error) {
 	}
 	if s.current.LKGSnapshotID == "" {
 		result, err := s.applyOperation(ctx, "core_start")
-		if err != nil {
-			return nil, err
-		}
-		return lifecycleResult("started", result), nil
+		return lifecycleResult("started", result), err
 	}
 	target := rollbackTarget{provenanceID: s.current.LKGProvenanceID}
 	target.bundle, err = s.managedBundle(s.current.LKGSnapshotID)
@@ -397,6 +397,11 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 
 func (s *Server) activateManagedCore(ctx context.Context, operation, mode string, work *activation, target rollbackTarget, retained bool, previous *string) (any, error) {
 	bundle := target.bundle
+	release, err := s.fenceGateBeforeBind(ctx, nil, bundle.Manifest, 0, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	stage := previous != nil && bundle.Manifest.SnapshotID != *previous
 	tx, err := s.beginCoreTransaction(ctx, operation, mode, work, target, stage)
 	if err != nil {

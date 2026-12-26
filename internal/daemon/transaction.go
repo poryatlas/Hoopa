@@ -17,6 +17,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/store"
+	"github.com/poryatlas/hoopa/internal/tailscale"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,9 +31,11 @@ type applyResult struct {
 	VerifiedListeners  []verifiedListener     `json:"verified_listeners"`
 	SelectionResults   []selectionResult      `json:"selection_results"`
 	FallbackNotices    []store.FallbackNotice `json:"fallback_notices"`
+	GateReconcileError string                 `json:"gate_reconcile_error,omitempty"`
 
-	record store.ApplyLastRecord
-	core   coreIdentityView
+	record          store.ApplyLastRecord
+	core            coreIdentityView
+	gatePublication *tailscale.ApplyPublication
 }
 
 type verifiedListener struct {
@@ -496,7 +499,14 @@ func (s *Server) clearPIDGuards() error {
 	return s.resetProbeBudgetLocked()
 }
 
+func gatePrebindInProgress() error {
+	return store.ControlError("gate_conflict", "Gate listener reservations are being reconciled", nil)
+}
+
 func (s *Server) reconcileOrBlockPendingTx(ctx context.Context, explicitRecovery bool) error {
+	if s.gatePrebind != nil {
+		return gatePrebindInProgress()
+	}
 	if s.pendingStateDirSync {
 		if err := s.syncState(); err != nil {
 			return txDiskError(err, "tx_finalization_failed")

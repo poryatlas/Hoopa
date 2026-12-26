@@ -204,7 +204,7 @@ func TestV2US1MeteringMihomoScenarioA(t *testing.T) {
 		return n == 1
 	})
 	replayed := v2MihomoCLIUsage(t, f, "summary")
-	if replayed.Totals != burst.Totals || v2MihomoSegment(t, f, process.PID) != segment {
+	if !reflect.DeepEqual(replayed.Totals, burst.Totals) || v2MihomoSegment(t, f, process.PID) != segment {
 		t.Fatalf("crash replay changed metered totals or segment: before=%+v after=%+v", burst.Totals, replayed.Totals)
 	}
 
@@ -654,7 +654,7 @@ func v2MihomoAssertBreakdowns(t *testing.T, f *us1Fixture, want v2MihomoBytes, p
 		v2MihomoAssertCounts(t, offline, want)
 		if live.Source != "live_daemon" || offline.Source != "offline_snapshot" ||
 			live.CommitSeq == nil || offline.CommitSeq == nil || live.By != by || offline.By != by ||
-			live.Totals != offline.Totals || !reflect.DeepEqual(live.Items, offline.Items) ||
+			!reflect.DeepEqual(live.Totals, offline.Totals) || !reflect.DeepEqual(live.Items, offline.Items) ||
 			live.Comparison == nil || !reflect.DeepEqual(live.Comparison, offline.Comparison) {
 			t.Fatalf("by-%s live and published reports differ: live=%+v offline=%+v", dim, live, offline)
 		}

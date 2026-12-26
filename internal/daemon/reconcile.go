@@ -361,6 +361,13 @@ func (s *Server) rollbackOrIsolate(ctx context.Context, tx store.ApplyTransactio
 	}
 	lkg := target.bundle
 	if lkg.Manifest.SnapshotID != "" {
+		if prechecked == nil {
+			release, err := s.fenceAutomaticRestore(ctx, lkg)
+			if err != nil {
+				return s.isolateOrStop(ctx, tx, work, recovered, "core_stopped", "gate_restore_conflict", false)
+			}
+			defer release()
+		}
 		hot, err := s.hotCompatible(work, lkg.Manifest)
 		if err == nil && hot && (prechecked == nil || target.mode == "reload") {
 			if prechecked == nil {
@@ -678,14 +685,26 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 		now := time.Now().UTC()
 		next.VerifiedAt = &now
 	}
-	if len(divergedUntaintedRoutes) == 0 {
+	refreshSOCKS := s.needsSOCKSBinding(bundle.Manifest)
+	if len(divergedUntaintedRoutes) == 0 && !refreshSOCKS {
 		if err := s.finishSelections(work, selections, routes, bundle.Manifest.Pools); err != nil {
 			return err
 		}
 		return s.passiveUpdate(next)
 	}
 
-	tx, err := s.newApplyTx(bundle.Manifest, s.current.ActiveProvenanceID, "metadata_only", work, platform.FileIdentity{})
+	mode := "metadata_only"
+	replay := divergedUntaintedRoutes
+	if refreshSOCKS {
+		release, err := s.fenceGateBeforeBind(ctx, nil, bundle.Manifest, 0, nil, false)
+		if err != nil {
+			return err
+		}
+		defer release()
+		mode = "reload"
+		replay = replayableNames(routes, bundle.Manifest.Pools)
+	}
+	tx, err := s.newApplyTx(bundle.Manifest, s.current.ActiveProvenanceID, mode, work, platform.FileIdentity{})
 	if err != nil {
 		return err
 	}
@@ -709,7 +728,12 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 		return s.passiveUpdate(next)
 	}
 	defer s.advanceEpoch()
-	err = s.replaySelections(ctx, work, routes, divergedUntaintedRoutes, selections, bundle.Manifest.Pools)
+	if refreshSOCKS {
+		err = s.reload(ctx, tx.TxID, work, bundle.Manifest.SnapshotID, bundle.YAML)
+	}
+	if err == nil {
+		err = s.replaySelections(ctx, work, routes, replay, selections, bundle.Manifest.Pools)
+	}
 	if err == nil {
 		err = s.finishSelections(work, selections, routes, bundle.Manifest.Pools)
 	}

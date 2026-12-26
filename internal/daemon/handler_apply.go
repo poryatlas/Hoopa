@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"reflect"
@@ -13,7 +14,9 @@ import (
 	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
+	"github.com/poryatlas/hoopa/internal/tailscale"
 	"golang.org/x/sys/unix"
 )
 
@@ -40,21 +43,79 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		prepareResponse(result, err).write(w)
 		return
 	}
+	ctx, cancel := s.shutdown.preflight(r.Context())
+	defer cancel()
+	if err := s.validateApplyGateMode(ctx); err != nil {
+		writeError(w, err)
+		return
+	}
 	s.mutation(w, r, func(ctx context.Context) (any, error) {
 		return s.apply(ctx)
 	})
 }
 
+func (s *Server) validateApplyGateMode(ctx context.Context) error {
+	if s.gate == nil {
+		return nil
+	}
+	lock, err := s.paths.LockConfigContext(ctx, false)
+	if err != nil {
+		return err
+	}
+	cfg, _, configErr := store.LoadTailscaleConfig(lock.Root())
+	if err := lock.Close(); err != nil {
+		return err
+	}
+	if configErr != nil {
+		// The compiler reports invalid desired config through its normal path.
+		return nil
+	}
+	return s.gate.ValidateApplyModeChange(cfg)
+}
+
+func gateOwnershipUnavailable(err error) bool {
+	var info *store.ErrorInfo
+	return errors.As(err, &info) && info.Details["reason"] == "gate_state_unavailable"
+}
+
+func (s *Server) reconcileGateAfterApply(ctx context.Context, publication *tailscale.ApplyPublication, snapshotID string) string {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	cleanup, stop := s.shutdown.preflight(cleanup)
+	defer stop()
+	err := s.gate.ReconcileAfterApply(cleanup, publication)
+	if snapshotID != "" && publication.UsesUserspaceOutbound() && s.gate.MihomoSOCKSEndpoint() == nil {
+		err = errors.Join(err, errors.New("the private Mihomo userspace SOCKS5 bridge is unavailable"))
+	}
+	if err != nil {
+		msg := s.gate.Redact(err.Error())
+		log.Printf("Tailscale Gate after apply: %s", msg)
+		return msg
+	}
+	return ""
+}
+
 type applyPlan struct {
-	candidate  compiler.Candidate
-	work       *activation
-	binary     *os.File
-	identity   platform.FileIdentity
-	mode       string
-	selections ManualSelections
-	replay     []string
-	affected   []string
-	operation  string
+	candidate     compiler.Candidate
+	outbound      *store.CommittedUserspaceOutbound
+	gateProxyPort uint16
+	work          *activation
+	binary        *os.File
+	identity      platform.FileIdentity
+	mode          string
+	selections    ManualSelections
+	replay        []string
+	affected      []string
+	operation     string
+}
+
+func sameApplyInputs(a, b compiler.Candidate) bool {
+	return a.DesiredInputsSHA256 == b.DesiredInputsSHA256 && a.ProvenanceID == b.ProvenanceID &&
+		reflect.DeepEqual(a.GateInputs.Tailscale, b.GateInputs.Tailscale)
+}
+
+func applyInputConflict() *store.ErrorInfo {
+	return store.ControlError("generation_conflict", "Desired inputs changed during apply", map[string]any{"reason": "concurrent_config_change"})
 }
 
 func (s *Server) apply(ctx context.Context) (applyResult, error) {
@@ -62,16 +123,15 @@ func (s *Server) apply(ctx context.Context) (applyResult, error) {
 }
 
 func (s *Server) applyOperation(ctx context.Context, operation string) (applyResult, error) {
-	secret, err := store.ReadCoreSecret(s.state)
-	if errors.Is(err, fs.ErrNotExist) {
-		secret, err = store.NewCoreSecret()
-	}
-	if err != nil {
-		return applyResult{}, err
-	}
-	prior, _ := s.managedBundle(s.current.ActiveSnapshotID)
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := ctx.Err(); err != nil {
+			return applyResult{}, err
+		}
+		secret, err := store.ReadCoreSecret(s.state)
+		if errors.Is(err, fs.ErrNotExist) {
+			secret, err = store.NewCoreSecret()
+		}
+		if err != nil {
 			return applyResult{}, err
 		}
 		work, err := s.inspectCore(ctx)
@@ -81,6 +141,7 @@ func (s *Server) applyOperation(ctx context.Context, operation string) (applyRes
 		if err != nil {
 			return applyResult{}, err
 		}
+		prior, _ := s.managedBundle(s.current.ActiveSnapshotID)
 		plan, err := s.planApply(ctx, work, secret, prior)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -119,10 +180,22 @@ func (s *Server) compile(lock *store.ConfigLock, secret string) (compiler.Candid
 	if err != nil {
 		return compiler.Candidate{}, err
 	}
-	return compiler.Compile(lock, cache, compiler.Options{
-		DaemonListen: s.effectiveListen(), PriorRoutes: s.current.Routes, Secret: secret,
+	candidate, err := compiler.Compile(lock, cache, compiler.Options{
+		DaemonListen: s.effectiveListen(), StateDir: s.paths.StateDir, PriorRoutes: s.current.Routes, Secret: secret,
 		ActiveBreakers: activeBreakers,
 	})
+	if err != nil {
+		return compiler.Candidate{}, err
+	}
+	// Include the file even when the compiler treats its contents as inert.
+	tsBytes, err := lock.Root().ReadFile(store.TailscaleFile)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return compiler.Candidate{}, err
+	}
+	if err == nil {
+		candidate.DesiredInputsSHA256 = store.SHA256Hex([]byte(candidate.DesiredInputsSHA256 + store.SHA256Hex(tsBytes)))
+	}
+	return candidate, nil
 }
 
 func (s *Server) planApply(ctx context.Context, work *activation, secret string, prior store.SnapshotBundle) (_ applyPlan, err error) {
@@ -132,11 +205,42 @@ func (s *Server) planApply(ctx context.Context, work *activation, secret string,
 	}
 	defer lock.Close()
 	plan := applyPlan{work: work, mode: "start"}
+	if s.gate != nil {
+		if tsCfg, _, configErr := store.LoadTailscaleConfig(lock.Root()); configErr == nil {
+			if err := s.gate.ValidateApplyModeChange(tsCfg); err != nil {
+				return applyPlan{}, err
+			}
+			host, hostErr := lock.LoadConfigWithDaemonListen(s.effectiveListen())
+			routes, routesErr := route.LoadRoutes(lock)
+			if hostErr == nil && routesErr == nil {
+				plan.gateProxyPort = tailscale.ExternalControlProxyPort(tsCfg, routes.Routes)
+				endpoints := store.RuntimeSnapshot{ControllerListen: host.Core.ControllerListen}
+				for _, r := range routes.Routes {
+					endpoints.Routes = append(endpoints.Routes, store.SnapshotRoute{
+						Name: r.Name, Type: string(r.Type), ListenPort: r.ListenPort, ProxyURL: r.ProxyURL,
+					})
+				}
+				if err := s.gate.CheckApplyCandidate(tsCfg, endpoints, host.Daemon.Listen, plan.gateProxyPort); err != nil {
+					return applyPlan{}, err
+				}
+			}
+		}
+	}
 	plan.candidate, err = s.compile(lock, secret)
 	if err != nil {
 		return applyPlan{}, err
 	}
 	manifest := plan.candidate.Manifest
+	if s.gate != nil {
+		plan.outbound, err = tailscale.UserspaceOutboundCommit(plan.candidate.GateInputs.Tailscale, manifest.SnapshotID)
+		if err != nil {
+			return applyPlan{}, err
+		}
+		plan.gateProxyPort = tailscale.ExternalControlProxyPort(plan.candidate.GateInputs.Tailscale, plan.candidate.GateInputs.Routes)
+		if err := s.gate.CheckApplyCandidate(plan.candidate.GateInputs.Tailscale, manifest, plan.candidate.Config.Daemon.Listen, plan.gateProxyPort); err != nil {
+			return applyPlan{}, err
+		}
+	}
 	if work.runtime != nil && manifest.ControllerListen != work.runtime.ControllerListen {
 		return applyPlan{}, errors.Join(store.ErrValidation, errors.New("cannot change core.controller_listen while Mihomo is running"))
 	}
@@ -174,15 +278,16 @@ func (s *Server) planApply(ctx context.Context, work *activation, secret string,
 			}
 		}
 	}
-	if err := s.validateBundle(ctx, validationBinary, plan.candidate.SnapshotBundle); err != nil {
+	if err := s.validateCandidate(ctx, validationBinary, plan.candidate.SnapshotBundle); err != nil {
 		return applyPlan{}, err
 	}
 	if plan.mode != "reload" {
-		if err := core.CheckLaunchPaths(s.state); err != nil {
+		if err := core.CheckLaunchPathsForManifest(s.state, manifest); err != nil {
 			return applyPlan{}, err
 		}
 	}
 	if plan.mode == "reload" && s.current.CoreHealth == "healthy" && !s.unreconciledCoreDrift.Load() &&
+		!s.needsSOCKSBinding(manifest) &&
 		prior.Manifest.RuntimeInputSHA256 == manifest.RuntimeInputSHA256 &&
 		s.verifyEndpoints(ctx, work, prior.Manifest, nil, false) == nil {
 		plan.mode = "metadata_only"
@@ -195,6 +300,7 @@ func (s *Server) planApply(ctx context.Context, work *activation, secret string,
 		plan.affected = sortedUnion(metadataChanges(prior.Manifest.Routes, manifest.Routes), plan.replay)
 		if manifest.SnapshotID == s.current.ActiveSnapshotID &&
 			plan.candidate.ProvenanceID == s.current.ActiveProvenanceID &&
+			reflect.DeepEqual(plan.outbound, s.current.UserspaceOutbound) &&
 			len(plan.replay) == 0 {
 			plan.mode = "noop"
 		}
@@ -228,8 +334,26 @@ func (s *Server) publishApply(ctx context.Context, plan applyPlan, secret string
 	}
 	bundle, work := plan.candidate.SnapshotBundle, plan.work
 	if plan.mode == "noop" {
+		if s.gate != nil {
+			release, err := s.fenceGateBeforeBind(ctx, &plan.candidate.GateInputs.Tailscale, bundle.Manifest, plan.gateProxyPort, nil, false)
+			if err != nil {
+				return zero, false, err
+			}
+			defer release()
+		}
+		lock, err := s.paths.LockConfigContext(ctx, true)
+		if err != nil {
+			return zero, false, err
+		}
+		defer lock.Close()
+		if err := s.checkStagedApplyInputs(ctx, lock, plan, secret); err != nil {
+			return zero, false, err
+		}
 		work.selections, work.notices = selectionSummary(plan.selections, bundle.Manifest.Routes, bundle.Manifest.Pools)
 		result, err := s.noChangeRecord(work, plan.operation, "noop", nil)
+		if s.gate != nil && err == nil {
+			result.gatePublication = s.commitGateApply(plan)
+		}
 		return result, false, err
 	}
 	tx, err := s.newApplyTx(bundle.Manifest, plan.candidate.ProvenanceID, plan.mode, work, plan.identity)
@@ -240,9 +364,42 @@ func (s *Server) publishApply(ctx context.Context, plan applyPlan, secret string
 	if tx.ExecMode == "metadata_only" {
 		tx.AffectedRoutes = plan.affected
 	}
-	retry, err := s.stageApply(ctx, &tx, plan, secret)
+	retry, err := s.stageApply(ctx, &tx, &plan, secret)
 	if err != nil || retry {
 		return zero, retry, err
+	}
+	var restartChecked bool
+	var restartValidationErr error
+	validateRestart := func() {
+		if plan.mode != "reload" {
+			return
+		}
+		restartChecked = true
+		if plan.identity.Dev != work.runtime.ExeDev || plan.identity.Ino != work.runtime.ExeIno {
+			restartValidationErr = s.validateCandidate(ctx, plan.binary, bundle)
+		}
+		if restartValidationErr == nil {
+			restartValidationErr = core.CheckLaunchPathsForManifest(s.state, bundle.Manifest)
+		}
+	}
+	release, err := s.fenceGateBeforeBind(ctx, &plan.candidate.GateInputs.Tailscale, bundle.Manifest, plan.gateProxyPort, validateRestart, false)
+	if err != nil {
+		return zero, false, err
+	}
+	defer release()
+	lock, err := s.paths.LockConfigContext(ctx, true)
+	if err != nil {
+		return zero, false, err
+	}
+	// Gate cleanup runs outside .config.lock. Validate the desired inputs
+	// again under the very same lock that covers the WAL write.
+	err = s.checkStagedApplyInputs(ctx, lock, plan, secret)
+	if err == nil {
+		err = s.beginTransaction(&tx)
+	}
+	lock.Close()
+	if err != nil {
+		return zero, false, err
 	}
 	defer s.advanceEpoch()
 	settlement, cancel := s.settlement(ctx)
@@ -265,8 +422,16 @@ func (s *Server) publishApply(ctx context.Context, plan applyPlan, secret string
 			break
 		}
 		// The old sink could not confirm redaction, so no reload was sent.
-		// Validate the restart binary before widening the WAL and stopping.
-		if err = s.validateBundle(settlement, plan.binary, bundle); err != nil {
+		// Restart is authorized only by its preflight checks.
+		if !restartChecked {
+			err = s.validateCandidate(settlement, plan.binary, bundle)
+		} else {
+			err = restartValidationErr
+			if err != nil {
+				err = store.ControlError("activation_failed", s.gate.Redact(err.Error()), nil)
+			}
+		}
+		if err != nil {
 			break
 		}
 		if err = s.widenTransaction(settlement, &tx, "restart", store.RuntimeSnapshot{}, plan.identity); err != nil {
@@ -276,10 +441,10 @@ func (s *Server) publishApply(ctx context.Context, plan applyPlan, secret string
 	case "restart":
 		err = s.stopAndDrain(settlement, work)
 		if err == nil {
-			err = s.launch(settlement, tx, work, plan.binary, bundle)
+			err = s.launchCandidate(settlement, tx, work, plan.binary, bundle)
 		}
 	case "start":
-		err = s.launch(settlement, tx, work, plan.binary, bundle)
+		err = s.launchCandidate(settlement, tx, work, plan.binary, bundle)
 	}
 	if err == nil && plan.mode != "metadata_only" {
 		err = s.verifyActivation(settlement, tx, work, bundle, work.starts > 0)
@@ -294,14 +459,37 @@ func (s *Server) publishApply(ctx context.Context, plan applyPlan, secret string
 	outcome := "applied"
 	if bundle.Manifest.SnapshotID == s.current.ActiveSnapshotID &&
 		plan.candidate.ProvenanceID == s.current.ActiveProvenanceID &&
+		reflect.DeepEqual(plan.outbound, s.current.UserspaceOutbound) &&
 		plan.mode == "metadata_only" {
 		outcome = "noop"
 	}
-	result, err := s.finishTransaction(tx, healthyState(s.current, bundle.Manifest, tx.CandidateProvenanceID), work, outcome, false, nil)
+	next := healthyState(s.current, bundle.Manifest, tx.CandidateProvenanceID)
+	next.UserspaceOutbound = plan.outbound
+	result, err := s.finishTransaction(tx, next, work, outcome, false, nil)
+	if s.gate != nil && s.current.CommittedTxID == tx.TxID && s.w2DirSyncPendingTxID.Load() == nil {
+		result.gatePublication = s.commitGateApply(plan)
+	}
 	return result, false, err
 }
 
-func (s *Server) stageApply(ctx context.Context, tx *store.ApplyTransaction, plan applyPlan, secret string) (retry bool, err error) {
+func (s *Server) checkStagedApplyInputs(ctx context.Context, lock *store.ConfigLock, plan applyPlan, secret string) error {
+	fresh, err := s.compile(lock, secret)
+	if errors.Is(err, store.ErrValidation) || (err == nil && !sameApplyInputs(fresh, plan.candidate)) {
+		return applyInputConflict()
+	}
+	if err != nil {
+		return err
+	}
+	if s.gate != nil {
+		outbound, err := tailscale.UserspaceOutboundCommit(fresh.GateInputs.Tailscale, fresh.Manifest.SnapshotID)
+		if err != nil || !reflect.DeepEqual(outbound, plan.outbound) {
+			return applyInputConflict()
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *Server) stageApply(ctx context.Context, tx *store.ApplyTransaction, plan *applyPlan, secret string) (retry bool, err error) {
 	if s.opts.beforeApplyLock != nil {
 		s.opts.beforeApplyLock(ctx)
 	}
@@ -319,7 +507,7 @@ func (s *Server) stageApply(ctx context.Context, tx *store.ApplyTransaction, pla
 		}
 		return false, err
 	}
-	if fresh.DesiredInputsSHA256 != plan.candidate.DesiredInputsSHA256 || fresh.ProvenanceID != plan.candidate.ProvenanceID {
+	if !sameApplyInputs(fresh, plan.candidate) {
 		return true, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -363,5 +551,32 @@ func (s *Server) stageApply(ctx context.Context, tx *store.ApplyTransaction, pla
 	if err := store.StageSnapshot(s.state, tx.TxID, bundle.Manifest, bundle.YAML); err != nil {
 		return false, err
 	}
-	return false, s.beginTransaction(tx)
+	return false, nil
+}
+
+func (s *Server) commitGateApply(plan applyPlan) *tailscale.ApplyPublication {
+	return s.gate.CommitApply(plan.candidate.GateInputs, s.current.Routes)
+}
+
+// The reservation remains visible through listener activation. Other runtime
+// mutations cannot begin during the brief release of runtimeMu for Gate cleanup.
+func (s *Server) fenceGateBeforeBind(ctx context.Context, cfg *store.TailscaleConfig, manifest store.RuntimeSnapshot, proxyPort uint16, validateRestart func(), restoring bool) (func(), error) {
+	if s.gate == nil {
+		return func() {}, nil
+	}
+	check, release, mayRevoke := s.gate.ReserveBeforeBind(cfg, manifest, s.effectiveListen(), proxyPort, restoring)
+	if mayRevoke && validateRestart != nil {
+		validateRestart()
+	}
+	s.gatePrebind = make(chan struct{})
+	s.runtimeMu.Unlock()
+	err := check(ctx)
+	s.runtimeMu.Lock()
+	close(s.gatePrebind)
+	s.gatePrebind = nil
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
