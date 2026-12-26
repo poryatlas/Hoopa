@@ -28,9 +28,10 @@ type Inventory struct {
 	Registrations map[string]string
 }
 type Binding struct {
-	Resolved route.ResolvedRoute
-	Core     platform.ProcessIdentity
-	Manifest store.SnapshotRoute
+	Resolved       route.ResolvedRoute
+	Core           platform.ProcessIdentity
+	Manifest       store.SnapshotRoute
+	localOutbounds map[string]store.SnapshotTailscaleOutbound
 }
 
 // Collect runs under the caller's shared configuration lock. It performs no
@@ -55,6 +56,7 @@ func Collect(ctx context.Context, cfg store.Config, routes []route.Route, resolv
 	}
 	var manifest store.RuntimeSnapshot
 	var published map[string]store.SnapshotRoute
+	var localOutbounds map[string]store.SnapshotTailscaleOutbound
 	var record *core.CoreRuntimeState
 	needsSnapshot := slices.ContainsFunc(names, func(n string) bool {
 		a, active := runtime.Routes[n]
@@ -71,6 +73,7 @@ func Collect(ctx context.Context, cfg store.Config, routes []route.Route, resolv
 		}
 		if err == nil {
 			manifest = bundle.Manifest
+			localOutbounds = publishedTailscaleOutbounds(manifest)
 			published = map[string]store.SnapshotRoute{}
 			for _, m := range bundle.Manifest.Routes {
 				if _, dup := published[m.Name]; dup {
@@ -131,14 +134,28 @@ func Collect(ctx context.Context, cfg store.Config, routes []route.Route, resolv
 			r.Availability = unavailable("identity_unverified")
 		default:
 			r.Availability = Result("pass", "available", "")
-			inv.Bindings[n] = Binding{Resolved: resolved, Core: record.ProcessIdentity, Manifest: m}
+			inv.Bindings[n] = Binding{Resolved: resolved, Core: record.ProcessIdentity, Manifest: m, localOutbounds: localOutbounds}
 		}
 		inv.Rows = append(inv.Rows, r)
 	}
 	if published != nil {
 		publishedNodes := make(map[string][]string)
-		if err := inv.projectPublication(ctx, manifest, runtime.ActiveProvenanceID, config, state, cache, now, publishedNodes); err != nil {
+		if err := inv.projectPublication(ctx, manifest, runtime.ActiveProvenanceID, config, state, cache, now, publishedNodes, localOutbounds); err != nil {
 			return Inventory{}, err
+		}
+		var desiredOutbounds map[string]store.DeclaredTailscaleOutbound
+		if slices.ContainsFunc(inv.Rows, func(row RouteReport) bool {
+			return row.Snapshot != nil && len(declarations[row.Name].Tailscale) > 0
+		}) {
+			if tsCfg, _, err := store.LoadTailscaleConfig(config); err == nil {
+				desiredOutbounds = tsCfg.DeclaredOutbounds()
+			}
+		}
+		changedOutbounds := make(map[string]bool)
+		if desiredOutbounds != nil {
+			for name, active := range localOutbounds {
+				changedOutbounds[name] = pendingOutboundDefinition(active, desiredOutbounds[active.Name])
+			}
 		}
 		for i := range inv.Rows {
 			if err := ctx.Err(); err != nil {
@@ -146,7 +163,12 @@ func Collect(ctx context.Context, cfg store.Config, routes []route.Route, resolv
 			}
 			row := &inv.Rows[i]
 			d := declarations[row.Name]
-			if row.Snapshot != nil && d.Name != "" && pendingBinding(cfg, d, published[row.Name], row.Snapshot, publishedNodes) {
+			if row.Snapshot == nil || d.Name == "" {
+				continue
+			}
+			active := published[row.Name]
+			if pendingBinding(cfg, d, active, row.Snapshot, publishedNodes, localOutbounds, desiredOutbounds) ||
+				slices.ContainsFunc(active.Candidates, func(node string) bool { return changedOutbounds[node] }) {
 				hint := "The route has unapplied changes. Review the declaration before running hoopa apply."
 				if prior := row.Availability.Hint; prior != nil {
 					hint = *prior + " " + hint
@@ -158,7 +180,7 @@ func Collect(ctx context.Context, cfg store.Config, routes []route.Route, resolv
 	return inv, ctx.Err()
 }
 
-func pendingBinding(cfg store.Config, desired route.Route, active store.SnapshotRoute, snapshot *Snapshot, publishedNodes map[string][]string) bool {
+func pendingBinding(cfg store.Config, desired route.Route, active store.SnapshotRoute, snapshot *Snapshot, publishedNodes map[string][]string, localOutbounds map[string]store.SnapshotTailscaleOutbound, desiredOutbounds map[string]store.DeclaredTailscaleOutbound) bool {
 	host, _ := store.ParseLoopbackAddr(desired.EffectiveListenHost(cfg))
 	bound, _ := store.ParseLoopbackAddr(active.ListenHost)
 	if host != bound || desired.ListenPort != active.ListenPort || desired.EffectiveEmptyPolicy() != active.EmptyPolicy ||
@@ -176,6 +198,11 @@ func pendingBinding(cfg store.Config, desired route.Route, active store.Snapshot
 			complete = false
 		}
 	}
+	for _, node := range active.Candidates {
+		if outbound, local := localOutbounds[node]; local && !slices.Contains(desired.Tailscale, outbound.Name) {
+			return true
+		}
+	}
 	available := active.Candidates
 	if complete {
 		available = nil
@@ -191,6 +218,20 @@ func pendingBinding(cfg store.Config, desired route.Route, active store.Snapshot
 			if route.ValidateNamespacedNode(node) == nil && !slices.Contains(desired.Subscriptions, name) {
 				return true
 			}
+		}
+		if len(desired.Tailscale) > 0 {
+			available = slices.Clone(available)
+		}
+	}
+	for _, alias := range desired.Tailscale {
+		name := "hoopa-ts-" + alias
+		if outbound, ok := desiredOutbounds[alias]; ok {
+			name = outbound.ProxyName
+		} else if _, published := localOutbounds[name]; desiredOutbounds != nil || !published {
+			continue
+		}
+		if !slices.Contains(available, name) {
+			available = append(available, name)
 		}
 	}
 	return !slices.Equal(desired.FilterCandidates(available), active.Candidates)

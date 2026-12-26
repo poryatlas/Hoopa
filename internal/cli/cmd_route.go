@@ -83,6 +83,10 @@ func routeCommand(inv Invocation, args []string) error {
 	case "show":
 		return showRoute(inv, lock, file.Routes[index])
 	case "remove":
+		file.Routes = slices.Delete(file.Routes, index, index+1)
+		if err := validateTailscaleRouteEdit(inv, lock, cfg, file.Routes); err != nil {
+			return err
+		}
 		clearedDefault := cfg.DefaultRoute == name
 		retireLock, err := inv.Paths.LockSubRetireContext(context.Background(), true)
 		if err != nil {
@@ -91,7 +95,6 @@ func routeCommand(inv Invocation, args []string) error {
 		if clearedDefault {
 			err = lock.RemoveRouteClearDefault(name)
 		} else {
-			file.Routes = slices.Delete(file.Routes, index, index+1)
 			err = saveRoutes(lock.Root(), file)
 		}
 		if err := errors.Join(err, retireLock.Close()); err != nil {
@@ -161,6 +164,18 @@ func routeIndex(routes []route.Route, name string) int {
 	return slices.IndexFunc(routes, func(declared route.Route) bool { return declared.Name == name })
 }
 
+func validateTailscaleRouteEdit(inv Invocation, lock *store.ConfigLock, cfg store.Config, routes []route.Route) error {
+	tsCfg, configured, err := store.LoadTailscaleConfig(lock.Root())
+	if err != nil || !configured {
+		return err
+	}
+	pools, err := route.LoadPools(lock)
+	if err != nil {
+		return err
+	}
+	return validateTailscaleConfigCrossRefs(inv.Paths, lock.Root(), cfg, routes, pools.Pools, tsCfg)
+}
+
 func openDiskRuntime(paths store.Paths) (route.DiskRuntime, error) {
 	root, err := store.OpenRoot(paths.StateDir, false)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -196,7 +211,11 @@ func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file ro
 	if err != nil {
 		return err
 	}
-	if err := route.ValidateRoutes(file.Routes, cfg, listen, subscriptions); err != nil {
+	tsCfg, configured, err := store.LoadTailscaleConfig(lock.Root())
+	if err != nil {
+		return err
+	}
+	if err := route.ValidateRoutesWithTailscale(file.Routes, cfg, listen, subscriptions, tsCfg); err != nil {
 		return err
 	}
 	poolsFile, err := route.LoadPools(lock)
@@ -214,6 +233,11 @@ func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file ro
 				return fmt.Errorf("%w: route %q default_target cannot target route %q; declare an internal pool instead", store.ErrValidation, name, candidate.DefaultTarget)
 			}
 			return fmt.Errorf("%w: route %q default_target references undeclared pool %q", store.ErrValidation, name, candidate.DefaultTarget)
+		}
+	}
+	if configured {
+		if err := validateTailscaleConfigCrossRefs(inv.Paths, lock.Root(), cfg, file.Routes, poolsFile.Pools, tsCfg); err != nil {
+			return err
 		}
 	}
 	disk, err := openDiskRuntime(inv.Paths)
@@ -286,6 +310,7 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 		wipe  bool
 	}{
 		{flag: "sub", clear: "clear-subs", dest: &candidate.Subscriptions},
+		{flag: "tailscale", clear: "clear-tailscale", dest: &candidate.Tailscale},
 		{flag: "include", clear: "clear-include", dest: &candidate.Filter.Include},
 		{flag: "exclude", clear: "clear-exclude", dest: &candidate.Filter.Exclude},
 		{flag: "node", clear: "clear-nodes", dest: &candidate.Filter.Nodes},

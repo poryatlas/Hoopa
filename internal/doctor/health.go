@@ -8,6 +8,8 @@ import (
 	"github.com/poryatlas/hoopa/internal/sub"
 )
 
+const PrivateTailscaleOutbound = "private_tailscale_outbound"
+
 // A nullable v0.2 field has two valid representations. Omission is a schema
 // error, distinct from an explicit null indicating absent evidence.
 type nullable[T any] struct {
@@ -89,7 +91,7 @@ func (n healthNode) project() (NodeSignal, error) {
 		"identity_unverified", "selector_write_unconfirmed", "snapshot_corrupt", "apply_in_progress", "isolation_unverified",
 		"partial_coverage", "subscription_outage", "all_candidates_failed", "startup_reset", "interrupted",
 		"local_network_loss", "insufficient_targets", "epoch_changed", "removed", "retired", "unsupported_route_type",
-		"controller_unresponsive", "rollback_failed_isolated", "selection_replay_failed", "unavailable":
+		"controller_unresponsive", "rollback_failed_isolated", "selection_replay_failed", "unavailable", PrivateTailscaleOutbound:
 	default:
 		n.Reason = "unknown_reason"
 	}

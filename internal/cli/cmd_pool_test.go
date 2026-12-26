@@ -27,6 +27,25 @@ func TestUnitOpsPoolAndPolicyRuleCLI(t *testing.T) {
 	f.call(0, "sub", "add", "sub-a", "--file", subPathA)
 	f.call(0, "sub", "add", "sub-b", "--file", subPathB)
 
+	t.Run("mixed subscription and Tailscale leaf", func(t *testing.T) {
+		f := us3NewCLI(t, home)
+		cfg := store.TailscaleConfig{Mode: "userspace"}
+		cfg.Userspace.Outbound.Enabled = true
+		writeCLITailscaleConfig(t, home, cfg)
+		help, _ := f.call(ExitOK, "pool", "add", "--help")
+		if !strings.Contains(help, "--sub <name>... [--tailscale <name>...]") {
+			t.Fatalf("pool help does not show mixed leaf members: %s", help)
+		}
+		f.call(ExitOK, "pool", "add", "mixed", "--sub", "sub-a", "--tailscale", "default")
+		show, _ := f.call(ExitOK, "pool", "show", "mixed")
+		for _, want := range []string{"Kind: leaf", "Subscriptions: sub-a", "Tailscale: default"} {
+			if !strings.Contains(show, want) {
+				t.Errorf("mixed pool missing %q: %s", want, show)
+			}
+		}
+		f.call(ExitOK, "pool", "remove", "mixed")
+	})
+
 	// Create leaf pools and composite pool.
 	out, _ := f.call(0, "pool", "add", "us-auto", "--sub", "sub-a", "--include", "HK", "--strategy", "url-test")
 	if !strings.Contains(out, "us-auto") {

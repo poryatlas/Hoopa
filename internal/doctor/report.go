@@ -5,6 +5,8 @@ import (
 	"cmp"
 	"slices"
 	"time"
+
+	"github.com/poryatlas/hoopa/internal/tailscale"
 )
 
 type Outcome string
@@ -23,18 +25,20 @@ type DirectErrorSummary struct {
 }
 
 type Report struct {
-	ObservedAt    time.Time            `json:"observed_at"`
-	Scope         string               `json:"scope"`
-	Source        string               `json:"source"`
-	EvidenceAt    *string              `json:"evidence_at"`
-	PublishedAt   *string              `json:"published_at"`
-	Subscriptions []SubscriptionHealth `json:"subscriptions"`
-	Mode          string               `json:"mode"`
-	Target        *string              `json:"target"`
-	Advisories    []string             `json:"advisories"`
-	Routes        []RouteReport        `json:"routes"`
-	DirectErrors  []DirectErrorSummary `json:"direct_errors,omitempty"`
-	Overall       string               `json:"overall"`
+	ObservedAt     time.Time                   `json:"observed_at"`
+	Scope          string                      `json:"scope"`
+	Source         string                      `json:"source"`
+	EvidenceAt     *string                     `json:"evidence_at"`
+	PublishedAt    *string                     `json:"published_at"`
+	Subscriptions  []SubscriptionHealth        `json:"subscriptions"`
+	Mode           string                      `json:"mode"`
+	Target         *string                     `json:"target"`
+	Advisories     []string                    `json:"advisories"`
+	Routes         []RouteReport               `json:"routes"`
+	DirectErrors   []DirectErrorSummary        `json:"direct_errors,omitempty"`
+	Tailscale      *tailscale.DiagnosticReport `json:"tailscale,omitempty"`
+	TailscaleCheck *Check                      `json:"tailscale_check,omitempty"`
+	Overall        string                      `json:"overall"`
 }
 type Check struct {
 	Status string  `json:"status"`
@@ -226,6 +230,19 @@ func (r *Report) Reduce() Outcome {
 			positive = true
 		default:
 			inconclusive = true
+		}
+	}
+	r.TailscaleCheck = nil
+	if r.Tailscale != nil {
+		check := checkTailscale(r.Tailscale)
+		r.TailscaleCheck = &check
+		switch check.Status {
+		case "fail":
+			failed = true
+		case "warn":
+			warning = true
+		case "pass":
+			positive = positive || len(r.Routes) == 0
 		}
 	}
 	switch {

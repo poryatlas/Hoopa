@@ -101,7 +101,7 @@ func (a App) Run(args []string) int {
 		}
 	}
 	switch rest[0] {
-	case "usage", "quota", "health", "events", "notify", "doctor":
+	case "usage", "quota", "health", "events", "notify", "doctor", "gate":
 		ctx, stop := WithSignalContext(context.Background())
 		defer stop()
 		inv.signalContext = ctx
@@ -113,9 +113,16 @@ func (a App) Run(args []string) int {
 		if errors.Is(err, context.Canceled) && errors.As(context.Cause(ctx), &interrupted) {
 			err = interrupted
 		}
+		if rest[0] == "gate" && err != nil {
+			return a.report(globals.json, err, tailscaleCLISecrets(inv.Paths)...)
+		}
 		return a.report(globals.json, err)
 	default:
-		return a.report(globals.json, command(inv, rest[1:]))
+		err := command(inv, rest[1:])
+		if rest[0] == "tailscale" && err != nil {
+			return a.report(globals.json, err, tailscaleCLISecrets(inv.Paths)...)
+		}
+		return a.report(globals.json, err)
 	}
 }
 
@@ -156,6 +163,10 @@ func (a App) command(name string) Command {
 		return routeCommand
 	case "pool":
 		return poolCommand
+	case "tailscale":
+		return tailscaleCommand
+	case "gate":
+		return a.gateCommand
 	case "sub":
 		return a.subCommand
 	case "policy":
@@ -313,6 +324,14 @@ func helpSynopsis(command []string) string {
 		return routeUsage
 	case "pool":
 		return poolSynopsis(op)
+	case "tailscale":
+		subOp := ""
+		if len(command) > 2 {
+			subOp = command[2]
+		}
+		return tailscaleSynopsis(op, subOp)
+	case "gate":
+		return gateSynopsis(op)
 	case "sub":
 		return subSynopsis(op)
 	case "policy":
@@ -416,7 +435,7 @@ func helpSynopsis(command []string) string {
 }
 
 func (a App) usage() string {
-	commands := []string{"help", "version", "route", "pool", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
+	commands := []string{"help", "version", "route", "pool", "tailscale", "gate", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
 		"groups", "nodes", "delay", "best", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "breaker", "doctor"}
 	for name := range a.Commands {
 		if !slices.Contains(commands, name) {
@@ -435,7 +454,7 @@ func (a App) usageError(message string) error {
 	}
 }
 
-func (a App) report(asJSON bool, err error) int {
+func (a App) report(asJSON bool, err error, sensitive ...string) int {
 	if err == nil {
 		return ExitOK
 	}
@@ -448,12 +467,12 @@ func (a App) report(asJSON bool, err error) int {
 	}
 	info := describeError(err)
 	if asJSON {
-		if writeErr := WriteError(a.Stdout, err); writeErr != nil {
+		if writeErr := WriteError(a.Stdout, err, sensitive...); writeErr != nil {
 			fmt.Fprintln(a.Stderr, store.Redact(writeErr.Error()))
 			return ExitRuntime
 		}
 	} else {
-		fmt.Fprintln(a.Stderr, store.Redact(info.Message))
+		fmt.Fprintln(a.Stderr, store.Redact(info.Message, sensitive...))
 		if usage, ok := info.Details["usage"].(string); ok {
 			fmt.Fprintln(a.Stderr, usage)
 		}

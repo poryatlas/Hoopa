@@ -111,7 +111,11 @@ func reportDoctor(ctx context.Context, inv Invocation, r doctor.Report) error {
 	outcome := r.Reduce()
 	var buf bytes.Buffer
 	if inv.JSON {
-		if err := WriteSuccess(&buf, r); err != nil {
+		var secrets []string
+		if r.Tailscale != nil {
+			secrets = tailscaleCLISecrets(inv.Paths)
+		}
+		if err := WriteSuccess(&buf, r, secrets...); err != nil {
 			return reportDoctorError(ctx, inv, err)
 		}
 	} else {
@@ -156,6 +160,9 @@ func printDoctor(out *bytes.Buffer, r doctor.Report) {
 			fmt.Fprintf(out, "/%s  last probe %s", n.Reason, doctorValue(n.LastProbeAt))
 		}
 		fmt.Fprintln(out)
+		if n.NodeDetails != nil && n.Reason == doctor.PrivateTailscaleOutbound {
+			fmt.Fprintln(out, "    Private Tailscale outbounds are exempt from public internet probes.")
+		}
 	}
 	fmt.Fprintf(out, "Doctor %s  %s  %s  %s\n", r.Scope, r.Mode, r.Overall, r.ObservedAt.Format(time.RFC3339))
 	fmt.Fprintf(out, "Health source %s  observed %s  published %s\n", r.Source, doctorValue(r.EvidenceAt), doctorValue(r.PublishedAt))
@@ -225,5 +232,59 @@ func printDoctor(out *bytes.Buffer, r doctor.Report) {
 			fmt.Fprintf(out, "  %s  count=%d  %s\n", opsCell(item.Host), item.Count, opsCell(item.LastError))
 		}
 		fmt.Fprintln(out, "  Hint: inspect with 'hoopa policy test <host>' or add to blacklist / ordered rules.")
+	}
+	if ts := r.Tailscale; ts != nil {
+		fmt.Fprintf(out, "Tailscale  mode=%s  state=%s\n", ts.Mode, ts.ProviderState)
+		if r.TailscaleCheck != nil {
+			check("Provider check", *r.TailscaleCheck)
+		}
+		if ts.Node.DNSName != "" || len(ts.Node.TailscaleIPs) > 0 {
+			fmt.Fprintf(out, "  Node  dns=%s  ips=%v\n", ts.Node.DNSName, ts.Node.TailscaleIPs)
+		}
+		printTailscaleOutbound(out, ts.Node)
+		fmt.Fprintf(out, "  Coexistence  host_socket=%t  direct_cidrs=%t  direct_ts_net=%t\n",
+			ts.Coexistence.HostSocketPresent, ts.Coexistence.DirectTailnetCIDRs, ts.Coexistence.DirectTSNetSuffix)
+		fmt.Fprintf(out, "  Control proxy  mode=%s", ts.ControlProxy.Mode)
+		if ts.ControlProxy.Route != "" {
+			fmt.Fprintf(out, "  route=%s (%s)", ts.ControlProxy.Route, ts.ControlProxy.RouteStatus)
+		}
+		fmt.Fprintln(out)
+		if count := doctor.ActiveGateLeaseCount(ts); count == nil {
+			fmt.Fprintln(out, "  Gate leases (active count unknown)")
+		} else {
+			fmt.Fprintf(out, "  Gate leases (%d active)", *count)
+			if ts.EarliestGateExpiry != nil {
+				fmt.Fprintf(out, "  earliest expiry=%s", ts.EarliestGateExpiry.Format(time.RFC3339))
+			}
+			fmt.Fprintln(out)
+			for _, l := range ts.Leases {
+				fmt.Fprintf(out, "    %s  %s -> %s  remaining=%ds", l.Name, gateLeaseAddress(l, ts.Node.TailscaleIPs), l.Target, l.RemainingSec)
+				if l.CleanupFailed {
+					fmt.Fprint(out, "  cleanup_failed")
+				}
+				fmt.Fprintln(out)
+			}
+		}
+		if c := ts.Connectivity; c != nil {
+			fmt.Fprintf(out, "  Connectivity  udp=%s  ipv4=%s  ipv6=%s  symmetric_nat=%s  captive_portal=%s  preferred_derp=%d\n",
+				doctorValue(c.UDP), doctorValue(c.IPv4), doctorValue(c.IPv6), doctorValue(c.SymmetricNAT), doctorValue(c.CaptivePortal), c.PreferredDERP)
+			if c.NetcheckError != "" {
+				fmt.Fprintf(out, "    Netcheck  %s\n", c.NetcheckError)
+			}
+			printDERPLatencies(out, c)
+			for _, p := range c.ActivePeers {
+				fmt.Fprintf(out, "    Peer %s  %s\n", gatePeerName(p), gatePeerPath(p))
+			}
+		}
+		if len(ts.ExtraOutbounds) > 0 {
+			fmt.Fprintf(out, "  Extra Mihomo outbounds (%d)\n", len(ts.ExtraOutbounds))
+			for _, ex := range ts.ExtraOutbounds {
+				fmt.Fprintf(out, "    %s  state_dir_ready=%t  auth_key=%t  magic_dns=%t\n",
+					ex.Name, ex.StateDirReady, ex.AuthKeyConfigured, ex.MagicDNS)
+			}
+		}
+		if len(ts.Advisories) > 0 {
+			fmt.Fprintf(out, "  Advisories  %v\n", ts.Advisories)
+		}
 	}
 }

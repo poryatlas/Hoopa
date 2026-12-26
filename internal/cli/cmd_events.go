@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	eventsListSynopsis = "hoopa events [list] [--type <event-type>] [--severity info|warning|critical] [--scope-kind route|subscription|pool|core] [--scope <name>] [--state open|resolved|superseded|completed] [--after-seq <N>] [--limit <1..500>] [--offline] [--json]"
+	eventsListSynopsis = "hoopa events [list] [--type <event-type>] [--severity info|warning|critical] [--scope-kind route|subscription|pool|core|gate] [--scope <name>] [--state open|resolved|superseded|completed] [--after-seq <N>] [--limit <1..500>] [--offline] [--json]"
 	eventsShowSynopsis = "hoopa events show <event-id> [--offline] [--json]"
 )
 

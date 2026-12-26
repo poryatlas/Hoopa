@@ -111,10 +111,11 @@ func (o *observation) classify(c Connection) string {
 	m := o.binding.Manifest
 	var node, group bool
 	for _, hop := range c.Chains {
+		_, local := o.binding.localOutbounds[hop]
 		switch {
 		case hop != "" && hop == m.GroupName && !group:
 			group = true
-		case !node && route.ValidateNamespacedNode(hop) == nil && slices.Contains(m.Candidates, hop):
+		case !node && (local || route.ValidateNamespacedNode(hop) == nil) && slices.Contains(m.Candidates, hop):
 			node = true
 		default:
 			return ""

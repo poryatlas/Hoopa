@@ -14,7 +14,7 @@ import (
 
 const (
 	poolUsage    = "hoopa pool <add|update|remove|list|show> [args...]"
-	poolAddUsage = "hoopa pool add <name> (--sub <name>... | --pool <name>...) [flags]"
+	poolAddUsage = "hoopa pool add <name> (--sub <name>... [--tailscale <name>...] | --tailscale <name>... | --pool <name>...) [flags]"
 )
 
 func poolSynopsis(op string) string {
@@ -83,6 +83,15 @@ func poolCommand(inv Invocation, args []string) error {
 			return err
 		}
 		poolsFile.Pools = slices.Delete(poolsFile.Pools, index, index+1)
+		tsCfg, configured, err := store.LoadTailscaleConfig(lock.Root())
+		if err != nil {
+			return err
+		}
+		if configured {
+			if err := validateTailscaleConfigCrossRefs(inv.Paths, lock.Root(), cfg, routesFile.Routes, poolsFile.Pools, tsCfg); err != nil {
+				return err
+			}
+		}
 		if err := savePools(lock.Root(), poolsFile); err != nil {
 			return err
 		}
@@ -145,8 +154,17 @@ func editPool(inv Invocation, lock *store.ConfigLock, cfg store.Config, routes [
 	if err != nil {
 		return err
 	}
-	if err := route.ValidatePools(file.Pools, routes, subs); err != nil {
+	tsCfg, configured, err := store.LoadTailscaleConfig(lock.Root())
+	if err != nil {
 		return err
+	}
+	if err := route.ValidatePoolsWithTailscale(file.Pools, routes, subs, tsCfg.DeclaredOutbounds()); err != nil {
+		return err
+	}
+	if configured {
+		if err := validateTailscaleConfigCrossRefs(inv.Paths, lock.Root(), cfg, routes, file.Pools, tsCfg); err != nil {
+			return err
+		}
 	}
 	if add {
 		// Ensure the pool name does not collide with a published or in-flight route.
@@ -222,6 +240,7 @@ func parsePoolEdit(candidate *route.Pool, op string, args []string) error {
 		wipe  bool
 	}{
 		{flag: "sub", clear: "clear-subs", dest: &candidate.Subscriptions},
+		{flag: "tailscale", clear: "clear-tailscale", dest: &candidate.Tailscale},
 		{flag: "pool", clear: "clear-pools", dest: &candidate.Pools},
 		{flag: "include", clear: "clear-include", dest: &candidate.Filter.Include},
 		{flag: "exclude", clear: "clear-exclude", dest: &candidate.Filter.Exclude},
@@ -367,10 +386,16 @@ func listPools(inv Invocation, pools []route.Pool) error {
 	tw := opsTable(inv.Stdout)
 	fmt.Fprintln(tw, "NAME\tKIND\tSTRATEGY\tMEMBERS\tEMPTY")
 	for _, p := range sorted {
-		members := strings.Join(p.Subscriptions, ",")
+		var parts []string
 		if p.IsComposite() {
-			members = strings.Join(p.Pools, ",")
+			parts = p.Pools
+		} else {
+			parts = append(parts, p.Subscriptions...)
+			for _, ts := range p.Tailscale {
+				parts = append(parts, "tailscale:"+ts)
+			}
 		}
+		members := strings.Join(parts, ",")
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", opsCell(p.Name), p.Kind(), p.EffectiveStrategy(), opsCell(members), p.EffectiveEmptyPolicy())
 	}
 	return tw.Flush()
@@ -391,7 +416,12 @@ func showPool(inv Invocation, p route.Pool) error {
 	if p.IsComposite() {
 		fmt.Fprintf(&out, "Child pools: %s\n", opsCell(strings.Join(p.Pools, ", ")))
 	} else {
-		fmt.Fprintf(&out, "Subscriptions: %s\n", opsCell(strings.Join(p.Subscriptions, ", ")))
+		if len(p.Subscriptions) > 0 {
+			fmt.Fprintf(&out, "Subscriptions: %s\n", opsCell(strings.Join(p.Subscriptions, ", ")))
+		}
+		if len(p.Tailscale) > 0 {
+			fmt.Fprintf(&out, "Tailscale: %s\n", opsCell(strings.Join(p.Tailscale, ", ")))
+		}
 		if len(p.Filter.Include) > 0 {
 			fmt.Fprintf(&out, "Filter include: %s\n", opsCell(strings.Join(p.Filter.Include, ", ")))
 		}

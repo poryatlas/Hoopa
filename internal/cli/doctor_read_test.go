@@ -104,6 +104,59 @@ func doctorDiscoveryMatrix(t *testing.T) {
 
 const doctorReadStatus = `{"generation":2,"active_snapshot_id":null,"verified_at":null,"core":{"state":"stopped"},"routes":[]}`
 
+func TestV4DoctorNetcheckOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		flags    []string
+		netcheck string
+		offline  bool
+	}{
+		{name: "bare"},
+		{name: "explicit", flags: []string{"--tailscale"}, netcheck: "true"},
+		{name: "offline", flags: []string{"--tailscale", "--offline"}, offline: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queries := make(chan string, 4)
+			f := newOpsCLI(t, func(w http.ResponseWriter, req *http.Request) {
+				if tc.offline {
+					t.Errorf("offline doctor requested %s", req.URL)
+				}
+				switch req.URL.Path {
+				case "/v1/status":
+					opsReply(w, strings.Replace(doctorReadStatus, `"generation":2`, `"generation":0`, 1))
+				case "/v1/health":
+					_ = WriteSuccess(w, meter.QueryHealthEmpty(meter.HealthQueryOptions{Source: "live_daemon"}))
+				case "/v1/gate/status":
+					queries <- req.URL.Query().Get("netcheck")
+					opsReply(w, `{"mode":"userspace","provider_state":"running"}`)
+				default:
+					t.Errorf("unexpected doctor request %s", req.URL)
+				}
+			})
+			paths, err := store.ResolvePaths(f.home)
+			opsMust(t, err)
+			root, err := store.OpenRoot(paths.ConfigDir, true)
+			opsMust(t, err)
+			defer root.Close()
+			opsMust(t, store.WriteTailscaleConfig(root, store.TailscaleConfig{Mode: "userspace"}))
+			_, out, stderr := runGateApp(f.home, append([]string{"--json", "doctor"}, tc.flags...)...)
+			if !strings.Contains(out, `"tailscale"`) {
+				t.Fatalf("doctor omitted Tailscale diagnostics: %s %s", out, stderr)
+			}
+			select {
+			case got := <-queries:
+				if tc.offline || got != tc.netcheck {
+					t.Fatalf("netcheck query = %q, want %q (offline=%t)", got, tc.netcheck, tc.offline)
+				}
+			default:
+				if !tc.offline {
+					t.Fatalf("doctor did not request Gate status: %s %s", out, stderr)
+				}
+			}
+		})
+	}
+}
+
 func doctorReaderFixture(t *testing.T, h http.HandlerFunc) (*doctorReader, store.Paths) {
 	t.Helper()
 	f := us3NewCLI(t, filepath.Join(t.TempDir(), "home"))
