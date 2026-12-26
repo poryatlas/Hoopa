@@ -10,11 +10,14 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/store"
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/sys/unix"
 )
 
@@ -79,12 +82,20 @@ func openMihomoFD(path string) (*os.File, platform.FileIdentity, error) {
 type ValidateExecFunc func(ctx context.Context, valDirFD, valCfgFD, binFD *os.File) ([]byte, error)
 
 func RunMihomoValidation(ctx context.Context, valDirFD, valCfgFD, binFD *os.File) ([]byte, error) {
+	return RunMihomoValidationWithSafePaths(ctx, valDirFD, valCfgFD, binFD, "")
+}
+
+func RunMihomoValidationWithSafePaths(ctx context.Context, valDirFD, valCfgFD, binFD *os.File, safePaths string) ([]byte, error) {
 	errR, errW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
 	defer errR.Close()
-	cmd := exec.CommandContext(ctx, "/proc/self/exe", "_core-launch", "--validate")
+	launchArgs := []string{"_core-launch", "--validate"}
+	if safePaths != "" {
+		launchArgs = append(launchArgs, "--safe-paths="+safePaths)
+	}
+	cmd := exec.CommandContext(ctx, "/proc/self/exe", launchArgs...)
 	cmd.Env = BuildMihomoChildEnv(launchHome)
 	cmd.ExtraFiles = []*os.File{valDirFD, valCfgFD, binFD, errW}
 	var out bytes.Buffer
@@ -112,15 +123,18 @@ func ValidateConfigFD(ctx context.Context, scratch *store.Root, binFD *os.File, 
 
 // ValidateConfigFDWithRuleSets validates a config alongside both GeoData and
 // pinned binary .mrs ruleset blobs staged read-only under mihomo-home/rulesets/.
-func ValidateConfigFDWithRuleSets(ctx context.Context, scratch *store.Root, binFD *os.File, config []byte, geodata, rulesets map[string][]byte, run ValidateExecFunc) (resultErr error) {
+func ValidateConfigFDWithRuleSets(ctx context.Context, scratch *store.Root, binFD *os.File, config []byte, geodata, rulesets map[string][]byte, run ValidateExecFunc) error {
+	return ValidateConfigFDWithTailscale(ctx, scratch, binFD, config, geodata, rulesets, nil, run)
+}
+
+// ValidateConfigFDWithTailscale injects verified credential references into
+// the anonymous validation config passed to the child.
+func ValidateConfigFDWithTailscale(ctx context.Context, scratch *store.Root, binFD *os.File, config []byte, geodata, rulesets map[string][]byte, outbounds []store.SnapshotTailscaleOutbound, run ValidateExecFunc) (resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if scratch == nil || binFD == nil {
 		return validationFailed("validation requires a scratch directory and pinned Mihomo executable")
-	}
-	if run == nil {
-		run = RunMihomoValidation
 	}
 
 	stageName := ".validate-" + rand.Text()
@@ -129,8 +143,12 @@ func ValidateConfigFDWithRuleSets(ctx context.Context, scratch *store.Root, binF
 		return err
 	}
 	defer stage.Close()
+	var tsEgressPath string
 	defer func() {
-		resultErr = errors.Join(resultErr, ignoreMissing(stage.RemoveFile("mihomo.yaml")), ignoreMissing(scratch.RemoveDir(stageName)))
+		if tsEgressPath != "" {
+			_ = os.RemoveAll(tsEgressPath)
+		}
+		resultErr = errors.Join(resultErr, ignoreMissing(scratch.RemoveDir(stageName)))
 	}()
 
 	home, err := stage.CreateDir("mihomo-home")
@@ -195,16 +213,28 @@ func ValidateConfigFDWithRuleSets(ctx context.Context, scratch *store.Root, binF
 	if err := home.SetDirMode(store.ReadOnlyDirMode); err != nil {
 		return err
 	}
-	valConfig := append(bytes.Clone(config), disabledGeoURLs...)
-	if err := stage.WriteFileAtomic("mihomo.yaml", valConfig, store.ReadOnlyFileMode); err != nil {
+	rewrittenConfig, egressSafePath, err := substituteValidationTailscaleStateDirs(stage, config)
+	tsEgressPath = egressSafePath
+	if err != nil {
 		return err
 	}
+	rewrittenConfig, _, err = InjectTailscaleAuthKeys(rewrittenConfig, outbounds)
+	if err != nil {
+		return err
+	}
+	if run == nil {
+		sp := egressSafePath
+		run = func(c context.Context, dFD, cFD, bFD *os.File) ([]byte, error) {
+			return RunMihomoValidationWithSafePaths(c, dFD, cFD, bFD, sp)
+		}
+	}
+	valConfig := append(bytes.Clone(rewrittenConfig), disabledGeoURLs...)
 	dirFD, err := stage.OpenPinnedSubdirFD("mihomo-home")
 	if err != nil {
 		return err
 	}
 	defer dirFD.Close()
-	configFD, err := stage.OpenPinnedFileFD("mihomo.yaml")
+	configFD, err := openAnonymousMihomoConfig(valConfig)
 	if err != nil {
 		return err
 	}
@@ -243,6 +273,188 @@ func ValidateConfigFDWithRuleSets(ctx context.Context, scratch *store.Root, binF
 	return nil
 }
 
+// openAnonymousMihomoConfig supplies an immutable read-only config descriptor
+// without writing any configuration to the filesystem.
+func openAnonymousMihomoConfig(config []byte) (*os.File, error) {
+	fd, err := unix.MemfdCreate("hoopa-mihomo-config", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), "hoopa-mihomo-config")
+	defer file.Close()
+	if _, err := file.Write(config); err != nil {
+		return nil, err
+	}
+	if err := file.Chmod(store.ReadOnlyFileMode); err != nil {
+		return nil, err
+	}
+	if _, err := unix.FcntlInt(file.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_WRITE|unix.F_SEAL_GROW|unix.F_SEAL_SHRINK|unix.F_SEAL_SEAL); err != nil {
+		return nil, err
+	}
+	return os.Open("/proc/self/fd/" + strconv.Itoa(fd))
+}
+
+// BindUserspaceSOCKS replaces the managed proxy even in older snapshots that
+// compiled the configured loopback address directly. Without a live bridge,
+// Mihomo keeps the pinned group and rejects it locally.
+func BindUserspaceSOCKS(config []byte, manifest store.RuntimeSnapshot, endpoint *store.UserspaceSOCKSEndpoint) ([]byte, error) {
+	name := manifest.UserspaceSOCKSProxyName()
+	if name == "" {
+		return config, nil
+	}
+	doc, err := store.ParseYAML(config)
+	if err != nil {
+		return nil, err
+	}
+	var found bool
+	for _, proxy := range mihomoProxyNodes(doc) {
+		if key := mappingValue(proxy, "name"); key == nil || key.Value != name {
+			continue
+		}
+		if found || proxy.Anchor != "" {
+			return nil, validationFailed("ambiguous userspace Tailscale proxy")
+		}
+		found = true
+		values := map[string]any{"name": name, "type": "reject"}
+		if endpoint != nil {
+			addr, err := store.ParseLoopbackAddrPort(endpoint.Listen)
+			if err != nil || !store.IsSHA256(endpoint.Fingerprint) {
+				return nil, validationFailed("invalid userspace Tailscale bridge identity")
+			}
+			values["type"], values["tls"] = "socks5", true
+			values["server"], values["port"] = addr.Addr().String(), addr.Port()
+			values["fingerprint"] = endpoint.Fingerprint
+		}
+		if err := proxy.Encode(values); err != nil {
+			return nil, err
+		}
+	}
+	if !found {
+		return nil, validationFailed("missing userspace Tailscale proxy")
+	}
+	return yaml.Marshal(doc)
+}
+
+// InjectTailscaleAuthKeys uses the file contents pinned by the manifest to
+// build a transient Mihomo config and the corresponding log redactions.
+func InjectTailscaleAuthKeys(config []byte, outbounds []store.SnapshotTailscaleOutbound) ([]byte, []string, error) {
+	var refs map[string]store.SnapshotTailscaleOutbound
+	for _, ob := range outbounds {
+		if ob.AuthKeyFile == "" {
+			continue
+		}
+		if refs == nil {
+			refs = make(map[string]store.SnapshotTailscaleOutbound)
+		}
+		if _, duplicate := refs[ob.ProxyName]; duplicate {
+			return nil, nil, validationFailed("duplicate Tailscale auth key reference")
+		}
+		refs[ob.ProxyName] = ob
+	}
+	if len(refs) == 0 {
+		return config, nil, nil
+	}
+	doc, err := store.ParseYAML(config)
+	if err != nil {
+		return nil, nil, err
+	}
+	var secrets []string
+	injected := make(map[string]bool, len(refs))
+	for _, proxy := range mihomoProxyNodes(doc) {
+		name := mappingValue(proxy, "name")
+		if name == nil {
+			continue
+		}
+		ob, ok := refs[name.Value]
+		if !ok {
+			continue
+		}
+		kind := mappingValue(proxy, "type")
+		if kind == nil || kind.Value != "tailscale" || proxy.Anchor != "" || injected[ob.ProxyName] ||
+			mappingValue(proxy, "auth-key") != nil || mappingValue(proxy, "auth_key") != nil {
+			return nil, nil, validationFailed("unexpected proxy definition for Tailscale auth key reference")
+		}
+		key, digest, err := readSnapshotTailscaleAuthKey(ob)
+		if err != nil {
+			return nil, nil, err
+		}
+		if digest != ob.AuthKeySHA256 {
+			return nil, nil, validationFailed("auth_key_file changed for Tailscale outbound " + ob.Name)
+		}
+		proxy.Content = append(proxy.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "auth-key"},
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		)
+		secrets = append(secrets, key)
+		injected[ob.ProxyName] = true
+	}
+	if len(injected) != len(refs) {
+		return nil, nil, validationFailed("missing proxy for Tailscale auth key reference")
+	}
+	payload, err := yaml.Marshal(doc)
+	if err != nil {
+		return nil, nil, validationFailed("could not render Mihomo config with Tailscale credentials")
+	}
+	return payload, secrets, nil
+}
+
+// UseCurrentTailscaleAuthKeyDigests prepares an in-memory copy of a verified
+// snapshot for restoration with the current contents of its credential files.
+// The original snapshot remains the authority for the non-secret definition.
+func UseCurrentTailscaleAuthKeyDigests(manifest store.RuntimeSnapshot) (store.RuntimeSnapshot, error) {
+	cloned := false
+	for i, ob := range manifest.TailscaleOutbounds {
+		if ob.AuthKeyFile == "" {
+			continue
+		}
+		_, digest, err := readSnapshotTailscaleAuthKey(ob)
+		if err != nil {
+			return manifest, err
+		}
+		if digest == ob.AuthKeySHA256 {
+			continue
+		}
+		if !cloned {
+			manifest.TailscaleOutbounds = slices.Clone(manifest.TailscaleOutbounds)
+			cloned = true
+		}
+		manifest.TailscaleOutbounds[i].AuthKeySHA256 = digest
+	}
+	return manifest, nil
+}
+
+func readSnapshotTailscaleAuthKey(ob store.SnapshotTailscaleOutbound) (string, string, error) {
+	if ob.Kind != "mihomo-native" || store.ValidateTailscaleOutboundName(ob.Name) != nil ||
+		ob.ProxyName != "hoopa-ts-"+ob.Name || !store.IsSHA256(ob.AuthKeySHA256) {
+		return "", "", validationFailed("invalid Tailscale auth key reference in snapshot")
+	}
+	key, err := store.ReadTailscaleAuthKeyFile(ob.AuthKeyFile)
+	if err != nil {
+		return "", "", fmt.Errorf("Tailscale outbound %s: %w", ob.Name, err)
+	}
+	return key, store.SHA256Hex([]byte(key)), nil
+}
+
+func mappingValue(mapping *yaml.Node, key string) *yaml.Node {
+	if mapping.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(mapping.Content); i += 2 {
+			if mapping.Content[i].Value == key {
+				return mapping.Content[i+1]
+			}
+		}
+	}
+	return nil
+}
+
+func mihomoProxyNodes(doc *yaml.Node) []*yaml.Node {
+	if len(doc.Content) > 0 {
+		if proxies := mappingValue(doc.Content[0], "proxies"); proxies != nil && proxies.Kind == yaml.SequenceNode {
+			return proxies.Content
+		}
+	}
+	return nil
+}
+
 func verifyStagedGeoData(dir *os.File, digests map[string]string) error {
 	for name, digest := range digests {
 		data, err := store.ReadPinnedGeoData(dir, name)
@@ -274,4 +486,54 @@ func ignoreMissing(err error) error {
 		return nil
 	}
 	return err
+}
+
+// substituteValidationTailscaleStateDirs rewrites any type: tailscale proxy
+// state-dir in the validation YAML copy to an ephemeral 0700 directory under
+// the TmpDir validation stage so dry-run/validation never writes to persistent
+// <StateDir>/tailscale/egress/<name>.
+func substituteValidationTailscaleStateDirs(stage *store.Root, config []byte) ([]byte, string, error) {
+	if !bytes.Contains(config, []byte("state-dir:")) {
+		return config, "", nil
+	}
+	doc, err := store.ParseYAML(config)
+	if err != nil {
+		return config, "", nil
+	}
+	var egressRoot *store.Root
+	var egressPath string
+	for idx, item := range mihomoProxyNodes(doc) {
+		proxyType := mappingValue(item, "type")
+		stateDirVal := mappingValue(item, "state-dir")
+		if proxyType == nil || proxyType.Value != "tailscale" || stateDirVal == nil || stateDirVal.Value == "" {
+			continue
+		}
+		if egressRoot == nil {
+			egressRoot, err = stage.CreateDir("ts-egress")
+			if err != nil {
+				return nil, "", err
+			}
+			defer egressRoot.Close()
+			egressPath = filepath.Join(stage.Path(), "ts-egress")
+		}
+		subName := fmt.Sprintf("ts-%d", idx)
+		if proxyName := mappingValue(item, "name"); proxyName != nil {
+			if cleaned := strings.TrimPrefix(proxyName.Value, "hoopa-ts-"); store.ValidateTailscaleOutboundName(cleaned) == nil {
+				subName = cleaned
+			}
+		}
+		subDir, err := egressRoot.CreateDir(subName)
+		if err != nil {
+			return nil, egressPath, err
+		}
+		subDir.Close()
+		stateDirVal.Kind = yaml.ScalarNode
+		stateDirVal.Tag = "!!str"
+		stateDirVal.Value = filepath.Join(egressPath, subName)
+	}
+	if egressRoot == nil {
+		return config, "", nil
+	}
+	rewritten, err := yaml.Marshal(doc)
+	return rewritten, egressPath, err
 }

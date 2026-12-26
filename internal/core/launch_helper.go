@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 
 	"github.com/poryatlas/hoopa/internal/platform"
 	"golang.org/x/sys/unix"
@@ -23,8 +25,16 @@ const (
 // must exit on error because privilege changes apply to this locked thread.
 func RunLaunchHelper(args []string) (err error) {
 	runtime.LockOSThread()
-	if len(args) != 1 || (args[0] != "--validate" && args[0] != "--live") {
-		return errors.New("expected _core-launch --validate or --live")
+	if len(args) < 1 || len(args) > 2 || (args[0] != "--validate" && args[0] != "--live") {
+		return errors.New("expected _core-launch --validate|--live [--safe-paths=<abs-dir>]")
+	}
+	var safePaths string
+	if len(args) == 2 {
+		val, ok := strings.CutPrefix(args[1], "--safe-paths=")
+		if !ok || val == "" || !filepath.IsAbs(val) || filepath.Clean(val) != val || strings.ContainsAny(val, "\x00:") {
+			return errors.New("invalid --safe-paths argument for _core-launch")
+		}
+		safePaths = val
 	}
 	live := args[0] == "--live"
 	if live {
@@ -63,7 +73,7 @@ func RunLaunchHelper(args []string) (err error) {
 		argv = append(argv, "-t")
 	}
 	argv = append(argv, "-d", launchHome, "-f", launchConfig)
-	return platform.ExecveatFD(launchBinaryFD, argv, BuildMihomoChildEnv(launchHome))
+	return platform.ExecveatFD(launchBinaryFD, argv, BuildMihomoChildEnvWithSafePaths(launchHome, safePaths))
 }
 
 func prepareExecFDs() error {

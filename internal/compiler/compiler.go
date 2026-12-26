@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"github.com/poryatlas/hoopa/internal/sub"
+	"github.com/poryatlas/hoopa/internal/tailscale"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -27,6 +29,7 @@ const (
 
 type Options struct {
 	DaemonListen   string
+	StateDir       string
 	PriorRoutes    map[string]store.ActiveRouteState
 	Secret         string
 	ActiveBreakers map[string]struct{}
@@ -35,6 +38,7 @@ type Options struct {
 type Candidate struct {
 	store.SnapshotBundle
 	Config              store.Config
+	GateInputs          tailscale.ApplyInputs
 	DesiredInputsSHA256 string
 	Provenance          store.PublicationProvenance
 	ProvenanceID        string
@@ -65,6 +69,20 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err != nil {
 		return Candidate{}, err
 	}
+	tsCfg, _, tsConfigPresent, err := store.LoadTailscaleConfigBytes(configRoot)
+	if err != nil {
+		return Candidate{}, err
+	}
+	presetRoutes := make(map[string]struct{}, len(routes.Routes))
+	for _, r := range routes.Routes {
+		presetRoutes[r.Name] = struct{}{}
+	}
+	for _, listen := range []string{cfg.Daemon.Listen, opts.DaemonListen} {
+		if err := store.ValidateTailscaleConfigCrossRefs(tsCfg, presetRoutes, listen, cfg.Core.ControllerListen); err != nil {
+			return Candidate{}, err
+		}
+	}
+	tsDeclared := tsCfg.DeclaredOutbounds()
 	subscriptions, subSources, err := loadSubscriptions(configRoot, cache, routes.Routes, poolsFile.Pools)
 	if err != nil {
 		return Candidate{}, err
@@ -73,10 +91,10 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	for name := range subscriptions {
 		declared[name] = struct{}{}
 	}
-	if err := route.ValidateRoutes(routes.Routes, cfg, opts.DaemonListen, declared); err != nil {
+	if err := route.ValidateRoutesWithTailscale(routes.Routes, cfg, opts.DaemonListen, declared, tsCfg); err != nil {
 		return Candidate{}, err
 	}
-	if err := route.ValidatePools(poolsFile.Pools, routes.Routes, declared); err != nil {
+	if err := route.ValidatePoolsWithTailscale(poolsFile.Pools, routes.Routes, declared, tsDeclared); err != nil {
 		return Candidate{}, err
 	}
 	if err := validatePortHandoffs(routes.Routes, opts.PriorRoutes); err != nil {
@@ -84,6 +102,9 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	}
 	routing, err := policy.LoadRoutingPolicy(configRoot)
 	if err != nil {
+		return Candidate{}, err
+	}
+	if err := tailscale.ValidateControlProxyRoute(tsCfg, routes.Routes, poolsFile.Pools, cfg, routing, subscriptions); err != nil {
 		return Candidate{}, err
 	}
 	gfwlist, err := policy.LoadGFWList(cache, routing.GFWList.Enabled)
@@ -110,6 +131,82 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 			proxies = append(proxies, node.Config)
 		}
 	}
+	if tsDefault, ok := tsDeclared["default"]; ok && tsDefault.Kind == "userspace-socks5" {
+		// Offline compilation and durable snapshots have no listener
+		// ownership proof. Activation supplies the live bridge separately.
+		proxies = append(proxies, &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
+			yamlStr("name"), yamlStr(tsDefault.ProxyName),
+			yamlStr("type"), yamlStr("reject"),
+		}})
+		manifest.TailscaleOutbounds = append(manifest.TailscaleOutbounds, store.SnapshotTailscaleOutbound{
+			Name:                tsDefault.Name,
+			Kind:                tsDefault.Kind,
+			ProxyName:           tsDefault.ProxyName,
+			PublicProbeEligible: tsDefault.PublicProbeEligible,
+			ConfigSHA256:        tsDefault.ConfigSHA256,
+		})
+	}
+	var dnsBlock *mihomoDNSConfig
+	if len(tsCfg.ExtraMihomoOutbounds) > 0 {
+		effectiveStateDir := opts.StateDir
+		if effectiveStateDir == "" {
+			effectiveStateDir = filepath.Join(filepath.Dir(configRoot.Path()), "state")
+		}
+		extras := slices.Clone(tsCfg.ExtraMihomoOutbounds)
+		slices.SortFunc(extras, func(a, b store.ExtraMihomoOutbound) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+		for _, ex := range extras {
+			proxyName := "hoopa-ts-" + ex.Name
+			stateDir := filepath.Join(effectiveStateDir, "tailscale", "egress", ex.Name)
+			proxyNode, configSHA, err := buildMihomoTailscaleProxyNode(ex, proxyName, stateDir)
+			if err != nil {
+				return Candidate{}, err
+			}
+			var authKeySHA string
+			if ex.AuthKeyFile != "" {
+				authKey, err := store.ReadTailscaleAuthKeyFile(ex.AuthKeyFile)
+				if err != nil {
+					return Candidate{}, fmt.Errorf("extra_mihomo_outbounds.%s.auth_key_file: %w", ex.Name, err)
+				}
+				authKeySHA = store.SHA256Hex([]byte(authKey))
+			}
+			proxies = append(proxies, proxyNode)
+			var dnsDomains []string
+			if ex.MagicDNS {
+				dnsDomains = ex.EffectiveDNSDomains()
+				if dnsBlock == nil {
+					dnsBlock = &mihomoDNSConfig{
+						Enable:           true,
+						EnhancedMode:     "redir-host",
+						Nameserver:       []string{"system"},
+						NameserverPolicy: make(map[string][]string),
+					}
+				}
+				for _, dom := range dnsDomains {
+					key := "+." + strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dom)), ".")
+					if _, dup := dnsBlock.NameserverPolicy[key]; dup {
+						return Candidate{}, invalidf("overlapping magic_dns domain %q across extra_mihomo_outbounds", dom)
+					}
+					dnsBlock.NameserverPolicy[key] = []string{"ts://" + proxyName}
+				}
+			}
+			manifest.TailscaleOutbounds = append(manifest.TailscaleOutbounds, store.SnapshotTailscaleOutbound{
+				Name:                ex.Name,
+				Kind:                "mihomo-native",
+				ProxyName:           proxyName,
+				StateDir:            stateDir,
+				PublicProbeEligible: ex.ExitNode != "",
+				ConfigSHA256:        configSHA,
+				AuthKeyFile:         ex.AuthKeyFile,
+				AuthKeySHA256:       authKeySHA,
+			})
+		}
+		slices.SortFunc(manifest.TailscaleOutbounds, func(a, b store.SnapshotTailscaleOutbound) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+	}
+	coex := tsCfg.EffectiveCoexistence()
 
 	slices.SortFunc(routes.Routes, func(a, b route.Route) int {
 		return strings.Compare(a.Name, b.Name)
@@ -223,7 +320,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 					effectivePools[name] = "REJECT"
 				}
 			}
-			ordered, err := compileOrderedRules(routing, gfwlist, rsInput, "", r.EffectiveDefaultTarget(), effectivePools, routeNames)
+			ordered, err := compileOrderedRulesWithCoexistence(routing, gfwlist, rsInput, "", r.EffectiveDefaultTarget(), effectivePools, routeNames, coex)
 			if err != nil {
 				return Candidate{}, err
 			}
@@ -249,7 +346,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 				for name := range poolTargets {
 					effectivePools[name] = "REJECT"
 				}
-				ordered, err := compileOrderedRules(routing, gfwlist, rsInput, "REJECT", r.EffectiveDefaultTarget(), effectivePools, routeNames)
+				ordered, err := compileOrderedRulesWithCoexistence(routing, gfwlist, rsInput, "REJECT", r.EffectiveDefaultTarget(), effectivePools, routeNames, coex)
 				if err != nil {
 					return Candidate{}, err
 				}
@@ -259,7 +356,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 				if src := r.EffectiveRuleSource(); src != "" {
 					subRules = subscriptions[src].Rules
 				}
-				subrules = append(subrules, yamlField{sr.SubruleName, splitRules(ruleMode, routing, gfwlist, subRules, "REJECT")})
+				subrules = append(subrules, yamlField{sr.SubruleName, splitRulesWithCoexistence(ruleMode, routing, gfwlist, subRules, "REJECT", coex)})
 			}
 
 		case r.Type == route.Pinned && r.HasTiers():
@@ -354,7 +451,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 				}
 				if ruleMode == "rules" {
 					sr.DefaultTarget = r.DefaultTarget
-					ordered, err := compileOrderedRules(routing, gfwlist, rsInput, target, r.EffectiveDefaultTarget(), poolTargets, routeNames)
+					ordered, err := compileOrderedRulesWithCoexistence(routing, gfwlist, rsInput, target, r.EffectiveDefaultTarget(), poolTargets, routeNames, coex)
 					if err != nil {
 						return Candidate{}, err
 					}
@@ -364,14 +461,14 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 					if src := r.EffectiveRuleSource(); src != "" {
 						subRules = subscriptions[src].Rules
 					}
-					subrules = append(subrules, yamlField{sr.SubruleName, splitRules(ruleMode, routing, gfwlist, subRules, target)})
+					subrules = append(subrules, yamlField{sr.SubruleName, splitRulesWithCoexistence(ruleMode, routing, gfwlist, subRules, target, coex)})
 				}
 			}
 		}
 		compiled.Listeners = append(compiled.Listeners, inbound)
 		manifest.Routes = append(manifest.Routes, sr)
 	}
-	config, err := renderConfigWithProviders(cfg, opts.Secret, override, proxies, compiled, subrules, ruleProviders)
+	config, err := renderConfigWithProvidersAndDNS(cfg, opts.Secret, override, proxies, compiled, subrules, ruleProviders, dnsBlock)
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -390,7 +487,8 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err := manifest.SetDigests(store.SHA256Hex(config)); err != nil {
 		return Candidate{}, err
 	}
-	inputDigest, err := desiredInputsDigest(lock, configBytes, cache, subscriptions, routing.GFWList.Enabled, usedRuleSets, opts.ActiveBreakers, manifest)
+	tsZeroEffect := !tsConfigPresent || tsCfg.IsZeroEffect()
+	inputDigest, err := desiredInputsDigest(lock, configBytes, cache, subscriptions, routing.GFWList.Enabled, tsZeroEffect, usedRuleSets, opts.ActiveBreakers, manifest)
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -401,6 +499,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	return Candidate{
 		SnapshotBundle: store.SnapshotBundle{Manifest: manifest, YAML: config, GeoData: geodata, RuleSetBlobs: rulesetBlobs},
 		Config:         cfg, DesiredInputsSHA256: inputDigest,
+		GateInputs: tailscale.ApplyInputs{Host: cfg, Tailscale: tsCfg, Routes: routes.Routes, Pools: poolsFile.Pools, Routing: routing, Subscriptions: subscriptions},
 		Provenance: prov, ProvenanceID: provID,
 	}, nil
 }
@@ -455,7 +554,7 @@ func buildProvenance(manifest store.RuntimeSnapshot, subscriptions map[string]su
 	return norm, id, nil
 }
 
-func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *store.Root, subscriptions map[string]sub.Subscription, gfwEnabled bool, usedRuleSets []string, activeBreakers map[string]struct{}, manifest store.RuntimeSnapshot) (string, error) {
+func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *store.Root, subscriptions map[string]sub.Subscription, gfwEnabled, tsZeroEffect bool, usedRuleSets []string, activeBreakers map[string]struct{}, manifest store.RuntimeSnapshot) (string, error) {
 	routeBytes, err := lock.ReadRoutes()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -477,6 +576,11 @@ func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *stor
 	}
 	for _, name := range []string{"routing.yaml", "override.yaml", store.PoolsFile} {
 		if err := record(lock.Root(), "config", name); err != nil {
+			return "", err
+		}
+	}
+	if !tsZeroEffect {
+		if err := record(lock.Root(), "config", store.TailscaleFile); err != nil {
 			return "", err
 		}
 	}
@@ -597,7 +701,7 @@ func compilePool(p route.Pool, cfg store.Config, subscriptions map[string]sub.Su
 			}
 		}
 	} else {
-		candidates, err := filterSubscriptionCandidates(fmt.Sprintf("pool %q", p.Name), p.Subscriptions, p.Filter, subscriptions)
+		candidates, err := filterLeafCandidates(fmt.Sprintf("pool %q", p.Name), p.Subscriptions, p.Tailscale, p.Filter, subscriptions)
 		if err != nil {
 			return store.SnapshotPool{}, nil, "", err
 		}
@@ -683,6 +787,10 @@ func compilePinnedTiers(r route.Route, cfg store.Config, subscriptions map[strin
 }
 
 func filterSubscriptionCandidates(owner string, subs []string, filter route.Filter, all map[string]sub.Subscription) ([]string, error) {
+	return filterLeafCandidates(owner, subs, nil, filter, all)
+}
+
+func filterLeafCandidates(owner string, subs, tailscale []string, filter route.Filter, all map[string]sub.Subscription) ([]string, error) {
 	nodes := make(map[string]sub.Node)
 	ordered := []string{}
 	for _, name := range subs {
@@ -693,10 +801,18 @@ func filterSubscriptionCandidates(owner string, subs []string, filter route.Filt
 			}
 		}
 	}
+	for _, alias := range tailscale {
+		proxyName := "hoopa-ts-" + alias
+		if !slices.Contains(ordered, proxyName) {
+			ordered = append(ordered, proxyName)
+		}
+	}
 	candidates := (route.Route{Filter: filter}).FilterCandidates(ordered)
 	eligible := make(map[string]sub.Node, len(candidates))
 	for _, name := range candidates {
-		eligible[name] = nodes[name]
+		if node, ok := nodes[name]; ok {
+			eligible[name] = node
+		}
 	}
 	if err := checkDialerClosure(owner, candidates, eligible); err != nil {
 		return nil, err
@@ -721,25 +837,7 @@ func validatePortHandoffs(routes []route.Route, prior map[string]store.ActiveRou
 }
 
 func filterCandidates(r route.Route, all map[string]sub.Subscription) ([]string, error) {
-	nodes := make(map[string]sub.Node)
-	ordered := []string{}
-	for _, name := range r.Subscriptions {
-		for _, node := range all[name].Nodes {
-			if _, seen := nodes[node.Name]; !seen {
-				ordered = append(ordered, node.Name)
-				nodes[node.Name] = node
-			}
-		}
-	}
-	candidates := r.FilterCandidates(ordered)
-	eligible := make(map[string]sub.Node, len(candidates))
-	for _, name := range candidates {
-		eligible[name] = nodes[name]
-	}
-	if err := checkDialerClosure(r.Name, candidates, eligible); err != nil {
-		return nil, err
-	}
-	return candidates, nil
+	return filterLeafCandidates(r.Name, r.Subscriptions, r.Tailscale, r.Filter, all)
 }
 
 func checkDialerClosure(routeName string, candidates []string, eligible map[string]sub.Node) error {
@@ -753,6 +851,10 @@ func checkDialerClosure(routeName string, candidates []string, eligible map[stri
 	for _, name := range candidates {
 		var path []string
 		for at := name; at != "" && status[at] != verified; {
+			if strings.HasPrefix(at, "hoopa-ts-") {
+				status[at] = verified
+				break
+			}
 			node, exists := eligible[at]
 			if !exists {
 				return invalidf("route %q has a dialer-proxy dependency excluded from its candidates", routeName)
@@ -769,6 +871,61 @@ func checkDialerClosure(routeName string, candidates []string, eligible map[stri
 		}
 	}
 	return nil
+}
+
+func buildMihomoTailscaleProxyNode(ex store.ExtraMihomoOutbound, proxyName, stateDir string) (*yaml.Node, string, error) {
+	content := []*yaml.Node{
+		yamlStr("name"), yamlStr(proxyName),
+		yamlStr("type"), yamlStr("tailscale"),
+		yamlStr("state-dir"), yamlStr(stateDir),
+	}
+	if hostname := ex.EffectiveHostname(); hostname != "" {
+		content = append(content, yamlStr("hostname"), yamlStr(hostname))
+	}
+	if ex.ControlURL != "" {
+		content = append(content, yamlStr("control-url"), yamlStr(ex.ControlURL))
+	}
+	if ex.Ephemeral {
+		content = append(content, yamlStr("ephemeral"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
+	}
+	content = append(content, yamlStr("accept-routes"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(ex.EffectiveAcceptRoutes())})
+	if ex.ExitNode != "" {
+		content = append(content, yamlStr("exit-node"), yamlStr(ex.ExitNode))
+		if ex.ExitNodeAllowLAN {
+			content = append(content, yamlStr("exit-node-allow-lan-access"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
+		}
+	}
+	content = append(content, yamlStr("udp"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
+	node := &yaml.Node{
+		Kind:    yaml.MappingNode,
+		Tag:     "!!map",
+		Content: content,
+	}
+	var raw bytes.Buffer
+	enc := yaml.NewEncoder(&raw)
+	if err := enc.Encode(node); err != nil {
+		return nil, "", err
+	}
+	// MagicDNS policy is rendered outside the proxy node. Include it in the
+	// definition digest so changes also require a restart.
+	if err := enc.Encode(struct {
+		MagicDNS   bool     `yaml:"magic_dns"`
+		DNSDomains []string `yaml:"dns_domains"`
+	}{ex.MagicDNS, ex.EffectiveDNSDomains()}); err != nil {
+		return nil, "", err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, "", err
+	}
+	return node, store.SHA256Hex(raw.Bytes()), nil
+}
+
+type mihomoDNSConfig struct {
+	Enable           bool                `yaml:"enable"`
+	Listen           string              `yaml:"listen,omitempty"`
+	EnhancedMode     string              `yaml:"enhanced-mode"`
+	Nameserver       []string            `yaml:"nameserver"`
+	NameserverPolicy map[string][]string `yaml:"nameserver-policy,omitempty"`
 }
 
 type yamlField struct {
@@ -923,6 +1080,10 @@ func renderConfig(cfg store.Config, secret string, override policy.Override, pro
 }
 
 func renderConfigWithProviders(cfg store.Config, secret string, override policy.Override, proxies []*yaml.Node, topo topology, subrules, ruleProviders []yamlField) ([]byte, error) {
+	return renderConfigWithProvidersAndDNS(cfg, secret, override, proxies, topo, subrules, ruleProviders, nil)
+}
+
+func renderConfigWithProvidersAndDNS(cfg store.Config, secret string, override policy.Override, proxies []*yaml.Node, topo topology, subrules, ruleProviders []yamlField, dnsBlock *mihomoDNSConfig) ([]byte, error) {
 	logLevel := cfg.Core.LogLevel
 	if value, ok := override["log-level"]; ok {
 		logLevel = value.(string)
@@ -935,6 +1096,29 @@ func renderConfigWithProviders(cfg store.Config, secret string, override policy.
 		{"external-controller", cfg.Core.ControllerListen},
 		{"secret", secret},
 		{"profile", map[string]bool{"store-selected": false, "store-fake-ip": false}},
+	}
+	if dnsBlock != nil {
+		dnsFields := []yamlField{
+			{"enable", dnsBlock.Enable},
+			{"enhanced-mode", dnsBlock.EnhancedMode},
+			{"nameserver", dnsBlock.Nameserver},
+		}
+		if len(dnsBlock.NameserverPolicy) > 0 {
+			policyFields := make([]yamlField, 0, len(dnsBlock.NameserverPolicy))
+			for _, dom := range slices.Sorted(maps.Keys(dnsBlock.NameserverPolicy)) {
+				policyFields = append(policyFields, yamlField{dom, dnsBlock.NameserverPolicy[dom]})
+			}
+			pm, err := yamlMapping(policyFields)
+			if err != nil {
+				return nil, err
+			}
+			dnsFields = append(dnsFields, yamlField{"nameserver-policy", pm})
+		}
+		dm, err := yamlMapping(dnsFields)
+		if err != nil {
+			return nil, err
+		}
+		fields = append(fields, yamlField{"dns", dm})
 	}
 	for _, key := range slices.Sorted(maps.Keys(override)) {
 		if key != "log-level" {
@@ -1026,8 +1210,11 @@ type ruleProvider struct {
 }
 
 type topology struct {
+	DNS     *mihomoDNSConfig `yaml:"dns"`
 	Proxies []struct {
-		Name string `yaml:"name"`
+		Name     string `yaml:"name"`
+		Type     string `yaml:"type"`
+		StateDir string `yaml:"state-dir"`
 	} `yaml:"proxies"`
 	Groups        []selector              `yaml:"proxy-groups"`
 	RuleProviders map[string]ruleProvider `yaml:"rule-providers"`
@@ -1077,7 +1264,37 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 		if _, exists := proxies[p.Name]; exists || p.Name == "" {
 			return t, invalidf("compiled topology has a missing or duplicate proxy name")
 		}
+		if p.Type == "tailscale" {
+			if !strings.HasPrefix(p.Name, "hoopa-ts-") {
+				return t, invalidf("tailscale proxy %q must be declared via config/tailscale.yaml", p.Name)
+			}
+			if p.StateDir == "" || !filepath.IsAbs(p.StateDir) || filepath.Clean(p.StateDir) != p.StateDir {
+				return t, invalidf("tailscale proxy %q requires a clean absolute state-dir", p.Name)
+			}
+		}
 		proxies[p.Name] = struct{}{}
+	}
+	if t.DNS != nil {
+		if t.DNS.Listen != "" {
+			return t, invalidf("compiled dns block must remain portless (listen forbidden)")
+		}
+		if t.DNS.EnhancedMode == "fake-ip" {
+			return t, invalidf("compiled dns block must not use fake-ip mode")
+		}
+		for domain, servers := range t.DNS.NameserverPolicy {
+			if len(servers) == 0 {
+				return t, invalidf("compiled dns nameserver-policy for %q cannot be empty", domain)
+			}
+			for _, srv := range servers {
+				proxyName, ok := strings.CutPrefix(srv, "ts://")
+				if !ok || !strings.HasPrefix(proxyName, "hoopa-ts-") {
+					return t, invalidf("compiled dns nameserver-policy server %q must use ts://hoopa-ts-*", srv)
+				}
+				if _, exists := proxies[proxyName]; !exists {
+					return t, invalidf("compiled dns nameserver-policy references undeclared tailscale proxy %q", proxyName)
+				}
+			}
+		}
 	}
 	groups := make(map[string]selector, len(t.Groups))
 	for _, group := range t.Groups {
@@ -1462,5 +1679,5 @@ func Validate(ctx context.Context, scratch *store.Root, binFD *os.File, bundle s
 	if len(expectedRuleSetDigests) != len(bundle.RuleSetBlobs) {
 		return invalidf("staged .mrs ruleset blobs do not match manifest")
 	}
-	return core.ValidateConfigFDWithRuleSets(ctx, scratch, binFD, bundle.YAML, bundle.GeoData, bundle.RuleSetBlobs, run)
+	return core.ValidateConfigFDWithTailscale(ctx, scratch, binFD, bundle.YAML, bundle.GeoData, bundle.RuleSetBlobs, bundle.Manifest.TailscaleOutbounds, run)
 }
