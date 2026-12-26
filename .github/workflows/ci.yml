@@ -134,7 +134,7 @@ jobs:
           trap 'rm -f "$json_out"' EXIT
           tier2_tests=$(python3 scripts/check-test-evidence.py --tier2-pattern)
           rc=0
-          scripts/ci-go-test.sh -mod=vendor -count=1 -race -timeout=20m -json ./... \
+          scripts/ci-go-test.sh -mod=vendor -p=1 -count=1 -race -timeout=20m -json ./... \
             -skip "$tier2_tests" >"$json_out" || rc=$?
           python3 scripts/check-test-evidence.py --mode tier1 --rc "$rc" "$json_out"
 
@@ -175,5 +175,5 @@ jobs:
           json_out=$(mktemp)
           trap 'rm -f "$json_out"' EXIT
           rc=0
-          scripts/ci-go-test.sh -mod=vendor -count=1 -race -timeout=20m -json ./... >"$json_out" || rc=$?
+          scripts/ci-go-test.sh -mod=vendor -p=1 -count=1 -race -timeout=20m -json ./... >"$json_out" || rc=$?
           python3 scripts/check-test-evidence.py --mode full --rc "$rc" "$json_out"
