@@ -13,16 +13,18 @@ import (
 	"github.com/poryatlas/hoopa/internal/doctor"
 	"github.com/poryatlas/hoopa/internal/envfmt"
 	"github.com/poryatlas/hoopa/internal/store"
+	"github.com/poryatlas/hoopa/internal/tailscale"
 )
 
-const doctorUsage = `hoopa doctor [--route <name>] [--offline] [--target <profile>]
+const doctorUsage = `hoopa doctor [--route <name>] [--tailscale] [--offline] [--target <profile>]
        hoopa doctor --route <name> --probe <echo-url>
        hoopa doctor --route <name> [--target <profile>] --observe <host:port> -- <command> [args...]
        hoopa doctor --route <name> [--target <profile>] --self-check -- <adapter> [args...]
 
 All forms accept --timeout (1s to 60s, default 10s), --home and --json before --.
 Profiles are generic, node, or any custom profile defined under env.profiles in config.yaml.
-Inspection adds no external request. Use --offline to skip all network access.
+Bare inspection adds no external request. Use --offline to skip all network access.
+Use --tailscale for Tailscale diagnostics with live netcheck unless --offline is set.
 Only --probe sends an echo request. It cannot verify a client path.
 Observation requires a foreground client and a live managed route.
 Self-check can run a trusted, repeatable request adapter twice. It may incur
@@ -34,6 +36,7 @@ type doctorOptions struct {
 	endpoint            string
 	argv                []string
 	offline             bool
+	tailscale           bool
 	timeout             time.Duration
 }
 
@@ -57,6 +60,10 @@ func parseDoctor(args []string) (doctorOptions, error) {
 		seen[name] = true
 		if name == "--offline" && !inline {
 			o.offline = true
+			continue
+		}
+		if name == "--tailscale" && !inline {
+			o.tailscale = true
 			continue
 		}
 		if name == "--self-check" && !inline {
@@ -102,7 +109,7 @@ func parseDoctor(args []string) (doctorOptions, error) {
 		}
 	}
 	child := o.mode == "observe" || o.mode == "self_check"
-	if child != (boundary >= 0) || o.mode != "inspect" && (o.offline || o.route == "") ||
+	if child != (boundary >= 0) || o.mode != "inspect" && (o.offline || o.tailscale || o.route == "") ||
 		o.target != "" && (o.route == "" || o.mode == "probe") {
 		return o, invalid
 	}
@@ -219,6 +226,9 @@ func (a App) diagnose(ctx context.Context, paths store.Paths, o doctorOptions) (
 		}
 		if err == nil {
 			attachDirectDialErrors(paths, &r)
+			if o.mode == "inspect" {
+				a.attachTailscaleDiagnostics(ctx, paths, o, &r)
+			}
 		}
 		return r, err
 	}
@@ -239,6 +249,27 @@ func attachDirectDialErrors(paths store.Paths, r *doctor.Report) {
 		r.DirectErrors = append(r.DirectErrors, doctor.DirectErrorSummary{
 			Host: s.Host, Count: s.Count, LastError: s.LastError, LastSeen: s.LastSeen,
 		})
+	}
+}
+
+func (a App) attachTailscaleDiagnostics(ctx context.Context, paths store.Paths, o doctorOptions, r *doctor.Report) {
+	opts := doctor.TailscaleOptions{
+		Explicit: o.tailscale,
+		Offline:  o.offline,
+		Env:      os.Environ(),
+	}
+	if !o.offline {
+		opts.LiveFetch = func(fetchCtx context.Context) (*tailscale.DiagnosticReport, error) {
+			rep, err := a.fetchGateStatus(fetchCtx, paths, o.tailscale, o.timeout)
+			if err != nil {
+				return nil, err
+			}
+			return &rep, nil
+		}
+	}
+	tsRep, err := doctor.EvaluateTailscale(ctx, paths, opts)
+	if err == nil && tsRep != nil {
+		r.Tailscale = tsRep
 	}
 }
 

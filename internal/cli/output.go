@@ -1,13 +1,8 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	"io"
-	"net/url"
-	"slices"
-	"strings"
-	"unicode"
 
 	"github.com/poryatlas/hoopa/internal/store"
 )
@@ -68,40 +63,5 @@ func redactJSON(data any, sensitive []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(encoded))
-	decoder.UseNumber()
-	var value any
-	if err := decoder.Decode(&value); err != nil {
-		return nil, err
-	}
-	return redactValue(value, sensitive), nil
-}
-
-func redactValue(value any, sensitive []string) any {
-	switch value := value.(type) {
-	case string:
-		if strings.Contains(value, "://") && !strings.ContainsFunc(value, unicode.IsSpace) {
-			// Supplied secrets may cover a whole URL, including its query.
-			hasSecret := slices.ContainsFunc(sensitive, func(secret string) bool {
-				return secret != "" && strings.Contains(value, secret)
-			})
-			if parsed, err := url.Parse(value); !hasSecret && err == nil && parsed.Scheme != "" {
-				value = store.RedactURL(value)
-			}
-		}
-		return store.Redact(value, sensitive...)
-	case []any:
-		for i, item := range value {
-			value[i] = redactValue(item, sensitive)
-		}
-	case map[string]any:
-		for key, item := range value {
-			if store.SensitiveField(key) {
-				value[key] = "<redacted>"
-			} else {
-				value[key] = redactValue(item, sensitive)
-			}
-		}
-	}
-	return value
+	return store.RedactValue(json.RawMessage(encoded), sensitive...), nil
 }

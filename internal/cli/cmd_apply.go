@@ -44,15 +44,19 @@ func (a App) applyCommand(inv Invocation, args []string) error {
 		return err
 	}
 	var result struct {
-		Action     string `json:"action"`
-		SnapshotID string `json:"snapshot_id"`
-		Starts     int    `json:"starts"`
-		Reloads    int    `json:"reloads"`
+		Action             string `json:"action"`
+		SnapshotID         string `json:"snapshot_id"`
+		Starts             int    `json:"starts"`
+		Reloads            int    `json:"reloads"`
+		GateReconcileError string `json:"gate_reconcile_error"`
 	}
 	if err := json.Unmarshal(data, &result); err != nil {
 		return err
 	}
 	message := fmt.Sprintf("%s %s (%d starts, %d reloads)", result.Action, result.SnapshotID, result.Starts, result.Reloads)
+	if result.GateReconcileError != "" {
+		message += "\nTailscale Gate reconciliation failed: " + result.GateReconcileError
+	}
 	return printControlResult(inv, data, message)
 }
 
@@ -60,6 +64,9 @@ func printDryRun(w io.Writer, result compiler.DryRunResult) error {
 	var out strings.Builder
 	fmt.Fprintf(&out, "Dry run %s (%d starts, %d reloads)\n", result.CandidateSnapshotID, result.Starts, result.Reloads)
 	fmt.Fprintf(&out, "Mihomo config SHA-256 %s\nRuntime input SHA-256 %s\n", result.MihomoConfigSHA256, result.RuntimeInputSHA256)
+	if result.PlannedExecMode == "restart" {
+		fmt.Fprintln(&out, "Mihomo restart required by native Tailscale outbound changes.")
+	}
 	if result.EphemeralSecret {
 		fmt.Fprintln(&out, "Using an ephemeral controller secret for validation.")
 	}
