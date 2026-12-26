@@ -88,6 +88,18 @@ func ControlErrorStatus(code string) (httpStatus, exitCode int) {
 		return http.StatusGatewayTimeout, 1
 	case "telemetry_snapshot_unavailable", "telemetry_snapshot_corrupt":
 		return http.StatusInternalServerError, 1
+	case "tailscale_disabled":
+		return http.StatusConflict, 3
+	case "tailscale_binary_missing", "gate_target_forbidden":
+		return http.StatusUnprocessableEntity, 3
+	case "tailscale_operator_required", "tailscale_userspace_permission_denied":
+		return http.StatusForbidden, 5
+	case "tailscale_auth_required", "gate_conflict":
+		return http.StatusConflict, 6
+	case "gate_not_found":
+		return http.StatusNotFound, 3
+	case "gate_cleanup_failed":
+		return http.StatusInternalServerError, 1
 	default:
 		return http.StatusInternalServerError, 1
 	}

@@ -529,7 +529,7 @@ func validateParameters(node *yaml.Node, proxyType string) error {
 }
 
 func selfContained(key string, value *yaml.Node, proxyType string) bool {
-	if strings.HasSuffix(key, "-path") || strings.HasSuffix(key, "-file") {
+	if strings.HasSuffix(key, "-path") || strings.HasSuffix(key, "-file") || strings.HasSuffix(key, "-dir") {
 		return false
 	}
 	switch key {

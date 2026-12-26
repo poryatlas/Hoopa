@@ -61,6 +61,7 @@ type RuleConfig struct {
 	Name          string   `yaml:"name"`
 	Routes        []string `yaml:"routes,omitempty"`
 	Subscriptions []string `yaml:"subscriptions,omitempty"`
+	Gates         []string `yaml:"gates,omitempty"`
 	Events        []string `yaml:"events,omitempty"`
 	MinSeverity   string   `yaml:"min_severity"`
 	Channels      []string `yaml:"channels"`
@@ -432,7 +433,8 @@ func isOperationalEvent(event string) bool {
 	switch event {
 	case "sub_refresh_failed", "apply_rolled_back", "expiry_warning", "expiry_critical", "expired",
 		"quota_warning", "quota_critical", "quota_exhausted", "route_outage", "subscription_outage", "pool_outage",
-		"local_budget_warning", "local_budget_critical", "traffic_burst", "large_connection", "circuit_breaker":
+		"local_budget_warning", "local_budget_critical", "traffic_burst", "large_connection", "circuit_breaker",
+		"gate_opened", "gate_expiring", "gate_closed", "gate_expired", "gate_cleanup_failed":
 		return true
 	default:
 		return false
@@ -499,9 +501,9 @@ func MatchRules(cfg NotifyConfig, ev MatchEventInput) []MatchedRecipient {
 func matchRuleScope(rule RuleConfig, ev MatchEventInput) bool {
 	switch ev.ScopeKind {
 	case "route":
-		return len(rule.Subscriptions) == 0 && (len(rule.Routes) == 0 || slices.Contains(rule.Routes, ev.ScopeName))
+		return len(rule.Subscriptions) == 0 && len(rule.Gates) == 0 && (len(rule.Routes) == 0 || slices.Contains(rule.Routes, ev.ScopeName))
 	case "pool":
-		if len(rule.Subscriptions) > 0 {
+		if len(rule.Subscriptions) > 0 || len(rule.Gates) > 0 {
 			return false
 		}
 		if len(rule.Routes) == 0 {
@@ -509,6 +511,9 @@ func matchRuleScope(rule RuleConfig, ev MatchEventInput) bool {
 		}
 		return slices.ContainsFunc(ev.AffectedRoutes, func(route string) bool { return slices.Contains(rule.Routes, route) })
 	case "subscription":
+		if len(rule.Gates) > 0 {
+			return false
+		}
 		if len(rule.Subscriptions) > 0 && !slices.Contains(rule.Subscriptions, ev.SubscriptionName) {
 			return false
 		}
@@ -517,7 +522,12 @@ func matchRuleScope(rule RuleConfig, ev MatchEventInput) bool {
 		}
 		return slices.ContainsFunc(ev.AffectedRoutes, func(route string) bool { return slices.Contains(rule.Routes, route) })
 	case "core":
-		return len(rule.Routes) == 0 && len(rule.Subscriptions) == 0
+		return len(rule.Routes) == 0 && len(rule.Subscriptions) == 0 && len(rule.Gates) == 0
+	case "gate":
+		if len(rule.Routes) > 0 || len(rule.Subscriptions) > 0 {
+			return false
+		}
+		return len(rule.Gates) == 0 || slices.Contains(rule.Gates, ev.ScopeName)
 	default:
 		return false
 	}
