@@ -48,7 +48,7 @@ The CLI reports `0.2.2`. The configuration schema, compiler, and Control API rem
 
 The [v0.1 quickstart](specs/001-core-control-plane/quickstart.md) covers core setup and testing. The [v0.2 quickstart](specs/002-metering-health-alerts/quickstart.md) covers metering and alerts. Use the [v0.3 M1 validation guide](specs/003-nvim-agents-diagnostics/quickstart.md) for diagnostics test commands and evidence checks, and the [v0.3 Tailscale quickstart](specs/004-userspace-tailscale/quickstart.md) for unified userspace/host Tailscale workflows.
 
-Tier 1 requires `/bin/bash` and `/bin/zsh` for native shell tests. It also tests `fish` and PowerShell (`pwsh`) when available on `PATH`. The race detector needs CGO and a C compiler. The evidence checker uses Python 3.
+Tier 1 requires `/bin/bash` and `/bin/zsh` for native shell tests. It also tests `fish` and PowerShell (`pwsh`) when available on `PATH`. CI installs Fish for completion and session tests. The race detector needs CGO and a C compiler. The evidence checker uses Python 3.
 
 | Tier | Verification scope |
 | --- | --- |
@@ -56,22 +56,39 @@ Tier 1 requires `/bin/bash` and `/bin/zsh` for native shell tests. It also tests
 | **2 — Local integration tests** | Uses an isolated setup with official, unmodified `/bin/mihomo` (`v1.19.9+`, with CI pinned to `v1.19.36`) and local fixtures. Validate the combined Tier 1 and Tier 2 results with `scripts/check-test-evidence.py --mode full`. |
 | **3 — Live external verification** | Opt-in manual verification outside offline CI using real clients, external services, real subscription URLs, real Tailnet/Headscale control planes, or live DingTalk or Feishu webhooks. This repository currently has no automated Go test target wired to `HOOPA_LIVE_TESTS=1`. [`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) explicitly reports Tier 3 as unexecuted. |
 
+## First run and shell completion
+
+Put `hoopa` on your PATH. Run `hoopa config init` once to write the default `config.yaml` with mode `0600` in a private `0700` directory. The command prints the path and refuses to replace an existing file (exit 3). It leaves `default_route` unset and starts no services. The default path is `~/.config/hoopa/config/config.yaml` with the usual XDG settings. With `--home <dir>` or `HOOPA_HOME`, use `<dir>/config/config.yaml`.
+
+`hoopa config show` prints a read-only YAML summary. Use `--json` for the v1 envelope. The summary includes the default route, loopback listeners, profile names and feature settings. It omits paths, URLs, bypass entries and `extra_env` keys and values. With no file, it reports `source: defaults` and creates nothing.
+
+Load the matching commands in your interactive shell. If Zsh completion is not initialized, run `autoload -Uz compinit` followed by `compinit` first.
+
+| Shell | Tab completion | Session functions |
+| --- | --- | --- |
+| Bash | `source <(hoopa completion bash)` | `eval "$(hoopa env init bash)"` |
+| Zsh | `source <(hoopa completion zsh)` | `eval "$(hoopa env init zsh)"` |
+| Fish | `hoopa completion fish \| source` | `hoopa env init fish \| source` |
+
+Completion for `hoopa` and `hoopa-env` suggests commands, flags and local route, pool, subscription and profile names. It reads private declarations at Tab time, leaves caches and source files alone, and works without a daemon or network. A busy lock or invalid input can suppress dynamic names. The scripts pin the binary and any redirected home used to generate them. An explicit `--home` on the command line takes precedence for completion.
+
 ## Route and session management
 
-Put `hoopa` on your PATH. For an existing HTTP proxy on port 28080, configure an external route and use it from Bash.
+For an existing HTTP proxy on port 28080, load the session functions above and try the following.
 
 ```sh
 hoopa route add domestic --type external --url http://127.0.0.1:28080
+hoopa route default set domestic
 hoopa env resolve domestic --json
 hoopa env show domestic --target node
-eval "$(hoopa env init bash)"
-hoopa-env on domestic
+hoopa-env on --target node
 hoopa-env status
+hoopa-env switch domestic --target generic
 hoopa-env off
 hoopa run domestic -- /bin/true
 ```
 
-Use `hoopa-env switch <route>` to switch an active shell after registering another route.
+Both `hoopa-env on [route] [--target <profile>]` and `hoopa-env switch [route] [--target <profile>]` accept `generic`, `node` or a trusted `env.profiles` name. The same syntax works with `hoopa env on` and `hoopa env switch` after initialization. Each call defaults to `default_route` and `generic`. Switching restores variables dropped by the new profile. A failed switch keeps the previous session, and `off` restores prior values, including empty and unset variables. As before, a child shell cannot turn off its parent’s session. Session profiles reject shell control variables such as `PROMPT_COMMAND`. PowerShell needs 7.5 or later for empty values.
 
 In PowerShell, reload the shell integration after upgrading. Use `hoopa -- run` in scripts that pass options such as `-v` to a child. The first `--` ends PowerShell parameter binding. If PowerShell captures a child option with the older `hoopa run domestic '--' …` syntax, the wrapper rejects the command to avoid dropping the option.
 
@@ -125,9 +142,19 @@ stops the control daemon and leaves Mihomo running; pass `--with-core` to stop M
 
 Use `hoopa groups` to see live selections, strategies, and recursively resolved leaf nodes
 with cached delays (e.g., `auto -> primary::US-01 (42ms)`) across both routes and named pools.
-`hoopa nodes <route-or-pool>`, `hoopa select <route-or-pool> <idx|auto>`, `hoopa best <route-or-pool>`
-(with `--dry-run`, failing closed when zero nodes are reachable), `hoopa pick <route-or-pool> --delay`,
-and cancelable `hoopa delay <route-or-pool> <idx>` operate seamlessly on both routes and pools.
+For a published managed route, set a default once and omit it from repeat commands. Explicit route or pool names still take precedence. These operations ignore the current shell's `HOOPA_ROUTE`. A missing or deleted default fails with exit 6.
+
+```sh
+hoopa route default set overseas-us
+hoopa nodes --q US
+hoopa delay --node 2
+hoopa best --dry-run
+hoopa pick --delay
+hoopa select 2
+```
+
+`delay` probes all candidates by default. Press Ctrl+C to cancel. A single positional argument always names a route or pool, even in `delay 2`. Use `delay --node 2` for index 2 on the default route or `delay overseas-us 2` for an explicit route. Combining a positional node with `--node` is an error. `select` accepts a name, index or `auto`. `best` applies its choice unless you request a dry run and leaves the selection unchanged if no candidate is reachable.
+
 Use `hoopa conns list [--route <name>] [--pool <name>]` to inspect active connections and
 their attributed pool, and `hoopa conns close-all --route overseas-us` to close connections.
 `hoopa watch --route overseas-us --json` streams versioned snapshots as NDJSON.

@@ -48,7 +48,7 @@ CLI 版本为 `0.2.2`。配置格式、编译器和 Control API 均沿用 `v1`�
 
 [v0.1 快速入门](specs/001-core-control-plane/quickstart.md)介绍核心功能的配置和测试。[v0.2 快速入门](specs/002-metering-health-alerts/quickstart.md)介绍计量和告警。分层诊断的测试命令和证据检查见 [v0.3 M1 验证指南](specs/003-nvim-agents-diagnostics/quickstart.md)，统一用户态/宿主机 Tailscale 指南见 [v0.3 Tailscale 快速入门](specs/004-userspace-tailscale/quickstart.md)。
 
-Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试。如果在 `PATH` 中找到 `fish` 或 PowerShell（`pwsh`），也会运行对应的原生测试。竞态检测需要启用 CGO 并安装 C 编译器，测试结果校验脚本需要 Python 3。
+Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试。如果在 `PATH` 中找到 `fish` 或 PowerShell（`pwsh`），也会运行对应的原生测试。CI 会安装 Fish 以验证补全与会话切换。竞态检测需要启用 CGO 并安装 C 编译器，测试结果校验脚本需要 Python 3。
 
 | 层级 | 验证范围 |
 | --- | --- |
@@ -56,22 +56,39 @@ Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试。如果在 `
 | **Tier 2 — 本地集成测试** | 在隔离环境中使用未经修改的官方 `/bin/mihomo`（`v1.19.9+`，CI 固定使用 `v1.19.36`）和本地测试夹具。使用 `scripts/check-test-evidence.py --mode full` 校验 Tier 1 和 Tier 2 的完整结果。 |
 | **Tier 3 — 外部实网验证** | 在离线 CI 之外按需手动验证，使用真实客户端、外部服务、真实订阅 URL、真实 Tailnet/Headscale 控制面或真实的钉钉、飞书 Webhook。当前仓库没有由 `HOOPA_LIVE_TESTS=1` 启用的自动化 Go 测试目标。[`scripts/check-test-evidence.py`](scripts/check-test-evidence.py) 会明确将 Tier 3 报告为未执行。 |
 
+## 首次配置与 Shell 补全
+
+将 `hoopa` 加入 PATH。首次运行 `hoopa config init` 会在权限为 `0700` 的私有目录中创建权限为 `0600` 的默认 `config.yaml`，并打印路径。已有文件不会被覆盖（退出码 3）。初始化保留空的 `default_route`，不启动服务。使用默认 XDG 设置时，路径为 `~/.config/hoopa/config/config.yaml`。指定 `--home <dir>` 或 `HOOPA_HOME` 后，路径为 `<dir>/config/config.yaml`。
+
+`hoopa config show` 以只读方式输出 YAML 摘要，加 `--json` 可获取 v1 格式的响应。摘要包含默认路由、回环监听地址、Profile 名称和功能开关，省略文件路径、URL、绕过代理的地址以及 `extra_env` 键名和取值。文件缺失时显示 `source: defaults`，不会创建文件。
+
+在当前交互式 Shell 中加载对应命令。Zsh 若尚未初始化补全系统，请先依次运行 `autoload -Uz compinit` 和 `compinit`。
+
+| Shell | Tab 补全 | 会话函数 |
+| --- | --- | --- |
+| Bash | `source <(hoopa completion bash)` | `eval "$(hoopa env init bash)"` |
+| Zsh | `source <(hoopa completion zsh)` | `eval "$(hoopa env init zsh)"` |
+| Fish | `hoopa completion fish \| source` | `hoopa env init fish \| source` |
+
+`hoopa` 和 `hoopa-env` 可补全命令、选项以及本地路由、出口池、订阅和 Profile 名称。按 Tab 时只读取私有声明，不读取订阅源文件及缓存，不连接守护进程或网络。配置锁繁忙或输入无效时，可能省略动态候选。脚本会固定生成时的二进制路径和重定向目录。补全优先使用命令行显式指定的 `--home`。
+
 ## 路由与终端会话管理
 
-将 `hoopa` 加入 PATH。若已有 HTTP 代理监听 28080 端口，可配置外部路由并在 Bash 中使用。
+若已有 HTTP 代理监听 28080 端口，加载上表中的会话函数后即可试用。
 
 ```sh
 hoopa route add domestic --type external --url http://127.0.0.1:28080
+hoopa route default set domestic
 hoopa env resolve domestic --json
 hoopa env show domestic --target node
-eval "$(hoopa env init bash)"
-hoopa-env on domestic
+hoopa-env on --target node
 hoopa-env status
+hoopa-env switch domestic --target generic
 hoopa-env off
 hoopa run domestic -- /bin/true
 ```
 
-注册另一条路由后，可用 `hoopa-env switch <route>` 切换当前终端会话的路由。
+`hoopa-env on [route] [--target <profile>]` 与 `hoopa-env switch [route] [--target <profile>]` 均支持 `generic`、`node` 或受信任的 `env.profiles` 名称。初始化后也可用同样的参数调用 `hoopa env on` 和 `hoopa env switch`。每次省略路由时使用 `default_route`，省略 Profile 时使用 `generic`。切换时会恢复新 Profile 不再使用的变量，切换失败时保留原会话。`off` 恢复原值，并区分空值和未设置状态。子 Shell 仍无法关闭父 Shell 的会话。会话 Profile 拒绝 `PROMPT_COMMAND` 等 Shell 控制变量。PowerShell 需要 7.5 或更高版本才能处理空值。
 
 PowerShell 用户升级后请重新加载 Shell 集成。需要向子命令传递 `-v` 等选项的脚本请使用 `hoopa -- run`。第一个 `--` 结束 PowerShell 的参数绑定。如果旧写法 `hoopa run domestic '--' …` 中的子命令选项被 PowerShell 截获，包装函数会拒绝执行，避免丢失参数。
 
@@ -111,9 +128,19 @@ hoopa -- run domestic -- /bin/true
 用 `hoopa rollback` 恢复最近一次验证成功的快照。`hoopa daemon stop` 默认保留 Mihomo 运行，传入 `--with-core` 可一并停核。
 
 使用 `hoopa groups` 查看路由与命名出口池的当前选中项、策略及递归穿透解析后的真实叶子节点与缓存延迟
-（如 `auto -> primary::US-01 (42ms)`）。`hoopa nodes <route-or-pool>`、`hoopa select <route-or-pool> <idx|auto>`、
-`hoopa best <route-or-pool>`（支持 `--dry-run`，零可达节点 Fail-Closed 不改选）、`hoopa pick <route-or-pool> --delay`
-以及可按 Ctrl-C 取消的 `hoopa delay <route-or-pool> <idx>` 均可直接按名操作路由或出口池。
+（如 `auto -> primary::US-01 (42ms)`）。为已发布的托管路由设置默认值后，下面五个命令都可省略路由名。显式指定的路由或出口池优先。这些操作忽略当前终端的 `HOOPA_ROUTE`。默认路由未设置或已删除时，命令以退出码 6 失败。
+
+```sh
+hoopa route default set overseas-us
+hoopa nodes --q US
+hoopa delay --node 2
+hoopa best --dry-run
+hoopa pick --delay
+hoopa select 2
+```
+
+`delay` 默认探测全部候选节点，可按 Ctrl+C 取消。单个位置参数始终代表路由或池名，`delay 2` 也不例外。探测默认路由的第 2 个节点用 `delay --node 2`，显式指定路由则用 `delay overseas-us 2`。同时用位置参数和 `--node` 指定节点会报错。`select` 接受节点名、序号或 `auto`。`best` 默认应用选点结果，使用 `--dry-run` 可仅预览，零可达节点时保持原选择。
+
 使用 `hoopa conns list [--route <name>] [--pool <name>]` 查看活跃连接及其归因的目标出口池，
 或用 `hoopa conns close-all --route overseas-us` 关闭指定路由连接。`hoopa watch --route overseas-us --json` 以 NDJSON 持续输出带版本号的快照。
 

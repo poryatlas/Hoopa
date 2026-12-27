@@ -79,14 +79,16 @@ A symmetric, strictly optional control-plane abstraction for **time-bounded inbo
   4. Machine runtime settings (bind addresses, controller API, DNS, GeoData paths with opt-in scheduled refresh) + optional validated override escape hatch.
 - **Safe Activation & Rollback**: All changes run through pre-apply validation (`mihomo -t` + semantic checks for empty groups/missing targets), atomic daemon-owned publication, and automatic rollback to the last runtime-verified snapshot upon activation failure.
 - **Core Operations**: Official Mihomo start/stop/restart/logs, GeoData check & download, group/node listing and switching (including `best` fastest-node selection and `select <route> auto`), cancelable latency tests, and active connection inspection/closing.
+- **Default route for node operations** — `nodes`, `pick`, `select`, `delay` and `best` use `default_route` when the group is omitted. Explicit routes and pools retain their meaning. A single positional argument to `delay` names a group. Use `--node` for a single candidate on the default route. An unavailable default must never trigger selection on another route.
+- **Local setup and completion** — `config init` creates private defaults without replacing existing data. `config show` exposes only a read-only summary. Bash, Zsh and Fish completion may suggest declared names offline and must keep endpoints, credentials and environment values private.
 
 ### 4.2 Terminal Session Switching & Extensible Environment Profiles (`env`)
 Two high-frequency terminal workflows share the exact same route table:
 
 1. **Current Terminal Session Toggle (`on` / `switch` / `off` / `status`)**
    - Thin shell integration for `bash`, `zsh`, `fish`, and `PowerShell` loaded once per shell profile.
-   - `on [route]` and `switch <route>` apply proxy variables to the current shell only; subsequent child processes inherit the chosen route while other terminals and already-running connections stay untouched.
-   - **`off` restores exact pre-activation state**: variables that were previously unset are unset; variables that had prior values are restored to those original values.
+   - `on [route] [--target <profile>]` and `switch [route] [--target <profile>]` resolve the selected route and profile together, defaulting to `default_route` and `generic`. Only the current shell and its future children receive the settings.
+   - Switches restore variables dropped by the new profile. A failed update leaves the previous session intact. **`off` restores prior values and export state**, distinguishing empty values from unset variables.
 2. **Copyable Environment Reference & Extensible Profiles (`env show` / `run`)**
    - Built-in static export targets handling uppercase/lowercase `HTTP(S)_PROXY`, `ALL_PROXY`, and `NO_PROXY`:
      - **Shells** (`bash`, `zsh`, `fish`, `pwsh`);
