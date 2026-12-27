@@ -139,6 +139,12 @@ We follow **[Conventional Commits 1.0](https://www.conventionalcommits.org/)**:
 - **Security Disclosures**:
   - Follow [SECURITY.md](SECURITY.md) — never post live subscription URLs, node credentials, or webhook tokens in issues or PRs.
 
+### Linux release builds
+
+Run `scripts/package-linux.sh` from a Linux amd64 or arm64 checkout with Go, Python 3, Git, GNU tar, gzip, coreutils and `file`. It builds committed sources at `HEAD` using vendored modules, then writes two static archives and `SHA256SUMS` to `dist/`. An optional first argument changes the output directory. A second argument checks that a proposed tag matches `hoopa --version` without creating a tag.
+
+The [Linux binaries workflow](.github/workflows/linux-binaries.yml) builds previews on pushes to `main`, packaging PRs and manual runs. Before tagging, verify the target commit's CI results, complete the live checks in the [roadmap](docs/ROADMAP.md) and update the CLI version. Pushing a matching `vX.Y.Z` tag on a commit reachable from `main` creates a **draft** with the two packages and checksums. Review the draft and verification evidence before publishing it manually.
+
 ---
 
 ## 7. Licensing
