@@ -34,6 +34,30 @@ Hoopa 旨在补齐这一空白，核心特征包括：
 - **默认 Fail-Closed 安全护栏**：借鉴 Clash Verge 的分层配置编译思想，叠加变更前校验与运行态回滚；锁定出口失效时明确报错，绝不静默回退到 `DIRECT` 或其他地区。
 - **终端优先、零工具链绑定**：支持当前终端会话一键启停与切换代理（关闭时精确恢复原环境变量），一键输出 Shell、Node、Docker、dotenv/IDE 与可复用 `exec` 包装片段，并通过配置化的 `env.profiles` 干净适配任意外部工具。
 
+## 安装 Linux 预编译包
+
+正式版本发布后，在同一个 [GitHub Release](https://github.com/poryatlas/Hoopa/releases) 下下载 `SHA256SUMS` 和对应架构的压缩包。x86-64 选 `hoopa-linux-amd64.tar.gz`，64 位 ARM 选 `hoopa-linux-arm64.tar.gz`。要试用未发布的版本，登录 GitHub，在 [Linux binaries](https://github.com/poryatlas/Hoopa/actions/workflows/linux-binaries.yml) 中选择一次成功的 `main` 构建，下载并解压构建产物。预览包保留 14 天。
+
+将下载的文件放在一个新目录中，在该目录执行以下命令。安装会覆盖已有的 `~/.local/bin/hoopa`。
+
+```sh
+(
+  set -eu
+  case "$(uname -m)" in
+    x86_64)  arch=amd64 ;;
+    aarch64) arch=arm64 ;;
+    *) exit 1 ;;
+  esac
+  archive="hoopa-linux-$arch.tar.gz"
+  grep -F "  $archive" SHA256SUMS | sha256sum --check --strict
+  tar -xzf "$archive" hoopa
+  install -Dm755 hoopa "$HOME/.local/bin/hoopa"
+  "$HOME/.local/bin/hoopa" --version
+)
+```
+
+使用预编译包无需安装 Go。托管路由需另外安装官方 Mihomo，Tailscale 功能需另外安装官方 Tailscale 工具。压缩包内的 `BUILD-INFO` 记录了源代码提交和编译工具链。
+
 ## 在 Linux 上构建与测试
 
 安装 Go 1.24 或更高版本。托管路由使用未经修改的官方 Mihomo。

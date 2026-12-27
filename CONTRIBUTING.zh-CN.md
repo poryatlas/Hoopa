@@ -139,6 +139,12 @@ Hoopa 涉及代理配置、订阅链接与告警通知，**仓库洁净度同时
 - **安全上报**：
   - 遵循 [SECURITY.md](SECURITY.md)，严禁在公开 Issue 或 PR 中粘贴真实订阅链接、节点凭据或 Webhook 令牌。
 
+### Linux 发布构建
+
+在 Linux amd64 或 arm64 工作树中运行 `scripts/package-linux.sh`。构建需要 Go、Python 3、Git、GNU tar、gzip、coreutils 和 `file`。脚本从 `HEAD` 提取已提交的源码和仓库内的依赖，向 `dist/` 写入两个静态二进制压缩包和 `SHA256SUMS`。第一个可选参数指定输出目录，第二个参数可检查候选标签与 `hoopa --version` 是否一致，检查过程不会创建标签。
+
+推送到 `main`、提交涉及打包的 PR 或手动运行 [Linux binaries 工作流](.github/workflows/linux-binaries.yml) 都可生成预览包。打标签前请确认目标提交的 CI 结果、完成[路线图](docs/ROADMAP.zh-CN.md)中的实网验收并更新 CLI 版本。在已合入 `main` 的提交上推送与版本一致的 `vX.Y.Z` 标签后，工作流会创建附带两个压缩包和校验文件的**发布草稿**。维护者审核草稿与验证记录后再手动发布。
+
 ---
 
 ## 七、开源协议

@@ -34,6 +34,30 @@ Hoopa bridges that gap by combining:
 - **Fail-Closed safety** — layered config compilation with pre-apply validation and runtime rollback; pinned routes fail explicitly instead of silently falling back to `DIRECT` or another region.
 - **Terminal-first & tool-agnostic ergonomics** — instant per-terminal session proxy toggling (`on` / `switch` / `off` with exact state restoration), copy-ready snippets for shells, Node, Docker, dotenv/IDEs, and reusable `exec` wrappers, plus user-configurable `env.profiles` with zero vendor lock-in.
 
+## Install a prebuilt Linux binary
+
+When a version is published, download `SHA256SUMS` and **one** archive from the same [GitHub Release](https://github.com/poryatlas/Hoopa/releases). Choose `hoopa-linux-amd64.tar.gz` for x86-64 or `hoopa-linux-arm64.tar.gz` for 64-bit ARM. For an unreleased build, sign in to GitHub, select a successful `main` run of [Linux binaries](https://github.com/poryatlas/Hoopa/actions/workflows/linux-binaries.yml), and unzip its artifact. Preview artifacts expire after 14 days.
+
+Run these commands in a fresh directory containing the downloads. This replaces any existing `~/.local/bin/hoopa`.
+
+```sh
+(
+  set -eu
+  case "$(uname -m)" in
+    x86_64)  arch=amd64 ;;
+    aarch64) arch=arm64 ;;
+    *) exit 1 ;;
+  esac
+  archive="hoopa-linux-$arch.tar.gz"
+  grep -F "  $archive" SHA256SUMS | sha256sum --check --strict
+  tar -xzf "$archive" hoopa
+  install -Dm755 hoopa "$HOME/.local/bin/hoopa"
+  "$HOME/.local/bin/hoopa" --version
+)
+```
+
+No Go installation is required. Install official Mihomo separately for managed routes and the official Tailscale tools for Tailscale features. Each archive includes the source commit and toolchain in `BUILD-INFO`.
+
 ## Build and test on Linux
 
 Install Go 1.24 or later. Managed routes use the official unmodified Mihomo binary.
