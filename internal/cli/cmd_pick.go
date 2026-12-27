@@ -12,26 +12,25 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/poryatlas/hoopa/internal/store"
 )
 
-const pickUsage = "hoopa pick <route> [--q <substr>] [--regex <re>] [--delay] [--json]"
+const pickUsage = "hoopa pick [route-or-pool] [--q <substr>] [--regex <re>] [--delay] [--json]"
 
 func (a App) pickCommand(inv Invocation, args []string) error {
-	if len(args) == 0 || store.ValidateRouteName(args[0]) != nil {
-		return commandUsage("Pick requires a route name", pickUsage)
-	}
-	name := args[0]
+	requested, args := splitGroupArg(args)
 	flags := commandFlags("pick")
 	var filters nodeFilters
 	filters.flags(flags)
 	probe := flags.Bool("delay", false, "probe the displayed nodes")
-	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return commandUsage("Invalid pick flags or arguments", pickUsage)
 	}
 	if _, err := regexp.Compile(filters.pattern); err != nil {
 		return commandUsage("Invalid node filter", pickUsage)
+	}
+	name, err := operationGroup(inv.Paths, requested, pickUsage)
+	if err != nil {
+		return err
 	}
 	client, err := a.openControlClient(inv.Paths)
 	if err != nil {

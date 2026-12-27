@@ -2,19 +2,34 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
-
-	"github.com/poryatlas/hoopa/internal/store"
 )
 
-const selectUsage = "hoopa select <route> <node-or-index|auto>"
+const selectUsage = "hoopa select [route-or-pool] <node-or-index|auto>"
 
 func (a App) selectCommand(inv Invocation, args []string) error {
-	if len(args) != 2 || store.ValidateRouteName(args[0]) != nil || args[1] == "" {
-		return commandUsage("Expected a route and node name, index, or auto", selectUsage)
+	if len(args) != 1 && len(args) != 2 {
+		return commandUsage("Expected a node name, index, or auto and an optional route", selectUsage)
+	}
+	node := args[len(args)-1]
+	if node == "" {
+		return commandUsage("Expected a nonempty node name, index, or auto", selectUsage)
+	}
+	index, indexErr := strconv.Atoi(node)
+	var requested *string
+	if len(args) == 2 {
+		requested = &args[0]
+	} else if strings.HasPrefix(node, "-") || (indexErr == nil && index < 1) || errors.Is(indexErr, strconv.ErrRange) {
+		return commandUsage("Expected a node name, positive index, or auto", selectUsage)
+	}
+	name, err := operationGroup(inv.Paths, requested, selectUsage)
+	if err != nil {
+		return err
 	}
 	client, err := a.openControlClient(inv.Paths)
 	if err != nil {
@@ -22,11 +37,10 @@ func (a App) selectCommand(inv Invocation, args []string) error {
 	}
 	ctx, cancel := commandContext(15 * time.Second)
 	defer cancel()
-	path := groupPath(args[0])
-	node := args[1]
+	path := groupPath(name)
 	request := map[string]any{"node": node}
-	if index, err := strconv.Atoi(node); err == nil {
-		row, view, err := resolveNodeIndex(ctx, client, args[0], index, selectUsage)
+	if indexErr == nil {
+		row, view, err := resolveNodeIndex(ctx, client, name, index, selectUsage)
 		if err != nil {
 			return opsError(inv, err)
 		}
@@ -45,5 +59,5 @@ func (a App) selectCommand(inv Invocation, args []string) error {
 	if json.Unmarshal(data, &reply) == nil && reply.Now != "" {
 		display = reply.Now
 	}
-	return printControlResult(inv, data, fmt.Sprintf("%s selected %s", args[0], opsCell(display)))
+	return printControlResult(inv, data, fmt.Sprintf("%s selected %s", name, opsCell(display)))
 }

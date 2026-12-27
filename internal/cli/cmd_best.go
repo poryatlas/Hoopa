@@ -11,7 +11,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
-const bestUsage = "hoopa best <route> [--q <substr>] [--regex <re>] [--url <u>] [--timeout <ms>] [--concurrency <n>] [--dry-run] [--apply] [--json]"
+const bestUsage = "hoopa best [route-or-pool] [--q <substr>] [--regex <re>] [--url <u>] [--timeout <ms>] [--concurrency <n>] [--dry-run] [--apply] [--json]"
 
 type bestDelayRow struct {
 	Node      string `json:"node"`
@@ -21,10 +21,7 @@ type bestDelayRow struct {
 }
 
 func (a App) bestCommand(inv Invocation, args []string) error {
-	if len(args) == 0 || store.ValidateRouteName(args[0]) != nil {
-		return commandUsage("Best requires a route name", bestUsage)
-	}
-	name := args[0]
+	requested, args := splitGroupArg(args)
 	flags := commandFlags("best")
 	var filters nodeFilters
 	filters.flags(flags)
@@ -40,7 +37,7 @@ func (a App) bestCommand(inv Invocation, args []string) error {
 	flags.Func("concurrency", "parallel probes", delayIntFlag(delayRequest, "concurrency", 1, 32))
 	dryRunFlag := flags.Bool("dry-run", false, "probe and show the fastest node without switching")
 	applyFlag := flags.Bool("apply", false, "switch the route to the fastest reachable node")
-	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return commandUsage("Invalid best flags or arguments", bestUsage)
 	}
 	if flagPresent(flags, "dry-run") && flagPresent(flags, "apply") {
@@ -51,6 +48,10 @@ func (a App) bestCommand(inv Invocation, args []string) error {
 	}
 	dryRun := *dryRunFlag || (flagPresent(flags, "apply") && !*applyFlag)
 
+	name, err := operationGroup(inv.Paths, requested, bestUsage)
+	if err != nil {
+		return err
+	}
 	client, err := a.openControlClient(inv.Paths)
 	if err != nil {
 		return opsError(inv, err)

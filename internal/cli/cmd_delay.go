@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	delayUsage      = "hoopa delay <route> [<node-or-index>] [--url <u>] [--timeout <ms>] [--concurrency <n>] [--json]"
+	delayUsage      = "hoopa delay [route-or-pool [node-or-index] | [route-or-pool] --node <node-or-index>] [--url <u>] [--timeout <ms>] [--concurrency <n>] [--json]"
 	delayRPCTimeout = 310 * time.Second
 )
 
@@ -26,26 +26,17 @@ type delayRows struct {
 }
 
 func (a App) delayCommand(inv Invocation, args []string) error {
-	if len(args) == 0 || store.ValidateRouteName(args[0]) != nil {
-		return commandUsage("Delay requires a route name", delayUsage)
-	}
-	name, args := args[0], args[1:]
-	var node string
-	var index int
-	var indexed bool
-	if len(args) > 0 {
-		candidate := args[0]
-		value, err := strconv.Atoi(candidate)
-		if err == nil || errors.Is(err, strconv.ErrRange) || !strings.HasPrefix(candidate, "-") {
-			node, args = candidate, args[1:]
-			indexed, index = err == nil, value
-			if node == "" || (indexed && index < 1) || errors.Is(err, strconv.ErrRange) {
-				return commandUsage("Expected a node name or positive node index", delayUsage)
-			}
-		}
+	requested, args := splitGroupArg(args)
+	var targets []string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		targets, args = []string{args[0]}, args[1:]
 	}
 	request := map[string]any{}
 	flags := commandFlags("delay")
+	flags.Func("node", "probe one node by name or index", func(value string) error {
+		targets = append(targets, value)
+		return nil
+	})
 	flags.Func("url", "probe URL", func(value string) error {
 		if err := store.ValidateProbeURL(value); err != nil {
 			return err
@@ -56,7 +47,23 @@ func (a App) delayCommand(inv Invocation, args []string) error {
 	flags.Func("timeout", "probe timeout in milliseconds", delayIntFlag(request, "timeout_ms", 500, 30000))
 	flags.Func("concurrency", "parallel probes", delayIntFlag(request, "concurrency", 1, 32))
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		return commandUsage("Expected a valid probe URL without userinfo, timeout 500..30000, or concurrency 1..32", delayUsage)
+		return commandUsage("Invalid delay arguments. Expected a node or index, a valid probe URL without userinfo, timeout 500..30000, or concurrency 1..32", delayUsage)
+	}
+	var node string
+	if len(targets) > 0 {
+		if len(targets) > 1 || targets[0] == "" || strings.HasPrefix(targets[0], "-") {
+			return commandUsage("Specify one node name or index either positionally or with --node", delayUsage)
+		}
+		node = targets[0]
+	}
+	index, indexErr := strconv.Atoi(node)
+	indexed := indexErr == nil
+	if (indexed && index < 1) || errors.Is(indexErr, strconv.ErrRange) {
+		return commandUsage("Expected a node name or positive node index", delayUsage)
+	}
+	name, err := operationGroup(inv.Paths, requested, delayUsage)
+	if err != nil {
+		return err
 	}
 	client, err := a.openControlClient(inv.Paths)
 	if err != nil {
