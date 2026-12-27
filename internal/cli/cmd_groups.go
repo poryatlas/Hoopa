@@ -20,7 +20,7 @@ import (
 
 const (
 	groupsUsage = "hoopa groups [--json]"
-	nodesUsage  = "hoopa nodes <route> [--q <substr>] [--regex <re>] [--json]"
+	nodesUsage  = "hoopa nodes [route-or-pool] [--q <substr>] [--regex <re>] [--json]"
 )
 
 func groupPath(name string) string { return "/v1/groups/" + url.PathEscape(name) }
@@ -158,17 +158,19 @@ func withQuery(path string, params url.Values) string {
 }
 
 func (a App) nodesCommand(inv Invocation, args []string) error {
-	if len(args) == 0 || store.ValidateRouteName(args[0]) != nil {
-		return commandUsage("Nodes requires a route name", nodesUsage)
-	}
+	requested, args := splitGroupArg(args)
 	flags := commandFlags("nodes")
 	var filters nodeFilters
 	filters.flags(flags)
-	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return commandUsage("Invalid nodes flags or arguments", nodesUsage)
 	}
 	if _, err := regexp.Compile(filters.pattern); err != nil {
 		return commandUsage("Invalid node filter", nodesUsage)
+	}
+	name, err := operationGroup(inv.Paths, requested, nodesUsage)
+	if err != nil {
+		return err
 	}
 	client, err := a.openControlClient(inv.Paths)
 	if err != nil {
@@ -176,7 +178,7 @@ func (a App) nodesCommand(inv Invocation, args []string) error {
 	}
 	ctx, cancel := commandContext(15 * time.Second)
 	defer cancel()
-	data, err := client.call(ctx, http.MethodGet, filters.path(args[0]), nil)
+	data, err := client.call(ctx, http.MethodGet, filters.path(name), nil)
 	if err != nil {
 		return err
 	}

@@ -104,7 +104,7 @@ func TestUnitOpsBestCommandAndAutoSelectionCLI(t *testing.T) {
 		}
 		// --dry-run and --apply are mutually exclusive (exit 2).
 		f.run(ExitUsage, "", "best", "main", "--dry-run", "--apply")
-		f.run(ExitUsage, "", "best")
+		f.run(ExitRouteUnavailable, "", "best")
 		f.run(ExitUsage, "", "best", "main", "--regex", "[")
 		f.run(ExitUsage, "", "best", "main", "--timeout", "10")
 	})
