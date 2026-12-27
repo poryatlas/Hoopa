@@ -100,6 +100,21 @@ func (p Paths) LockConfig(exclusive bool) (*ConfigLock, error) {
 // LockConfigContext bounds the wait for a config flock without changing
 // ownership, recovery, or release semantics.
 func (p Paths) LockConfigContext(ctx context.Context, exclusive bool) (*ConfigLock, error) {
+	lock, err := p.lockConfig(ctx, exclusive)
+	if err != nil {
+		return nil, err
+	}
+	if lock.Exclusive() && lock.intent != nil {
+		if err := lock.replay(*lock.intent, false); err != nil {
+			lock.Close()
+			return nil, err
+		}
+	}
+	return lock, nil
+}
+
+// lockConfig observes pending edits before the caller decides whether to replay them.
+func (p Paths) lockConfig(ctx context.Context, exclusive bool) (*ConfigLock, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -188,9 +203,6 @@ func (l *ConfigLock) prepare(ctx context.Context) error {
 		return invalidf("invalid configuration transaction intent")
 	}
 	l.intent = &tx
-	if l.Exclusive() {
-		return l.replay(tx, false)
-	}
 	return nil
 }
 

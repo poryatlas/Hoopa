@@ -35,6 +35,10 @@ func (r *Root) syncAfterChange() error {
 // WriteFileAtomic writes a private sibling temp and replaces name only after
 // its contents and final mode are synced. The parent must already exist.
 func (r *Root) WriteFileAtomic(name string, data []byte, mode fs.FileMode) error {
+	return r.writeFileAtomic(name, data, mode, true)
+}
+
+func (r *Root) writeFileAtomic(name string, data []byte, mode fs.FileMode, replace bool) error {
 	if mode != PrivateFileMode && mode != ReadOnlyFileMode {
 		return invalidf("managed file mode must be 0600 or 0400")
 	}
@@ -63,8 +67,12 @@ func (r *Root) WriteFileAtomic(name string, data []byte, mode fs.FileMode) error
 	if err := parent.checkLeaf(leaf, false, true); err != nil {
 		return err
 	}
-	if err := unix.Renameat(parent.fd(), temp, parent.fd(), leaf); err != nil {
-		return pathError("replace file", name, err)
+	if replace {
+		if err := unix.Renameat(parent.fd(), temp, parent.fd(), leaf); err != nil {
+			return pathError("replace file", name, err)
+		}
+	} else if err := unix.Renameat2(parent.fd(), temp, parent.fd(), leaf, unix.RENAME_NOREPLACE); err != nil {
+		return pathError("create file", name, err)
 	}
 	replaced = true
 	return parent.syncAfterChange()
