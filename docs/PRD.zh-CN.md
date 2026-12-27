@@ -175,7 +175,7 @@ hoopa/
 │   ├── doctor/         # 分层诊断、TCP 路径归因与防泄露自检
 │   ├── notify/         # 异步去重事件总线与钉钉/Webhook 通道
 │   ├── tailscale/      # 官方用户态/宿主机 tailscaled 与 Tailscale 出入站管控
-│   └── platform/       # Linux / macOS / Windows 平台差异适配层
+│   └── platform/       # 平台相关的进程、路径、权限与套接字适配层
 ├── clients/            # 可选薄 API 前端（如 Neovim 插件，按需补充）
 ├── docs/               # PRD、ROADMAP 与架构文档
 ├── testdata/           # 脱敏的确定性离线测试夹具
@@ -184,10 +184,12 @@ hoopa/
 
 ### 跨平台分级支持矩阵
 
-| 能力维度 | Linux（SSH 一等公民） | macOS | Windows |
+从当前版本到 `v1.0`，Hoopa 以 Linux SSH 为唯一验收平台。macOS 和 Windows 原生支持列为[未来可选规划](ROADMAP.zh-CN.md#future--按需扩展)，暂未排期。表中后两列说明未来移植时的设计要求。
+
+| 能力维度 | Linux（SSH 优先） | macOS（可选） | Windows（可选） |
 | --- | --- | --- | --- |
-| 路由模型、配置编译与回滚、CLI/API、计量、诊断、通知 | 首批交付（`v0.1`–`v0.3`） | 统一支持（`v1.0`） | 统一支持（`v1.0`） |
-| 用户态 Tailscale 出站与限时 Gate | 首批交付（`v0.3`） | 统一支持（`v1.0`） | 统一支持（`v1.0`） |
+| 路由模型、配置编译与回滚、CLI/API、计量、诊断、通知 | 首批交付（`v0.1`–`v0.3`） | 待评估 | 待评估 |
+| 用户态 Tailscale 出站与限时 Gate | 首批交付（`v0.3`） | 待评估 | 待评估 |
 | 进程启动语义（`run` / 标准流 / 取消 / 退出码） | `exec` 原地替换 | `exec` 原地替换 | 子进程启动 + 信号与退出码透传 |
 | 配置与凭据目录权限 | XDG 目录（`0700`/`0600`） | macOS 用户目录（`0700`/`0600`） | AppData + Windows ACL |
 | 控制 API 通道 | 带鉴权回环 HTTP + Unix Socket | 带鉴权回环 HTTP + Unix Socket | 带鉴权回环 HTTP + 命名管道 |
