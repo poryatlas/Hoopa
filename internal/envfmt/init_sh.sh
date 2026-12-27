@@ -1,6 +1,6 @@
 @SETUP@
 # Decode the compact v1 envelope from the pinned hoopa binary. The payload
-# contains string fields and one string list. None of it is shell code.
+# contains only strings and lists of strings. None of it is shell code.
 __hoopa_read_route() {
     local __hoopa_prefix='{"schema_version":"v1","ok":true,"data":{'
     local __hoopa_json="${1#"$__hoopa_prefix"}" __hoopa_decoded __hoopa_key
@@ -22,11 +22,18 @@ __hoopa_read_route() {
                 esac
                 ;;
             \[*)
-                [[ $__hoopa_key == no_proxy_list ]] || return 1
+                [[ $__hoopa_key == no_proxy_list || $__hoopa_key == environment ]] || return 1
                 __hoopa_json=${__hoopa_json#\[}
                 if [[ $__hoopa_json != \]* ]]; then
                     while :; do
                         __hoopa_json_string || return 1
+                        if [[ $__hoopa_key == environment ]]; then
+                            __hoopa_name=${__hoopa_decoded%%=*}
+                            [[ $__hoopa_decoded == *=* && $__hoopa_name =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 1
+                            [[ -z ${__hoopa_next[$__hoopa_name]+x} ]] || return 1
+                            __hoopa_next[$__hoopa_name]=${__hoopa_decoded#*=}
+                            __hoopa_names+=("$__hoopa_name")
+                        fi
                         [[ $__hoopa_json == ,* ]] || break
                         __hoopa_json=${__hoopa_json#,}
                     done
@@ -42,7 +49,13 @@ __hoopa_read_route() {
             *) return 1 ;;
         esac
     done
-    [[ -n $__hoopa_route && -n $__hoopa_proxy && $__hoopa_have_no_proxy == 1 ]]
+    for __hoopa_name in @PROXY_VARS@ HOOPA_ROUTE; do
+        [[ -n ${__hoopa_next[$__hoopa_name]+x} ]] || return 1
+    done
+    [[ -n $__hoopa_route && -n $__hoopa_proxy && $__hoopa_have_no_proxy == 1 &&
+       ${__hoopa_next[HOOPA_ROUTE]} == "$__hoopa_route" &&
+       ${__hoopa_next[HTTP_PROXY]} == "$__hoopa_proxy" &&
+       ${__hoopa_next[NO_PROXY]} == "$__hoopa_no_proxy" ]]
 }
 
 __hoopa_json_string() {
@@ -146,6 +159,17 @@ __hoopa_status() {
     fi
 }
 
+__hoopa_assign() {
+    case $2 in
+        exported) export "$1=$3" ;;
+        local)
+            printf -v "$1" '%s' "$3" && @UNEXPORT@ "$1"
+            ;;
+        unset) unset "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
 hoopa-env() {
     @LOCAL_OPTIONS@
     local __hoopa_owner="@OWNER@" __hoopa_state=inactive
@@ -160,31 +184,51 @@ hoopa-env() {
     fi
 
     case $__hoopa_op in
-        on|switch)
+        on|switch|off)
             if (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; then
-                printf '%s\n' 'Usage: hoopa env on [route] | switch <route>'
+                printf '%s\n' 'Usage: hoopa env <on|switch> [route] [--target <profile>] | off'
                 return 0
             fi
-            if (( $# > 1 )) || [[ $__hoopa_op == switch && $# == 0 ]] || [[ ${1-} == -* ]]; then
-                printf '%s\n' 'Usage: hoopa env on [route] | switch <route>' >&2
-                return 2
-            fi
-            local __hoopa_result __hoopa_exit __hoopa_route= __hoopa_proxy= __hoopa_no_proxy=
-            if __hoopa_result=$(command @HOOPA@ env resolve "$@" --json); then
-                if ! __hoopa_read_route "$__hoopa_result"; then
-                    printf '%s\n' 'Cannot read hoopa env resolve JSON' >&2
-                    return 1
+            local -A __hoopa_next=() __hoopa_before=() __hoopa_scope=()
+            local -a __hoopa_names=() __hoopa_change=()
+            if [[ $__hoopa_op == off ]]; then
+                if (( $# != 0 )); then
+                    printf '%s\n' 'Usage: hoopa env off' >&2
+                    return 2
                 fi
+                [[ $__hoopa_state == active ]] || return 0
             else
-                __hoopa_exit=$?
-                printf '%s\n' "$__hoopa_result" >&2
-                return "$__hoopa_exit"
+                local __hoopa_result __hoopa_exit __hoopa_route= __hoopa_proxy= __hoopa_no_proxy=
+                if __hoopa_result=$(command @HOOPA@ env resolve --json --session -- "$@"); then
+                    if ! __hoopa_read_route "$__hoopa_result"; then
+                        printf '%s\n' 'Cannot read hoopa env resolve JSON' >&2
+                        return 1
+                    fi
+                else
+                    __hoopa_exit=$?
+                    printf '%s\n' "$__hoopa_result" >&2
+                    return "$__hoopa_exit"
+                fi
             fi
 
+            # Check both newly claimed keys and keys about to be restored.
+            __hoopa_change=("${__hoopa_names[@]}")
+            if [[ $__hoopa_state == active ]]; then
+                for __hoopa_name in "${__hoopa_owned[@]}"; do
+                    if [[ -z ${__hoopa_next[$__hoopa_name]+x} ]]; then
+                        __hoopa_change+=("$__hoopa_name")
+                    fi
+                done
+            fi
             local __hoopa_caller=1 __hoopa_nested=0
-            local -A __hoopa_exported=()
             @CHECK_CALLER@
-            for __hoopa_name in @PROXY_VARS@ HOOPA_ROUTE; do
+            for __hoopa_name in __hoopa_active __hoopa_owner_shell __hoopa_owned __hoopa_saved __hoopa_scopes; do
+                __hoopa_decl=$(@DECLARE@ "$__hoopa_name" 2>/dev/null) || continue
+                case ${__hoopa_decl%%" $__hoopa_name"*} in
+                    'declare -'*r*|'typeset -'*r*|'export -'*r*) return 1 ;;
+                esac
+            done
+            for __hoopa_name in "${__hoopa_change[@]}"; do
                 __hoopa_decl=$(@DECLARE@ "$__hoopa_name" 2>/dev/null) || __hoopa_decl=
                 __hoopa_flags=${__hoopa_decl%%" $__hoopa_name="*}
                 __hoopa_flags=${__hoopa_flags%" $__hoopa_name"}
@@ -193,76 +237,62 @@ hoopa-env() {
                         printf 'Cannot change readonly variable %s\n' "$__hoopa_name" >&2
                         return 1
                         ;;
+                    export|'declare -x'|'typeset -x') __hoopa_scope[$__hoopa_name]=exported ;;
+                    ''|typeset|'typeset -g'|'declare --') __hoopa_scope[$__hoopa_name]=local ;;
+                    *)  # Integers, references and arrays can interpret assignment data.
+                        printf 'Cannot change non-scalar variable %s\n' "$__hoopa_name" >&2
+                        return 1
+                        ;;
                 esac
                 if [[ $__hoopa_nested == 1 ]] && @SHADOWED@; then
                     printf 'Cannot change %s while shadowed by a function-local variable\n' "$__hoopa_name" >&2
                     return 1
                 fi
-                case $__hoopa_flags in
-                    export|'export -'*|'declare -'*x*|'typeset -'*x*) __hoopa_exported[$__hoopa_name]=1 ;;
-                esac
+                if [[ @PRESENT@ ]]; then
+                    __hoopa_before[$__hoopa_name]="@VALUE@"
+                else
+                    __hoopa_scope[$__hoopa_name]=unset
+                fi
             done
 
+            # Commit bookkeeping only after all writes succeed. Until then
+            # the original baseline is still available to undo a failed switch.
+            local __hoopa_kind __hoopa_value
+            for __hoopa_name in "${__hoopa_change[@]}"; do
+                if [[ -n ${__hoopa_next[$__hoopa_name]+x} ]]; then
+                    __hoopa_kind=exported
+                    __hoopa_value=${__hoopa_next[$__hoopa_name]}
+                else
+                    __hoopa_kind=${__hoopa_scopes[$__hoopa_name]}
+                    __hoopa_value=${__hoopa_saved[$__hoopa_name]-}
+                fi
+                if ! __hoopa_assign "$__hoopa_name" "$__hoopa_kind" "$__hoopa_value"; then
+                    for __hoopa_name in "${__hoopa_change[@]}"; do
+                        __hoopa_assign "$__hoopa_name" "${__hoopa_scope[$__hoopa_name]}" "${__hoopa_before[$__hoopa_name]-}" || :
+                    done
+                    return 1
+                fi
+            done
             if [[ $__hoopa_state != active ]]; then
                 @DECLARE_BASELINE@ +x __hoopa_saved=() __hoopa_scopes=()
-                for __hoopa_name in @PROXY_VARS@; do
-                    if [[ @PRESENT@ ]]; then
-                        __hoopa_saved[$__hoopa_name]="@VALUE@"
-                        if [[ ${__hoopa_exported[$__hoopa_name]-} == 1 ]]; then
-                            __hoopa_scopes[$__hoopa_name]=exported
-                        else
-                            __hoopa_scopes[$__hoopa_name]=local
-                        fi
-                    fi
-                done
             fi
-            export HTTP_PROXY="$__hoopa_proxy" HTTPS_PROXY="$__hoopa_proxy" ALL_PROXY="$__hoopa_proxy" NO_PROXY="$__hoopa_no_proxy" || return 1
-            export http_proxy="$__hoopa_proxy" https_proxy="$__hoopa_proxy" all_proxy="$__hoopa_proxy" no_proxy="$__hoopa_no_proxy" || return 1
-            export HOOPA_ROUTE="$__hoopa_route" || return 1
-            if [[ $__hoopa_state != active ]]; then
+            for __hoopa_name in "${__hoopa_change[@]}"; do
+                if [[ -z ${__hoopa_next[$__hoopa_name]+x} ]]; then
+                    unset "__hoopa_saved[$__hoopa_name]" "__hoopa_scopes[$__hoopa_name]"
+                elif [[ $__hoopa_name == HOOPA_ROUTE ]]; then
+                    __hoopa_scopes[$__hoopa_name]=unset
+                elif [[ -z ${__hoopa_scopes[$__hoopa_name]+x} ]]; then
+                    __hoopa_scopes[$__hoopa_name]=${__hoopa_scope[$__hoopa_name]}
+                    __hoopa_saved[$__hoopa_name]=${__hoopa_before[$__hoopa_name]-}
+                fi
+            done
+            if [[ $__hoopa_op == off ]]; then
+                unset __hoopa_active __hoopa_owner_shell __hoopa_owned __hoopa_saved __hoopa_scopes
+            else
+                __hoopa_owned=("${__hoopa_names[@]}")
                 __hoopa_active=1
                 __hoopa_owner_shell=$__hoopa_owner
                 @UNEXPORT@ __hoopa_active __hoopa_owner_shell
-            fi
-            ;;
-        off)
-            if (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; then
-                printf '%s\n' 'Usage: hoopa env off'
-                return 0
-            fi
-            if (( $# != 0 )); then
-                printf '%s\n' 'Usage: hoopa env off' >&2
-                return 2
-            fi
-            if [[ $__hoopa_state == active ]]; then
-                local __hoopa_caller=1 __hoopa_nested=0
-                @CHECK_CALLER@
-                for __hoopa_name in @PROXY_VARS@ HOOPA_ROUTE; do
-                    __hoopa_decl=$(@DECLARE@ "$__hoopa_name" 2>/dev/null) || __hoopa_decl=
-                    __hoopa_flags=${__hoopa_decl%%" $__hoopa_name="*}
-                    __hoopa_flags=${__hoopa_flags%" $__hoopa_name"}
-                    case $__hoopa_flags in
-                        'declare -'*r*|'typeset -'*r*|'export -'*r*)
-                            printf 'Cannot restore readonly variable %s\n' "$__hoopa_name" >&2
-                            return 1
-                            ;;
-                    esac
-                    if [[ $__hoopa_nested == 1 ]] && @SHADOWED@; then
-                        printf 'Cannot restore %s while shadowed by a function-local variable\n' "$__hoopa_name" >&2
-                        return 1
-                    fi
-                done
-                for __hoopa_name in @PROXY_VARS@; do
-                    case ${__hoopa_scopes[$__hoopa_name]-} in
-                        exported) export "$__hoopa_name=${__hoopa_saved[$__hoopa_name]}" || return 1 ;;
-                        local)
-                            printf -v "$__hoopa_name" '%s' "${__hoopa_saved[$__hoopa_name]}" || return 1
-                            @UNEXPORT@ "$__hoopa_name" || return 1
-                            ;;
-                        *) unset "$__hoopa_name" || return 1 ;;
-                    esac
-                done
-                unset HOOPA_ROUTE __hoopa_active __hoopa_owner_shell __hoopa_saved __hoopa_scopes
             fi
             ;;
         status)
@@ -277,7 +307,7 @@ hoopa-env() {
             __hoopa_status "$__hoopa_state" "${1-}"
             ;;
         *)
-            printf '%s\n' 'Usage: hoopa env on [route] | switch <route> | off | status [--json]' >&2
+            printf '%s\n' 'Usage: hoopa env <on|switch> [route] [--target <profile>] | off | status [--json]' >&2
             return 2
             ;;
     esac

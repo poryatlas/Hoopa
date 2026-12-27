@@ -359,10 +359,8 @@ func helpSynopsis(command []string) string {
 			return envResolveUsage
 		case "show":
 			return envShowUsage
-		case "on":
-			return "hoopa env on [route]"
-		case "switch":
-			return "hoopa env switch <route>"
+		case "on", "switch":
+			return "hoopa env " + op + " [route] [--target <profile>]"
 		case "off":
 			return "hoopa env off"
 		case "status":

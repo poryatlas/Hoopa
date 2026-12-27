@@ -913,6 +913,10 @@ func us3NativeShell(t *testing.T, binary, shell, executable, mode string) {
 		"HOOPA_TEST_A_PROXY="+a.ProxyURL, "HOOPA_TEST_A_NO_PROXY="+a.NoProxy, "HOOPA_TEST_B_PROXY="+bProxy)
 	if shell == "bash" || shell == "zsh" {
 		cmd.Env = append(cmd.Env, "LC_ALL=C")
+	} else if shell == "fish" {
+		// Fish 3.x imports Unicode environment values as raw bytes without
+		// a locale, then switches to UTF-8 before decoding command output.
+		cmd.Env = append(cmd.Env, "LC_ALL=C.UTF-8")
 	} else if shell == "pwsh" {
 		cmd.Env = append(cmd.Env, "HTTPS_PROXY=") // Inherited empty value reaches PowerShell < 7.5.
 	}

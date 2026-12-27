@@ -134,3 +134,28 @@ func ProfileEnvironment(parent []string, resolved route.ResolvedRoute, profile P
 func ChildEnvironment(parent []string, resolved route.ResolvedRoute) []string {
 	return ProfileEnvironment(parent, resolved, Profile{Name: "generic", Extends: "generic"})
 }
+
+// SessionSafe excludes shell control variables and our own bookkeeping. The
+// normal profile validation also applies. Run and show do not modify a shell.
+func (p Profile) SessionSafe() bool {
+	for key := range p.ExtraEnv {
+		name := strings.ToUpper(key)
+		for _, prefix := range []string{"__HOOPA_", "BASH", "ZSH", "FISH_", "LD_", "LC_"} {
+			if strings.HasPrefix(name, prefix) {
+				return false
+			}
+		}
+		switch name {
+		case "_", "ENV", "IFS", "CDPATH", "FPATH", "PATH", "HOME", "PWD", "OLDPWD",
+			"SHELL", "SHELLOPTS", "GLOBIGNORE", "PROMPT_COMMAND", "PROMPT", "RPROMPT",
+			"PS0", "PS1", "PS2", "PS3", "PS4", "RPS1", "RPS2", "PSMODULEPATH",
+			"PROMPT2", "PROMPT3", "PROMPT4", "RPROMPT2", "SPROMPT", "NULLCMD", "READNULLCMD",
+			"STATUS_GENERATION", "CMD_DURATION", "HOSTNAME", "UMASK", "TERM", "TERMINFO",
+			"RANDOM", "SECONDS", "LINENO", "OPTIND", "LANG", "LANGUAGE", "SHLVL",
+			"ARGV", "STATUS", "PIPESTATUS", "VERSION", "HISTORY", "HISTFILE", "HISTCONTROL",
+			"ZDOTDIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_STATE_HOME":
+			return false
+		}
+	}
+	return true
+}
