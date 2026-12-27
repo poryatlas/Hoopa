@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"net/netip"
@@ -661,7 +662,25 @@ func parseHTTPURL(raw string) *url.URL {
 	return u
 }
 
+// InitConfig never rewrites an existing workspace, even to recover a pending
+// route removal. RENAME_NOREPLACE also protects against non-cooperating writers.
+func (p Paths) InitConfig() error {
+	lock, err := p.lockConfig(context.Background(), true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if lock.intent != nil {
+		return invalidf("cannot initialize config.yaml during a pending route removal")
+	}
+	return writeConfig(lock.root, DefaultConfig(), false)
+}
+
 func WriteConfig(root *Root, cfg Config) error {
+	return writeConfig(root, cfg, true)
+}
+
+func writeConfig(root *Root, cfg Config, replace bool) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -669,7 +688,7 @@ func WriteConfig(root *Root, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return root.WriteFileAtomic(ConfigFile, data, PrivateFileMode)
+	return root.writeFileAtomic(ConfigFile, data, PrivateFileMode, replace)
 }
 
 var (
