@@ -17,14 +17,16 @@ tier1_json=$(mktemp)
 trap 'rm -f "$tier1_json"' EXIT
 tier2_tests=$(python3 scripts/check-test-evidence.py --tier2-pattern)
 rc=0
-scripts/ci-go-test.sh -mod=vendor -count=1 -race -timeout=20m -json ./... \
+scripts/ci-go-test.sh -mod=vendor -p=1 -count=1 -race -timeout=20m -json ./... \
   -skip "$tier2_tests" >"$tier1_json" || rc=$?
 python3 scripts/check-test-evidence.py --mode tier1 --rc "$rc" "$tier1_json"
 ```
 
 ### Tier 1 Evidence Groups
 
-The [evidence registry](../../scripts/check-test-evidence.py) requires 151 Tier 1 groups, including the 88 V4 entries below. The checker also rejects any Tier 2 test that appears in the Tier 1 evidence.
+The [evidence registry](../../scripts/check-test-evidence.py) requires 164 Tier 1 groups, including the 88 V4 entries below. The checker also rejects any Tier 2 test that appears in the Tier 1 evidence.
+
+The 13 SSH command checks cover private initialization and pending edits, redacted summaries, default-route request parity and rejection, offline completion, session resolution, and native Bash and Zsh completion and session switching. CI also installs Fish. When available, Fish and PowerShell run the corresponding native session scenarios, including a simulated failure during a profile switch. Fish also runs the native completion scenario.
 
 | Package | Registered tests | Evidence |
 | --- | --- | --- |
@@ -80,7 +82,7 @@ Tier 1 integration uses temporary `--home` workspaces and fake `tailscaled` and 
 
 ```bash
 # Stub-binary Gate integration and real daemon subprocess lifecycle
-GOTOOLCHAIN=local GOPROXY=off scripts/ci-go-test.sh -mod=vendor -count=1 -race ./internal/daemon \
+GOTOOLCHAIN=local GOPROXY=off scripts/ci-go-test.sh -mod=vendor -p=1 -count=1 -race ./internal/daemon \
   -run '^TestV4Gate(Integration|Process|ControlProxy|Revokes)'
 
 # Full Tier 1 and Tier 2 evidence with official Mihomo
@@ -88,13 +90,13 @@ GOTOOLCHAIN=local GOPROXY=off scripts/ci-go-test.sh -mod=vendor -count=1 -race .
 full_json=$(mktemp)
 trap 'rm -f "$full_json"' EXIT
 rc=0
-scripts/ci-go-test.sh -mod=vendor -count=1 -race -timeout=20m -json ./... >"$full_json" || rc=$?
+scripts/ci-go-test.sh -mod=vendor -p=1 -count=1 -race -timeout=20m -json ./... >"$full_json" || rc=$?
 python3 scripts/check-test-evidence.py --mode full --rc "$rc" "$full_json"
 ```
 
 ### Tier 2 Evidence Groups
 
-Full verification requires 172 evidence groups, including 21 Tier 2 groups. `TestV4Tier2Mihomo*` in `internal/daemon` and each of the seven entries below account for eight Tier 2 groups.
+Full verification requires 186 evidence groups, including 22 Tier 2 groups. `TestV4Tier2Mihomo*` in `internal/daemon` and each of the seven entries below account for eight Tier 2 groups.
 
 | Registered test | Evidence |
 | --- | --- |
@@ -105,6 +107,8 @@ Full verification requires 172 evidence groups, including 21 Tier 2 groups. `Tes
 | `TestV4Tier2MihomoGateLiveRouteRevocation` | Core or breaker loss blocks new Gate exposure and revokes an existing mapping with the expected event |
 | `TestV4Tier2MihomoOccupiedUserspaceOutbound` | The pinned default route fails closed with an occupied or lost guard port. The scheduler restores forwarding once the port is free. An unrelated route remains usable throughout. |
 | `TestV4Tier2MihomoLogoutSuppressesPendingApply` | Explicit logout cancels the pending retry for an occupied guard port. Releasing the port leaves the pinned route closed until a new apply. |
+
+The SSH command check `TestUS5DailyOperationsAndCancelableDelay/default_route_operations` uses official Mihomo with loopback proxy fixtures. It verifies default selection, filtering, single-node probes, dry runs, interactive selection and Fail-Closed handling for an empty group.
 
 The other Tier 2 groups are `TestMihomoCompilerValidate*` in `internal/compiler`, `TestTier2ApplyDryRunMihomo*` in `internal/cli`, `TestUS4SubRefreshActiveStream` in `internal/sub`, and `TestUS1*`, `TestUS2*`, `TestUS5*`, `TestUS6CoreLifecycleAndReAdoption`, `TestV2US1MeteringMihomo*`, `TestV2US2QuotaLifecycle*`, `TestV2US3HealthAndOutageMihomo*`, `TestV2US5NotifyDelivery*`, `TestV3US2DoctorMihomo`, and `TestV3US1AgentMihomo` in `internal/daemon`. `TestV4MihomoOutbound*` stays in Tier 1 in `internal/compiler` and `internal/core`.
 
@@ -155,5 +159,5 @@ Never executed by default CI; requires explicit human opt-in on a real Tailnet (
 ## Acceptance Gates
 
 - **Static verification**. Require empty `gofmt -l cmd internal` and `git diff --check` output, passing vendored `go vet`, a vendored `CGO_ENABLED=0` build, and the CI Markdown link, anchor, and secret checks.
-- **CI evidence registration**. The [CI workflow](../../.github/workflows/ci.yml) runs the offline suite in its own job and provisions checksum-verified Mihomo `v1.19.36` only for the full-suite job. Require 151 of 151 Tier 1 groups and 172 of 172 full-suite groups with zero test failures or skips. Record Tier 3 separately when it is executed.
+- **CI evidence registration**. The [CI workflow](../../.github/workflows/ci.yml) runs the offline suite in its own job and provisions checksum-verified Mihomo `v1.19.36` only for the full-suite job. Require 164 of 164 Tier 1 groups and 186 of 186 full-suite groups with zero test failures or skips. Record Tier 3 separately when it is executed.
 - **Documentation Sync**: Before release, update paired English/Simplified Chinese entry-point docs (`README.md`, `README.zh-CN.md`, `docs/PRD.md`, `docs/PRD.zh-CN.md`, `docs/ROADMAP.md`, `docs/ROADMAP.zh-CN.md`) and verify all Markdown links via the CI anchor check.

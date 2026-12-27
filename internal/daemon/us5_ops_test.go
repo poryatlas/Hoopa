@@ -54,6 +54,7 @@ func TestUS5DailyOperationsAndCancelableDelay(t *testing.T) {
 		{"single_attempt_and_pid_replacement", us5Transport},
 		{"crash_folding_and_live_pid_retention", us5CrashFolding},
 		{"connections_pick_and_watch", us5ConnectionsAndTerminal},
+		{"default_route_operations", us5DefaultRouteOperations},
 		{"subscription_cache_status_and_removal", us5SubscriptionStatusAndRemoval},
 		{"private_node_names_and_last_delay", us5PrivateNodeNamesAndLastDelay},
 	} {
@@ -1283,6 +1284,46 @@ func us5CrashFolding(t *testing.T, binary string) {
 	if _, err := f.state.ReadFile(probeWindowFile); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("Step 1b retained a window from a different PID start time: %v", err)
 	}
+}
+
+func us5DefaultRouteOperations(t *testing.T, binary string) {
+	f := us5New(t, binary)
+	f.cliJSON(0, "route", "default", "set", "a")
+	f.start()
+	f.apply(1, 0)
+
+	// A session in another terminal must not redirect a default operation.
+	t.Setenv("HOOPA_ROUTE", "b")
+	f.cliJSON(0, "select", "2")
+	view := us5Decode[struct {
+		Nodes []nodeView `json:"nodes"`
+	}](t, f.cliJSON(0, "nodes", "--q", "b-slow"))
+	if len(view.Nodes) != 1 || !view.Nodes[0].Selected || view.Nodes[0].Index != 2 {
+		t.Fatalf("default selection: %+v", view)
+	}
+	delay := us5Decode[delayResult](t, f.cliJSON(0, "delay", "--node", "1"))
+	if delay.Route != "a" || len(delay.Results) != 1 || delay.Results[0].Node != us5Fast || !delay.Results[0].Reachable {
+		t.Fatalf("default probe: %+v", delay)
+	}
+	best := us5Decode[struct {
+		BestNode string `json:"best_node"`
+		Applied  bool   `json:"applied"`
+	}](t, f.cliJSON(0, "best", "--q", "fast", "--dry-run"))
+	if best.BestNode != us5Fast || best.Applied {
+		t.Fatalf("default dry run: %+v", best)
+	}
+	cmd := exec.CommandContext(t.Context(), binary, "--home", f.home, "pick", "--q", "fast", "--json")
+	cmd.Stdin = strings.NewReader("1\n")
+	out, err := cmd.Output()
+	us1Must(t, err)
+	if !json.Valid(out) || !bytes.Contains(out, []byte(`"now":"fixture::a-fast"`)) {
+		t.Fatalf("default pick: %s", out)
+	}
+	f.cliJSON(0, "route", "default", "set", "empty")
+	us5Error(t, f.cliJSON(6, "best"), "route_unavailable")
+	f.cliJSON(0, "route", "default", "clear")
+	us5Error(t, f.cliJSON(6, "select", "1"), "default_route_unset")
+	f.cliJSON(0, "nodes", "a")
 }
 
 func us5ConnectionsAndTerminal(t *testing.T, binary string) {

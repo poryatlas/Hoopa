@@ -117,15 +117,16 @@ jobs:
           empty_cache=$(mktemp -d)
           GOTOOLCHAIN=local GOPROXY=off GOMODCACHE="$empty_cache" CGO_ENABLED=0 go build -mod=vendor -o "$tmp_bin" ./cmd/hoopa
 
-      - name: Prepare required shells for native session tests
+      - name: Prepare shells for native session and completion tests
         if: hashFiles('go.mod') != ''
         run: |
-          if [ ! -x /bin/zsh ]; then
+          if [ ! -x /bin/zsh ] || ! command -v fish >/dev/null; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends zsh
+            sudo apt-get install -y --no-install-recommends zsh fish
           fi
           /bin/bash --version
           /bin/zsh --version
+          fish --version
 
       - name: Go test (Tier 1 standalone)
         if: hashFiles('go.mod') != ''
@@ -150,11 +151,11 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Prepare required shells for native session tests
+      - name: Prepare shells for native session and completion tests
         run: |
-          if [ ! -x /bin/zsh ]; then
+          if [ ! -x /bin/zsh ] || ! command -v fish >/dev/null; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends zsh
+            sudo apt-get install -y --no-install-recommends zsh fish
           fi
 
       - name: Install pinned official Mihomo v1.19.36
