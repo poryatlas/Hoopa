@@ -17,101 +17,124 @@ function global:hoopa-env {
     }
 
     switch -CaseSensitive ([string]$Arguments[0]) {
-        { $_ -ceq 'on' -or $_ -ceq 'switch' } {
+        { $_ -cin @('on', 'switch', 'off') } {
             if ($Arguments.Count -eq 2 -and ($Arguments[1] -ceq '--help' -or $Arguments[1] -ceq '-h')) {
-                'Usage: hoopa env on [route] | switch <route>'
+                'Usage: hoopa env <on|switch> [route] [--target <profile>] | off'
                 $global:LASTEXITCODE = 0
                 return
             }
-            if ($Arguments.Count -gt 2 -or ($_ -ceq 'switch' -and $Arguments.Count -lt 2) -or ([string]$Arguments[1]).StartsWith('-')) {
-                $global:LASTEXITCODE = 2
-                $PSCmdlet.WriteError((& $newErrorRecord 'Usage: hoopa env on [route] | switch <route>'))
-                return
-            }
-
-            $resolveArgs = @()
-            if ($Arguments.Count -eq 2) {
-                $resolveArgs = @($Arguments[1])
-            }
-            $PSNativeCommandUseErrorActionPreference = $false
-            $response = (& @HOOPA@ env resolve @resolveArgs --json) -join [Environment]::NewLine
-            $resolveExitCode = $global:LASTEXITCODE
-            if ($resolveExitCode -ne 0) {
-                $global:LASTEXITCODE = $resolveExitCode
-                $PSCmdlet.WriteError((& $newErrorRecord $response))
-                return
-            }
-            try {
-                $payload = ConvertFrom-Json -InputObject $response -AsHashtable -ErrorAction Stop
-                $data = $payload['data']
-                if ($payload['schema_version'] -cne 'v1' -or $payload['ok'] -ne $true -or
-                    $data['route'] -isnot [string] -or -not $data['route'] -or
-                    $data['proxy_url'] -isnot [string] -or -not $data['proxy_url'] -or
-                    $data['no_proxy'] -isnot [string]) {
-                    throw 'Invalid env resolve envelope'
+            $next = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+            if ($_ -ceq 'off') {
+                if ($Arguments.Count -ne 1) {
+                    $global:LASTEXITCODE = 2
+                    $PSCmdlet.WriteError((& $newErrorRecord 'Usage: hoopa env off'))
+                    return
                 }
-            } catch {
-                $global:LASTEXITCODE = 1
-                $PSCmdlet.WriteError((& $newErrorRecord 'Cannot read hoopa env resolve JSON'))
-                return
-            }
-            if ($PSVersionTable.PSVersion -lt [version]'7.5' -and $data['no_proxy'] -ceq '') {
-                $global:LASTEXITCODE = 1
-                $PSCmdlet.WriteError((& $newErrorRecord 'PowerShell 7.5 or newer is required to set an empty no_proxy.'))
-                return
+                if ($state -ne 'active') {
+                    $global:LASTEXITCODE = 0
+                    return
+                }
+            } else {
+                $resolveArgs = @()
+                if ($Arguments.Count -gt 1) {
+                    $resolveArgs = $Arguments[1..($Arguments.Count - 1)]
+                }
+                $PSNativeCommandUseErrorActionPreference = $false
+                $response = (& @HOOPA@ env resolve --json --session '--' @resolveArgs) -join [Environment]::NewLine
+                $resolveExitCode = $global:LASTEXITCODE
+                if ($resolveExitCode -ne 0) {
+                    $global:LASTEXITCODE = $resolveExitCode
+                    $PSCmdlet.WriteError((& $newErrorRecord $response))
+                    return
+                }
+                try {
+                    $payload = ConvertFrom-Json -InputObject $response -AsHashtable -ErrorAction Stop
+                    $data = $payload['data']
+                    if ($payload['schema_version'] -cne 'v1' -or $payload['ok'] -ne $true -or
+                        $data['route'] -isnot [string] -or -not $data['route'] -or
+                        $data['proxy_url'] -isnot [string] -or -not $data['proxy_url'] -or
+                        $data['no_proxy'] -isnot [string]) {
+                        throw 'Invalid env resolve envelope'
+                    }
+                    foreach ($entry in $data['environment']) {
+                        if ($entry -isnot [string] -or $entry -cnotmatch '^[A-Za-z_][A-Za-z_0-9]*=') {
+                            throw 'Invalid session assignment'
+                        }
+                        $key, $value = $entry -split '=', 2
+                        $next.Add($key, $value)
+                    }
+                    foreach ($name in $names + 'HOOPA_ROUTE') {
+                        if (!$next.ContainsKey($name)) { throw 'Incomplete session' }
+                    }
+                } catch {
+                    $global:LASTEXITCODE = 1
+                    $PSCmdlet.WriteError((& $newErrorRecord 'Cannot read hoopa env resolve JSON'))
+                    return
+                }
+                if ($PSVersionTable.PSVersion -lt [version]'7.5' -and $data['no_proxy'] -ceq '') {
+                    $global:LASTEXITCODE = 1
+                    $PSCmdlet.WriteError((& $newErrorRecord 'PowerShell 7.5 or newer is required to set an empty no_proxy.'))
+                    return
+                }
             }
 
-            if ($state -ne 'active') {
-                $baseline = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
-                foreach ($name in $names) {
-                    if (Test-Path -LiteralPath "Env:$name") {
-                        $value = (Get-Item -LiteralPath "Env:$name").Value
-                        if ($PSVersionTable.PSVersion -lt [version]'7.5' -and $value -ceq '') {
-                            $global:LASTEXITCODE = 1
-                            $PSCmdlet.WriteError((& $newErrorRecord "PowerShell 7.5 or newer is required to restore an empty $name."))
-                            return
-                        }
+            # Keep the current session intact until the whole update succeeds.
+            $before = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+            $baseline = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+            $changes = $next.Clone()
+            if ($state -eq 'active') {
+                foreach ($name in $script:__hoopa_baseline.Keys) {
+                    if (!$next.ContainsKey($name)) {
+                        $changes[$name] = $script:__hoopa_baseline[$name]
+                    }
+                }
+            }
+            foreach ($name in $changes.Keys) {
+                $value = $null
+                if (Test-Path -LiteralPath "Env:$name") {
+                    $value = (Get-Item -LiteralPath "Env:$name").Value
+                }
+                if (($PSVersionTable.PSVersion -lt [version]'7.5' -and $value -ceq '') -or
+                    ($PSVersionTable.PSVersion -lt [version]'7.5' -and $changes[$name] -ceq '')) {
+                    $global:LASTEXITCODE = 1
+                    $PSCmdlet.WriteError((& $newErrorRecord "PowerShell 7.5 or newer is required for an empty $name."))
+                    return
+                }
+                $before[$name] = $value
+                if ($next.ContainsKey($name)) {
+                    if ($state -eq 'active' -and $script:__hoopa_baseline.ContainsKey($name)) {
+                        $baseline[$name] = $script:__hoopa_baseline[$name]
+                    } elseif ($name -ceq 'HOOPA_ROUTE') {
+                        $baseline[$name] = $null
+                    } else {
                         $baseline[$name] = $value
                     }
                 }
             }
-
-            foreach ($name in $names) {
-                $value = $data['proxy_url']
-                if ($name -ieq 'NO_PROXY') {
-                    $value = $data['no_proxy']
+            $apply = {
+                param($assignments)
+                foreach ($name in $assignments.Keys) {
+                    if ($null -ne $assignments[$name]) {
+                        Set-Item -LiteralPath "Env:$name" -Value $assignments[$name] -ErrorAction Stop
+                    } elseif (Test-Path -LiteralPath "Env:$name") {
+                        Remove-Item -LiteralPath "Env:$name" -ErrorAction Stop
+                    }
                 }
-                Set-Item -LiteralPath "Env:$name" -Value $value
             }
-            $env:HOOPA_ROUTE = $data['route']
-            if ($state -ne 'active') {
+            try {
+                & $apply $changes
+            } catch {
+                & $apply $before
+                $global:LASTEXITCODE = 1
+                $PSCmdlet.WriteError((& $newErrorRecord 'Cannot update shell environment'))
+                return
+            }
+            if ($Arguments[0] -ceq 'off') {
+                Remove-Variable -Scope Script -Name __hoopa_active, __hoopa_owner_shell, __hoopa_baseline
+            } else {
                 $script:__hoopa_baseline = $baseline
                 $script:__hoopa_active = 1
                 $script:__hoopa_owner_shell = $PID
-            }
-            $global:LASTEXITCODE = 0
-        }
-        'off' {
-            if ($Arguments.Count -eq 2 -and ($Arguments[1] -ceq '--help' -or $Arguments[1] -ceq '-h')) {
-                'Usage: hoopa env off'
-                $global:LASTEXITCODE = 0
-                return
-            }
-            if ($Arguments.Count -ne 1) {
-                $global:LASTEXITCODE = 2
-                $PSCmdlet.WriteError((& $newErrorRecord 'Usage: hoopa env off'))
-                return
-            }
-            if ($state -eq 'active') {
-                foreach ($name in $names) {
-                    if ($script:__hoopa_baseline.ContainsKey($name)) {
-                        Set-Item -LiteralPath "Env:$name" -Value $script:__hoopa_baseline[$name]
-                    } else {
-                        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
-                    }
-                }
-                $env:HOOPA_ROUTE = $null
-                Remove-Variable -Scope Script -Name __hoopa_active, __hoopa_owner_shell, __hoopa_baseline
             }
             $global:LASTEXITCODE = 0
         }
@@ -147,7 +170,7 @@ function global:hoopa-env {
         }
         default {
             $global:LASTEXITCODE = 2
-            $PSCmdlet.WriteError((& $newErrorRecord 'Usage: hoopa env on [route] | switch <route> | off | status [--json]'))
+            $PSCmdlet.WriteError((& $newErrorRecord 'Usage: hoopa env <on|switch> [route] [--target <profile>] | off | status [--json]'))
             return
         }
     }

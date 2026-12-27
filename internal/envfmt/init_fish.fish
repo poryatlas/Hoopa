@@ -1,12 +1,15 @@
-# Match complete JSON tokens, skipping quoted strings that are not the field.
-function __hoopa_json_field
-    set -l token '"(?:[^"\x5c]|\x5c(?:["/bfnrt\x5c]|u[[:xdigit:]]{4}))*"'
-    set -l field (string match -r -- '"'$argv[2]'":('$token')|'$token'(*SKIP)(*F)' "$argv[1]")
-    set -q field[2]; or return 1
-    set -l value (string replace -r -- '^"(.*)"$' '$1' "$field[2]" | string collect --allow-empty)
-    set value (string replace -ar -- '\x5c/|\x5c\x5c(*SKIP)(*F)' '/' "$value" | string collect --allow-empty)
-    # A NUL delimiter preserves empty strings and trailing newlines.
-    printf '%b\0' "$value"
+# The pinned binary appends a JSON list of KEY=value strings. Match complete
+# tokens before decoding escapes so even quotes and newlines remain data.
+function __hoopa_environment
+    set -l token '"[A-Za-z_][A-Za-z_0-9]*=(?:[^"\x5c]|\x5c(?:["/bfnrt\x5c]|u[[:xdigit:]]{4}))*"'
+    set -l entries (string match -rg -- ',"environment":\[('$token'(?:,'$token')*)\]\}\}$' "$argv[1]")
+    set -q entries[1]; or return 1
+    for entry in (string match -ar -- $token "$entries")
+        set -l value (string sub -s 2 -e -1 -- "$entry")
+        set value (string replace -ar -- '\x5c/|\x5c\x5c(*SKIP)(*F)' '/' "$value")
+        # A NUL delimiter preserves empty values and trailing newlines.
+        printf '%b\0' "$value"
+    end
 end
 
 function __hoopa_quote_json
@@ -47,6 +50,24 @@ function __hoopa_status
     end
 end
 
+function __hoopa_assign
+    # Fish set preserves the previous status on successful assignment.
+    switch "$argv[2]"
+        case global_exported
+            true
+            set -gx $argv[1] $argv[3..-1]
+        case global_local
+            true
+            set -gu $argv[1] $argv[3..-1]
+        case none_or_universal
+            if set -qg $argv[1]
+                set -eg $argv[1]
+            end
+        case '*'
+            return 1
+    end
+end
+
 function hoopa-env
     set -l __hoopa_owner %self
     if test "$__hoopa_owner" = '%self'
@@ -60,80 +81,104 @@ function hoopa-env
     end
 
     switch "$argv[1]"
-        case on switch
+        case on switch off
             if test (count $argv) -eq 2; and begin; test "$argv[2]" = --help; or test "$argv[2]" = -h; end
-                printf '%s\n' 'Usage: hoopa env on [route] | switch <route>'
+                printf '%s\n' 'Usage: hoopa env <on|switch> [route] [--target <profile>] | off'
                 return 0
             end
-            if test (count $argv) -gt 2; or begin; test "$argv[1]" = switch; and not set -q argv[2]; end; or string match -q -- '-*' "$argv[2]"
-                printf '%s\n' 'Usage: hoopa env on [route] | switch <route>' >&2
-                return 2
-            end
-            set -l __hoopa_result (command @HOOPA@ env resolve $argv[2..-1] --json)
-            set -l __hoopa_exit $status
-            if test $__hoopa_exit -ne 0
-                printf '%s\n' $__hoopa_result >&2
-                return $__hoopa_exit
-            end
-            set -l __hoopa_route (__hoopa_json_field "$__hoopa_result" route | string split0)
-            set -l __hoopa_proxy (__hoopa_json_field "$__hoopa_result" proxy_url | string split0)
-            set -l __hoopa_no_proxy (__hoopa_json_field "$__hoopa_result" no_proxy | string split0)
-            if not string match -q -- '{"schema_version":"v1","ok":true,"data":{*}}' "$__hoopa_result"; or test -z "$__hoopa_route"; or test -z "$__hoopa_proxy"; or not set -q __hoopa_no_proxy[1]
-                printf '%s\n' 'Cannot read hoopa env resolve JSON' >&2
-                return 1
+            set -l __hoopa_names
+            set -l __hoopa_values
+            if test "$argv[1]" = off
+                if test (count $argv) -ne 1
+                    printf '%s\n' 'Usage: hoopa env off' >&2
+                    return 2
+                end
+                test "$__hoopa_state" = active; or return 0
+            else
+                set -l result (command @HOOPA@ env resolve --json --session -- $argv[2..-1])
+                set -l code $status
+                if test $code -ne 0
+                    printf '%s\n' $result >&2
+                    return $code
+                end
+                if not string match -q -- '{"schema_version":"v1","ok":true,"data":{*}}' "$result"
+                    printf '%s\n' 'Cannot read hoopa env resolve JSON' >&2
+                    return 1
+                end
+                for entry in (__hoopa_environment "$result" | string split0)
+                    set -l __hoopa_key (string split -m1 -- = "$entry")[1]
+                    contains -- "$__hoopa_key" $__hoopa_names; and return 1
+                    set -a __hoopa_names "$__hoopa_key"
+                    set -a __hoopa_values (string split -m1 -- = "$entry")[2]
+                end
+                for __hoopa_key in @PROXY_VARS@ HOOPA_ROUTE
+                    if not contains -- "$__hoopa_key" $__hoopa_names
+                        printf '%s\n' 'Cannot read hoopa env resolve JSON' >&2
+                        return 1
+                    end
+                end
             end
 
-            for __hoopa_name in @PROXY_VARS@
-                if test "$__hoopa_state" != active
-                    set -l scope none_or_universal
-                    if set -qg $__hoopa_name
-                        if set -qxg $__hoopa_name
-                            set scope global_exported
-                        else
-                            set scope global_local
-                        end
-                        set -gu __hoopa_saved_$__hoopa_name $$__hoopa_name
-                    end
-                    set -gu __hoopa_scope_$__hoopa_name $scope
-                end
-                switch $__hoopa_name
-                    case NO_PROXY no_proxy
-                        set -gx $__hoopa_name "$__hoopa_no_proxy"
-                    case '*'
-                        set -gx $__hoopa_name "$__hoopa_proxy"
-                end
-            end
-            set -gu __hoopa_active 1
-            set -gu __hoopa_owner_shell $__hoopa_owner
-            set -gx HOOPA_ROUTE "$__hoopa_route"
-        case off
-            if test (count $argv) -eq 2; and begin; test "$argv[2]" = --help; or test "$argv[2]" = -h; end
-                printf '%s\n' 'Usage: hoopa env off'
-                return 0
-            end
-            if test (count $argv) -ne 1
-                printf '%s\n' 'Usage: hoopa env off' >&2
-                return 2
-            end
+            # Snapshot every key in the union, including unexported lists.
+            set -l __hoopa_changes $__hoopa_names
             if test "$__hoopa_state" = active
-                for __hoopa_name in @PROXY_VARS@
-                    set -l saved __hoopa_saved_$__hoopa_name
-                    set -l scope __hoopa_scope_$__hoopa_name
-                    switch "$$scope"
-                        case global_exported
-                            set -gx $__hoopa_name $$saved
-                        case global_local
-                            set -gu $__hoopa_name $$saved
-                        case none_or_universal
-                            set -eg $__hoopa_name
-                    end
-                    set -eg $saved
-                    set -eg $scope
+                for __hoopa_key in $__hoopa_owned
+                    contains -- "$__hoopa_key" $__hoopa_names; or set -a __hoopa_changes $__hoopa_key
                 end
-                set -eg HOOPA_ROUTE
+            end
+            for __hoopa_key in $__hoopa_changes
+                set -f __hoopa_prior_$__hoopa_key none_or_universal
+                if set -qg $__hoopa_key
+                    if set -qxg $__hoopa_key
+                        set -f __hoopa_prior_$__hoopa_key global_exported
+                    else
+                        set -f __hoopa_prior_$__hoopa_key global_local
+                    end
+                    set -f --unpath __hoopa_before_$__hoopa_key $$__hoopa_key
+                end
+            end
+            for __hoopa_key in $__hoopa_changes
+                set -l __hoopa_i (contains -i -- "$__hoopa_key" $__hoopa_names)
+                if test -n "$__hoopa_i"
+                    __hoopa_assign $__hoopa_key global_exported "$__hoopa_values[$__hoopa_i]"
+                else
+                    set -l __hoopa_saved __hoopa_saved_$__hoopa_key
+                    set -l __hoopa_scope __hoopa_scope_$__hoopa_key
+                    __hoopa_assign $__hoopa_key $$__hoopa_scope $$__hoopa_saved
+                end
+                if test $status -ne 0
+                    for __hoopa_key in $__hoopa_changes
+                        set -l __hoopa_prior __hoopa_prior_$__hoopa_key
+                        set -l __hoopa_before __hoopa_before_$__hoopa_key
+                        __hoopa_assign $__hoopa_key $$__hoopa_prior $$__hoopa_before
+                    end
+                    return 1
+                end
+            end
+
+            # Only retain baselines for variables the new profile owns.
+            for __hoopa_key in $__hoopa_changes
+                if not contains -- "$__hoopa_key" $__hoopa_names
+                    set -eg __hoopa_saved_$__hoopa_key
+                    set -eg __hoopa_scope_$__hoopa_key
+                else if test "$__hoopa_key" = HOOPA_ROUTE
+                    set -gu __hoopa_scope_$__hoopa_key none_or_universal
+                else if test "$__hoopa_state" != active; or not contains -- "$__hoopa_key" $__hoopa_owned
+                    set -l __hoopa_prior __hoopa_prior_$__hoopa_key
+                    set -l __hoopa_before __hoopa_before_$__hoopa_key
+                    set -gu __hoopa_scope_$__hoopa_key $$__hoopa_prior
+                    set -gu --unpath __hoopa_saved_$__hoopa_key $$__hoopa_before
+                end
+            end
+            if test "$argv[1]" = off
+                set -eg __hoopa_owned
                 set -eg __hoopa_active
                 set -eg __hoopa_owner_shell
+                return 0
             end
+            set -gu __hoopa_owned $__hoopa_names
+            set -gu __hoopa_active 1
+            set -gu __hoopa_owner_shell $__hoopa_owner
         case status
             if test (count $argv) -eq 2; and begin; test "$argv[2]" = --help; or test "$argv[2]" = -h; end
                 printf '%s\n' 'Usage: hoopa env status [--json]'
@@ -145,7 +190,7 @@ function hoopa-env
             end
             __hoopa_status "$__hoopa_state" "$argv[2]"
         case '*'
-            printf '%s\n' 'Usage: hoopa env on [route] | switch <route> | off | status [--json]' >&2
+            printf '%s\n' 'Usage: hoopa env <on|switch> [route] [--target <profile>] | off | status [--json]' >&2
             return 2
     end
     return 0

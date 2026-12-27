@@ -54,6 +54,11 @@ func (a App) envCommand(inv Invocation, args []string) error {
 			Details: map[string]any{"usage": strings.Join(setup, "\n")},
 		}
 	case "resolve":
+		// Keep session arguments behind the literal separator so an accidental
+		// --home or --json cannot override the pinned shell invocation.
+		if inv.JSON && len(args) >= 3 && args[1] == "--session" && args[2] == "--" {
+			return a.resolveSession(inv, args[3:])
+		}
 		if len(args) > 2 || (len(args) == 2 && strings.HasPrefix(args[1], "-")) {
 			return commandUsage("env resolve accepts at most one route", envResolveUsage)
 		}
@@ -76,6 +81,56 @@ func (a App) envCommand(inv Invocation, args []string) error {
 	default:
 		return commandUsage("unknown env operation", envUsage)
 	}
+}
+
+func (a App) resolveSession(inv Invocation, args []string) error {
+	const usage = "hoopa-env <on|switch> [route] [--target <profile>]"
+	var name *string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		name, args = &args[0], args[1:]
+	}
+	target := "generic"
+	switch {
+	case len(args) == 0:
+	case len(args) == 2 && args[0] == "--target":
+		target = args[1]
+	case len(args) == 1 && strings.HasPrefix(args[0], "--target="):
+		target = strings.TrimPrefix(args[0], "--target=")
+	default:
+		return commandUsage("Invalid session arguments", usage)
+	}
+	if store.ValidateProfileName(target) != nil || envfmt.IsStaticOnlyTarget(target) {
+		return commandUsage("Unknown session profile", usage)
+	}
+	var profile envfmt.Profile
+	resolved, _, err := a.resolveRouteWithCheck(inv.Paths, name, true, func(cfg store.Config) error {
+		var ok bool
+		profile, ok = envfmt.ResolveProfile(target, cfg.Env.Profiles)
+		if !ok {
+			return commandUsage("Unknown session profile", usage)
+		}
+		if !profile.SessionSafe() {
+			return commandUsage("Profile contains a reserved shell variable", usage)
+		}
+		return nil
+	})
+	// A configuration diagnostic can contain an unrecognized placeholder
+	// from extra_env. Keep the resolver's failure envelope free of values.
+	if errors.Is(err, store.ErrValidation) {
+		return fmt.Errorf("%w: invalid route or session configuration", store.ErrValidation)
+	}
+	if err != nil {
+		return err
+	}
+	if advisory := envfmt.ReuseAdvisory(profile); advisory != "" {
+		fmt.Fprintln(inv.Stderr, advisory)
+	}
+	// Only the explicit session request carries the selected profile values.
+	data := struct {
+		route.ResolvedRoute
+		Environment []string `json:"environment"`
+	}{resolved, envfmt.ProfileEnvironment(nil, resolved, profile)}
+	return writeJSON(inv.Stdout, envelope{SchemaVersion: store.SchemaVersion, OK: true, Data: data})
 }
 
 func (a App) envShow(inv Invocation, args []string) error {
