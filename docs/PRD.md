@@ -186,10 +186,12 @@ hoopa/
 
 ### Cross-Platform Support Matrix
 
-| Capability Layer | Linux (SSH Primary) | macOS | Windows |
+Linux SSH is the supported runtime through `v1.0`. Native macOS and Windows support is [optional future work](ROADMAP.md#future--optional-extensions) with no scheduled release. The last two columns describe design requirements for possible ports.
+
+| Capability Layer | Linux (SSH Primary) | macOS (optional) | Windows (optional) |
 | --- | --- | --- | --- |
-| Route model, config compiler, rollback, CLI/API, metering, `doctor`, notifications | Tier 1 (`v0.1`–`v0.3`) | Tier 1 (`v1.0`) | Tier 1 (`v1.0`) |
-| Userspace Tailscale egress & temporary Gate | Tier 1 (`v0.3`) | Tier 1 (`v1.0`) | Tier 1 (`v1.0`) |
+| Route model, config compiler, rollback, CLI/API, metering, `doctor`, notifications | Tier 1 (`v0.1`–`v0.3`) | Under consideration | Under consideration |
+| Userspace Tailscale egress & temporary Gate | Tier 1 (`v0.3`) | Under consideration | Under consideration |
 | Process execution (`run` / stdio / cancel / exit codes) | `exec` replacement | `exec` replacement | Child process + signal/exit-code forwarding |
 | Config & secret storage permissions | XDG dirs (`0700`/`0600`) | macOS User dirs (`0700`/`0600`) | AppData + Windows ACLs |
 | Control API transport | Loopback auth HTTP + Unix socket | Loopback auth HTTP + Unix socket | Loopback auth HTTP + Named pipe |

@@ -1,11 +1,3 @@
-<!--
-Sync Impact Report (Constitution v1.1.0 — 2026-12-25):
-- Version change: 1.0.1 -> 1.1.0 (MINOR: tightened general-purpose open-source network control-plane boundaries; removed application-layer AI diff, idle-agent guardrails, and vendor-specific profile coupling; added official non-root userspace tailscaled orchestration alongside Mihomo).
-- Modified sections: Core Principles I, III, IV; Technical, Security & Compatibility Constraints; Development Workflow & Quality Gates.
-- Consistency verified against: docs/PRD.md, docs/PRD.zh-CN.md, docs/ROADMAP.md, docs/ROADMAP.zh-CN.md, README.md, README.zh-CN.md, and AGENTS.md.
-- Migration impact: Pre-release profile generalization (generic/node/exec + config.yaml env.profiles) replacing hardcoded tool-specific names.
--->
-
 # Hoopa Constitution
 
 ## Core Principles
@@ -139,10 +131,9 @@ entry point, and emit a single recovery notification upon restoration.
   zero-CGO pure-Go SQLite (`modernc.org/sqlite`), official Mihomo and optional official userspace
   `tailscaled` external binaries, sanitized offline fixtures under `testdata/`, and optional thin
   API frontends under `clients/`.
-- **Cross-Platform & Contract Stability**: Linux SSH is Tier-1 (`v0.1`–`v0.3`); macOS and Windows
-  achieve native parity in `v1.0` with platform-verified process execution (`exec` on Unix;
-  child-process stdio, cancellation, and exit-code passthrough on Windows) and platform IPC
-  transports. `hoopa run` MUST propagate child exit codes verbatim. Supported CLI exit codes,
+- **Platform Scope & Contract Stability** — Linux SSH is the supported deployment target
+  through `v1.0`. Native macOS and Windows support is optional future work with no target release.
+  `hoopa run` MUST propagate child exit codes verbatim. Supported CLI exit codes,
   `--json` schemas, config schemas, and Control API contracts MUST be regression-tested against
   prior-version fixtures; breaking changes MUST declare a version bump and migration instructions.
 
@@ -171,8 +162,13 @@ entry point, and emit a single recovery notification upon restoration.
     network loss and single probe-target failure; deduplicated outage + single recovery notice.
   - `v0.3`: extensible generic and user-defined launch profiles (`env.profiles`), layered `doctor`,
     and non-root userspace Tailscale egress + TTL-bounded Tailnet Gate via official `tailscaled`.
-  - `v1.0`: native Linux/macOS/Windows process, permission/ACL, and Tailscale verification plus
-    smooth Mihomo configuration migration.
+  - `v1.0` MUST verify Linux SSH workflows, process execution, private file permissions,
+    userspace Tailscale and reversible migration from existing Mihomo configurations.
+- **Verification for Optional Platforms** — Before claiming native support for another operating
+  system, Hoopa MUST verify process execution, secret permissions, local control transports
+  and supported routing and Tailscale workflows on that system. This includes Unix `exec`
+  semantics on macOS and user-only ACLs, child-process standard streams, cancellation and
+  exit-code propagation on Windows.
 - **Trunk-Safe Delivery & Documentation Sync**:
   - Never develop directly on `main`; use short-lived branches or isolated `git worktree`
     checkouts, Conventional Commits 1.0 (`<= 100` chars enforced, `<= 72` recommended), valid
@@ -201,4 +197,4 @@ Constitution versioning follows Semantic Versioning:
 
 For day-to-day repository and contributor operations, follow `AGENTS.md` and `CONTRIBUTING.md`.
 
-**Version**: 1.1.0 | **Ratified**: 2026-11-30 | **Last Amended**: 2026-12-25
+**Version**: 1.2.0 | **Ratified**: 2026-11-30 | **Last Amended**: 2026-12-27

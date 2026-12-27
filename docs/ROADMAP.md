@@ -15,8 +15,8 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 | **v0.2.1** | Practical Daily-Use Readiness (Subscription Compatibility, GFWList, Route Failover & Rule Modes) | Linux SSH |
 | **v0.2.2** | Multi-Target Routing, Named Outbound Pools, Controlled Rule-Sets & Traffic Guardrails | Linux SSH |
 | **v0.3** | Extensible Profiles, Layered Diagnostics & Userspace Tailscale | Linux SSH |
-| **v1.0** | Cross-Platform Support & Smooth Migration | Linux / macOS / Windows |
-| **Future** | Optional Pluggable Frontends & Ecosystem Extensions | Cross-platform |
+| **v1.0** | Linux SSH stability and Mihomo migration | Linux SSH |
+| **Future** | Optional platforms, frontends and integrations | Based on demand |
 
 ---
 
@@ -155,28 +155,31 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 
 ---
 
-## v1.0 — Cross-Platform Support & Smooth Migration
+## v1.0 — Linux SSH Stability and Mihomo Migration
 
-**Goal**: Deliver native parity across Linux, macOS, and Windows and provide seamless import and cutover from existing Mihomo configurations.
+Make it possible to move an existing Linux SSH workstation to Hoopa while keeping a working rollback path.
 
 ### Deliverables
-- **macOS & Windows Support**:
-  - Native user config directories & secret permissions (Unix `0700`/`0600`, Windows ACLs).
-  - Cross-platform process execution (`exec` on Unix; child-process stdio, cancellation, and exit-code passthrough on Windows) verified end-to-end.
-  - Platform-appropriate local control transports (Unix socket / Windows named pipe alongside loopback auth HTTP) and optional OS service integration.
-  - Cross-platform userspace Tailscale egress and Gate support.
-- **Smooth Mihomo Migration & Coexistence**:
-  - Import workflow from raw Mihomo profiles and legacy shell setups (subscriptions, local whitelist/blacklist, GFWList, preferences) plus one-step rollback procedure.
+- Import subscriptions, local allowlists and blocklists, GFWList settings and preferences from existing Mihomo profiles and management scripts.
+- Allow both setups to run side by side on separate ports during the transition and provide a one-step rollback.
 
 ### Exit Criteria
-- Core workflows (`env`, `run`, multi-route switching, metering, health alerts, `doctor`, userspace Tailscale) pass verification across Linux, macOS, and Windows.
-- Imported Mihomo configurations run uninterrupted through subscription refreshes, rollback recovery, and daily multi-route workloads.
+- Verify `env`, `run`, multi-route switching, metering, health alerts, `doctor` and userspace Tailscale on Linux SSH.
+- With the old scripts stopped, verify subscription refresh, recovery after a failed update and daily multi-route use. Confirm that the previous setup can be restored.
 
 ---
 
-## Future — Optional Pluggable Frontends
+## Future — Optional Extensions
 
-Built strictly on top of the existing local Control API without modifying core logic, added on demand as real workflows require them:
+### Native macOS and Windows support
+
+Evaluate each platform independently as demand for local use grows. Both ports are unscheduled and outside the v1.0 acceptance criteria. This roadmap supersedes earlier platform schedules in feature specs.
+
+Before declaring support, verify permissions, process execution, local control channels, routing and Tailscale on the target OS. The [PRD](PRD.md#cross-platform-support-matrix) describes the platform requirements.
+
+### Frontends and integrations
+
+Optional clients use the existing local Control API and leave routing decisions to Hoopa.
 
 - **Neovim Route-Control Client (`hoopa-ring.nvim`)**: Thin optional Lua client under `clients/nvim/` (`lazy.nvim` `subdir`-ready) with splits for routes, groups/nodes (cancelable latency probes), active connections, usage/quota summaries, Tailscale gates, logs, fuzzy search, and register yanking.
 - **Standalone Lean Go TUI**: Keyboard-first multi-pane terminal UI for Neovim-less SSH hosts (no mouse-selection hijacking, narrow-pane layout, ASCII fallback).
