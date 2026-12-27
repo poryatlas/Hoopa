@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="Hoopa Logo">
+  <img src="assets/icon.png" width="72" height="72" alt="Hoopa Logo">
 </p>
 
 <h1 align="center">Hoopa</h1>
