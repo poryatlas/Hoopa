@@ -115,7 +115,7 @@
   - 在 `hoopa core logs --direct-errors` 与 `hoopa doctor` 中聚合近期 `DIRECT` 拨号超时/重置/EOF 域名，辅助定位漏网海外域名。
   - 可选双向异常流量风控（默认 `metering.guardrails.enabled: false`、`action: alert`）：支持本地月预算、滚动窗口总流量/上行突增告警、单连接大流量审计以及显式 opt-in Fail-Closed 熔断（`action: reject`：多目标分流保留 `DIRECT` 仅熔断超限 Pool/代理目标，`pinned` 专口整口切 `REJECT` 并断开活跃连接、留存 Top 域名/进程快照，支持 TTL 自动恢复与 `hoopa breaker list|reset` 手动解除）。
 
-> **后续队列（`v0.2.x` / `v0.3`）**：`hoopa env status` 全终端代理体检、`hoopa-env on/switch --target <profile>`、`doctor` opt-in 多目标对比探测、Shell 补全、ops 命令默认路由回退、`config show/set` 与 Tailscale 共存预设保留在下一轮 SSH 交互体验迭代中交付。
+> **SSH 后续计划** — `hoopa env status` 全终端代理体检、`doctor` 可选的多目标对比探测、`config set` 与 Tailscale 共存预设仍在队列中。
 
 ### 版本验收标准
 - 单端口多目标路由按有序规则准确分发至命名出口池、`DIRECT` 与 `REJECT`，同时 `pinned` 专口保持独立选择器与严格 Fail-Closed 语义。
@@ -132,6 +132,10 @@
 - **通用启动 Profile 与配置化扩展**（*已实现*）：
   - 内置通用预设（`generic`、`node`）及可复用的 `exec` / `--launch` 启动片段，每次启动动态解析逻辑路由。
   - 在 `config.yaml` 中提供用户可配置的 `env.profiles`（支持 `extends`、安全占位符 `extra_env` 与可选 `resident_warning`），源码中零硬编码私人或特定厂商工具名。
+- **日常 SSH 命令（Pack 4，已实现）**
+  - Bash、Zsh 与 Fish 离线补全、私有配置初始化 `config init` 和脱敏查看 `config show`。
+  - 四种受支持的 Shell 均可用 `hoopa-env on` 与 `switch` 指定 Profile，支持失败回滚和原值恢复。
+  - `nodes`、`pick`、`delay`、`select` 与 `best` 可省略路由名，显式指定路由或出口池时保留原有语义。
 - **证据分层的 `doctor`**（*已实现*）：
   - 入口层：路由可用性、监听归属与端口连通性、订阅健康及显式出口 IP 探测。
   - 客户端层：前台子进程 TCP 路径归因（证据不足明确标 `client path unknown`）。

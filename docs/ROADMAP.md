@@ -115,7 +115,7 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
   - Recent `DIRECT` dial timeout/reset/EOF domain aggregation in `hoopa core logs --direct-errors` and `hoopa doctor`.
   - Opt-in bidirectional traffic guardrails (`metering.guardrails.enabled: false`, default `action: alert`): local monthly budgets, rolling-window total/upload burst alerts, single-connection large-transfer audits, and opt-in Fail-Closed circuit breaker (`action: reject`, preserving `DIRECT` on multi-target routes, isolating `pinned` routes + closing active connections, recording top domain/process snapshots, with TTL expiry and `hoopa breaker list|reset`).
 
-> **Queued follow-up (`v0.2.x` / `v0.3`)**: Ambient terminal proxy inspection in `hoopa env status`, `hoopa-env on/switch --target <profile>`, opt-in multi-target `doctor` comparison probes, shell completion, `default_route` fallbacks, `config show/set`, and Tailscale coexistence presets remain queued for the next SSH ergonomics iteration.
+> **SSH follow-ups** — Ambient proxy inspection in `hoopa env status`, opt-in multi-target `doctor` probes, `config set` and Tailscale coexistence presets remain queued.
 
 ### Exit Criteria
 - Multi-target single-port routes dispatch to named pools, `DIRECT`, and `REJECT` while `pinned` routes keep isolated selectors and strict Fail-Closed semantics.
@@ -132,6 +132,10 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 - **Generic Launch Profiles & Config Extensions** *(implemented)*:
   - Built-in generic profiles (`generic`, `node`) and reusable `exec` / `--launch` command exports that resolve logical routes dynamically on every launch.
   - User-configurable `env.profiles` in `config.yaml` (`extends`, `extra_env` with safe placeholders, optional `resident_warning`) with zero hardcoded personal or vendor tool names.
+- **Daily SSH commands (Pack 4, implemented)**
+  - Offline Bash, Zsh and Fish completion, private `config init` and redacted `config show`.
+  - Profile-aware `hoopa-env on` and `switch` with rollback and restoration in all four supported shells.
+  - Optional route arguments for `nodes`, `pick`, `delay`, `select` and `best`, preserving explicit route and pool semantics.
 - **Evidence-Tiered `doctor`** *(implemented)*:
   - Layer 1 ingress reachability, listener ownership, subscription health, and explicit exit-IP probing.
   - Layer 2 foreground child TCP path attribution (explicit `client path unknown` when unproven).
