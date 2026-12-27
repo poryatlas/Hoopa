@@ -161,6 +161,8 @@ func (a App) command(name string) Command {
 	switch name {
 	case "config":
 		return configCommand
+	case "completion":
+		return completionCommand
 	case "route":
 		return routeCommand
 	case "pool":
@@ -315,6 +317,8 @@ func helpSynopsis(command []string) string {
 			return "hoopa config " + op + " [--json]"
 		}
 		return configUsage
+	case "completion":
+		return completionUsage
 	case "route":
 		switch op {
 		case "add":
@@ -441,9 +445,13 @@ func helpSynopsis(command []string) string {
 	return ""
 }
 
-func (a App) usage() string {
-	commands := []string{"help", "version", "config", "route", "pool", "tailscale", "gate", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
+func builtinCommands() []string {
+	return []string{"help", "version", "completion", "config", "route", "pool", "tailscale", "gate", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
 		"groups", "nodes", "delay", "best", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "breaker", "doctor"}
+}
+
+func (a App) usage() string {
+	commands := builtinCommands()
 	for name := range a.Commands {
 		if !slices.Contains(commands, name) {
 			commands = append(commands, name)

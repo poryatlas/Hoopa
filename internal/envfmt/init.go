@@ -18,7 +18,8 @@ func (inv Invocation) homeArgs() []string {
 	return []string{"--home", inv.Home}
 }
 
-func (inv Invocation) shellCommand(shell string) string {
+// ShellCommand quotes the pinned executable and optional home for a supported shell.
+func (inv Invocation) ShellCommand(shell string) string {
 	command := shellQuote(shell, inv.Executable)
 	if inv.Home != "" {
 		command += " --home " + shellQuote(shell, inv.Home)
@@ -39,7 +40,7 @@ func shellQuote(shell, value string) string {
 }
 
 func SetupCommand(shell string, inv Invocation) string {
-	command := inv.shellCommand(shell) + " env init " + shell
+	command := inv.ShellCommand(shell) + " env init " + shell
 	switch shell {
 	case "fish":
 		return command + " | source"
@@ -62,7 +63,7 @@ var pwshInit string
 func Init(shell string, inv Invocation) (string, bool) {
 	var script string
 	names := strings.Join(proxyVariables[:], " ")
-	replacements := []string{"@HOOPA@", inv.shellCommand(shell), "@HOME@", shellQuote(shell, inv.Home)}
+	replacements := []string{"@HOOPA@", inv.ShellCommand(shell), "@HOME@", shellQuote(shell, inv.Home)}
 	switch shell {
 	case "bash":
 		script = shInit
