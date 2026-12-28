@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="assets/icon.png" width="72" height="72" alt="Hoopa emblem with curved horns, a forehead ring and a red flame">
+  <img src="assets/banner.png" width="100%" alt="Hoopa’s golden ring frames a sunlit valley above the dunes at night">
 </p>
 
-<h1 align="center">Hoopa</h1>
+<h1 align="center">
+  <img src="assets/icon.png" width="72" height="72" align="middle" alt="Hoopa emblem with curved horns, a forehead ring and a red flame">&nbsp;Hoopa
+</h1>
 
 <p align="center">
   <strong>An open-source, SSH-native, multi-route proxy control plane for developers.</strong>
@@ -414,4 +416,6 @@ git config core.hooksPath .githooks
 
 Hoopa’s code is released under the [MIT License](LICENSE).
 
-The [icon](assets/icon.png) is [unofficial Pokémon fan art by Pory Atlas](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/docs/ARTWORK.md#hoopa). We chose the [standard SVG](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg) for its clear horns and ring at 72 px and exported it unchanged with `rsvg-convert` at the [previous icon’s](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png) 512 × 512 resolution. The source specifies no reuse license for the artwork. The MIT license does not cover the character.
+The [icon](assets/icon.png) and [banner](assets/banner.png) are [unofficial Pokémon fan art by Pory Atlas](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.md#hoopa). The source specifies no reuse license for either image. The MIT license does not cover the character.
+
+We use the [2172 × 724 banner](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/hoopa.png) unchanged. The [standard SVG](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg) keeps the horns and forehead ring distinct at 72 px. We exported it with `rsvg-convert` at 512 × 512 px to match the [previous icon](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png).

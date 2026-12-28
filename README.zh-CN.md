@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="assets/icon.png" width="72" height="72" alt="胡帕圆章，带有弯角、额环和红色火焰">
+  <img src="assets/banner.png" width="100%" alt="夜色中的沙丘上，胡帕的金环映出阳光下的山谷">
 </p>
 
-<h1 align="center">Hoopa</h1>
+<h1 align="center">
+  <img src="assets/icon.png" width="72" height="72" align="middle" alt="胡帕圆章，带有弯角、额环和红色火焰">&nbsp;Hoopa
+</h1>
 
 <p align="center">
   <strong>面向开发者的开源、SSH 原生多出口代理控制面。</strong>
@@ -397,4 +399,6 @@ git config core.hooksPath .githooks
 
 Hoopa 的代码采用 [MIT 许可证](LICENSE)。
 
-[图标](assets/icon.png)是 [Pory Atlas 创作的宝可梦非官方同人作品](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/docs/ARTWORK.md#hoopa)。[SVG 标准稿](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg)在 72 px 下仍能看清弯角和额环，因此选用此稿，用 `rsvg-convert` 原样导出，保留[原图标](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png)的 512 × 512 分辨率。原作未注明图稿的复用许可，MIT 许可证不涵盖宝可梦角色。
+[图标](assets/icon.png)和[横幅](assets/banner.png)均为 [Pory Atlas 创作的宝可梦非官方同人作品](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.zh-CN.md#hoopa)。两幅作品均未注明复用许可，MIT 许可证不涵盖宝可梦角色。
+
+项目原样采用 [2172 × 724 横幅](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/hoopa.png)。图标选用 [SVG 标准稿](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg)，在 72 px 下仍能看清弯角和额环。我们用 `rsvg-convert` 原样导出，保留[原图标](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png)的 512 × 512 分辨率。
