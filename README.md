@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="assets/icon.png" width="72" height="72" alt="Hoopa Logo">
+  <img src="assets/banner.png" width="100%" alt="Hoopa’s golden ring frames a sunlit valley above the dunes at night">
 </p>
 
-<h1 align="center">Hoopa</h1>
+<h1 align="center">
+  <img src="assets/icon.png" width="72" height="72" align="middle" alt="Hoopa emblem with curved horns, a forehead ring and a red flame">&nbsp;Hoopa
+</h1>
 
 <p align="center">
   <strong>An open-source, SSH-native, multi-route proxy control plane for developers.</strong>
@@ -13,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="#install-a-prebuilt-linux-binary">Install on Linux</a> ·
   <a href="docs/PRD.md">Product Requirements (PRD)</a> ·
   <a href="docs/ROADMAP.md">Roadmap</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
@@ -38,7 +41,9 @@ Hoopa bridges that gap by combining:
 
 When a version is published, download `SHA256SUMS` and **one** archive from the same [GitHub Release](https://github.com/poryatlas/Hoopa/releases). Choose `hoopa-linux-amd64.tar.gz` for x86-64 or `hoopa-linux-arm64.tar.gz` for 64-bit ARM. For an unreleased build, sign in to GitHub, select a successful `main` run of [Linux binaries](https://github.com/poryatlas/Hoopa/actions/workflows/linux-binaries.yml), and unzip its artifact. Preview artifacts expire after 14 days.
 
-Run these commands in a fresh directory containing the downloads. This replaces any existing `~/.local/bin/hoopa`.
+Use GNU tar, coreutils and `cmp`. Run the commands in a fresh, private directory containing the downloads. Leave the names `hoopa` and `hoopa.previous` free for extraction and backup.
+
+**This replaces `~/.local/bin/hoopa`.** An existing target must be a regular executable. Installation stops if that path is a symlink. The commands preserve the original permissions on the backup and verify it before replacing the binary. Keep the download directory for recovery.
 
 ```sh
 (
@@ -50,11 +55,38 @@ Run these commands in a fresh directory containing the downloads. This replaces 
   esac
   archive="hoopa-linux-$arch.tar.gz"
   grep -F "  $archive" SHA256SUMS | sha256sum --check --strict
-  tar -xzf "$archive" hoopa
-  install -Dm755 hoopa "$HOME/.local/bin/hoopa"
-  "$HOME/.local/bin/hoopa" --version
+  tar -xzkf "$archive" hoopa
+  bin="${HOME:?}/.local/bin/hoopa"
+  [ ! -L "$bin" ] && [ ! -e hoopa.previous ] && [ ! -L hoopa.previous ] || exit 1
+  if [ -e "$bin" ]; then
+    [ -f "$bin" ] && [ -x "$bin" ] || exit 1
+    cp -pT -- "$bin" hoopa.previous
+    cmp "$bin" hoopa.previous
+    test -x hoopa.previous
+  fi
+  install -DTm755 hoopa "$bin"
+  "$bin" --version
 )
 ```
+
+Expect an `OK` checksum and the downloaded CLI version. Using the full path avoids running another copy on `PATH`.
+
+**Restore the previous binary** from the same directory. `cmp` should print nothing and `--version` should show the previous version. This leaves configuration and running services alone. `hoopa rollback` restores a configuration snapshot.
+
+```sh
+(
+  set -eu
+  bin="${HOME:?}/.local/bin/hoopa"
+  [ ! -L "$bin" ] && [ ! -L hoopa.previous ] || exit 1
+  [ ! -e "$bin" ] || [ -f "$bin" ] || exit 1
+  [ -f hoopa.previous ] && [ -x hoopa.previous ] || exit 1
+  cp -pT --remove-destination hoopa.previous "$bin"
+  cmp hoopa.previous "$bin"
+  "$bin" --version
+)
+```
+
+For a first install there is no backup. To undo it, check that `~/.local/bin/hoopa` is still a regular file and matches the extracted binary with `cmp hoopa "$HOME/.local/bin/hoopa"`. Remove only the installed file and verify with `test ! -e "$HOME/.local/bin/hoopa"`.
 
 No Go installation is required. Install official Mihomo separately for managed routes and the official Tailscale tools for Tailscale features. Each archive includes the source commit and toolchain in `BUILD-INFO`.
 
@@ -382,4 +414,8 @@ git config core.hooksPath .githooks
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Hoopa’s code is released under the [MIT License](LICENSE).
+
+The [icon](assets/icon.png) and [banner](assets/banner.png) are [unofficial Pokémon fan art by Pory Atlas](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.md#hoopa). The source specifies no reuse license for either image. The MIT license does not cover the character.
+
+We use the [2172 × 724 banner](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/hoopa.png) unchanged. The [standard SVG](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg) keeps the horns and forehead ring distinct at 72 px. We exported it with `rsvg-convert` at 512 × 512 px to match the [previous icon](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png).
