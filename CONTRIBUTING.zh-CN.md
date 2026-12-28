@@ -132,7 +132,7 @@ Hoopa 涉及代理配置、订阅链接与告警通知，**仓库洁净度同时
   - 提 PR 前本地通过 `go vet ./...` 与 `go test -race ./...`，依赖和命令见 [v0.2 验证指南](specs/002-metering-health-alerts/quickstart.md)。[CI](.github/workflows/ci.yml) 对每个目标为 `main` 的 PR 运行包含 Bash、Zsh 和 Fish 的 Tier 1 测试。专用任务会校验官方 Mihomo `v1.19.36` 的校验和，将其安装到 `/bin/mihomo`，并运行 Tier 1 和 Tier 2 的完整测试。
   - 默认测试必须离线可复现，涉及外网或真实 Agent 的测试通过显式开关/tag 隔离。
 - **验证证据诚实标注**：
-  - 在 PR 说明中明确区分离线单元测试与真实外网/真实客户端实测结果，不夸大验证覆盖范围。
+  - 按 [PR 模板](.github/PULL_REQUEST_TEMPLATE.md)区分离线单元及夹具测试、外网实测和真实 AI Agent 验证，如实说明验证范围。
 - **文档语言与防漂移约定**：
   - 顶层门面与治理文档（`README`、`docs/PRD`、`docs/ROADMAP`、`CONTRIBUTING`）采用英文主文档 + `.zh-CN.md` 同步维护，并由 CI 自动校验相对链接与锚点；
   - 后续新增的内部深度工程设计或 ADR（如 `docs/architecture/`、`docs/adr/`）允许采用单一主语言编写，避免高频迭代期产生双语同步负担与内容漂移。

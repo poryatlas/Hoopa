@@ -13,6 +13,7 @@
 </p>
 
 <p align="center">
+  <a href="#安装-linux-预编译包">安装 Linux 预编译包</a> ·
   <a href="docs/PRD.zh-CN.md">顶层需求文档 (PRD)</a> ·
   <a href="docs/ROADMAP.zh-CN.md">产品路线图 (Roadmap)</a> ·
   <a href="CONTRIBUTING.zh-CN.md">开发与提交规范</a> ·
@@ -38,7 +39,9 @@ Hoopa 旨在补齐这一空白，核心特征包括：
 
 正式版本发布后，在同一个 [GitHub Release](https://github.com/poryatlas/Hoopa/releases) 下下载 `SHA256SUMS` 和对应架构的压缩包。x86-64 选 `hoopa-linux-amd64.tar.gz`，64 位 ARM 选 `hoopa-linux-arm64.tar.gz`。要试用未发布的版本，登录 GitHub，在 [Linux binaries](https://github.com/poryatlas/Hoopa/actions/workflows/linux-binaries.yml) 中选择一次成功的 `main` 构建，下载并解压构建产物。预览包保留 14 天。
 
-将下载的文件放在一个新目录中，在该目录执行以下命令。安装会覆盖已有的 `~/.local/bin/hoopa`。
+请准备 GNU tar、coreutils 和 `cmp`。在新建的私有目录中放入下载的文件并执行以下命令。解压和备份分别使用 `hoopa` 和 `hoopa.previous`，请确保这两个文件名都未被占用。
+
+**安装会覆盖 `~/.local/bin/hoopa`。** 如果该路径已存在，目标必须是普通可执行文件。遇到符号链接时安装会中止。备份会保留原有权限，命令会在覆盖前核对备份。请保留下载目录以便恢复。
 
 ```sh
 (
@@ -50,11 +53,38 @@ Hoopa 旨在补齐这一空白，核心特征包括：
   esac
   archive="hoopa-linux-$arch.tar.gz"
   grep -F "  $archive" SHA256SUMS | sha256sum --check --strict
-  tar -xzf "$archive" hoopa
-  install -Dm755 hoopa "$HOME/.local/bin/hoopa"
-  "$HOME/.local/bin/hoopa" --version
+  tar -xzkf "$archive" hoopa
+  bin="${HOME:?}/.local/bin/hoopa"
+  [ ! -L "$bin" ] && [ ! -e hoopa.previous ] && [ ! -L hoopa.previous ] || exit 1
+  if [ -e "$bin" ]; then
+    [ -f "$bin" ] && [ -x "$bin" ] || exit 1
+    cp -pT -- "$bin" hoopa.previous
+    cmp "$bin" hoopa.previous
+    test -x hoopa.previous
+  fi
+  install -DTm755 hoopa "$bin"
+  "$bin" --version
 )
 ```
+
+校验应显示 `OK`，随后输出所下载的 CLI 版本。使用完整路径可避免误运行 `PATH` 中的其他副本。
+
+**恢复旧版可执行文件**时，请在同一下载目录执行以下命令。`cmp` 应无输出，`--version` 应显示旧版本。此操作不改动配置或运行中的服务。`hoopa rollback` 用于恢复配置快照。
+
+```sh
+(
+  set -eu
+  bin="${HOME:?}/.local/bin/hoopa"
+  [ ! -L "$bin" ] && [ ! -L hoopa.previous ] || exit 1
+  [ ! -e "$bin" ] || [ -f "$bin" ] || exit 1
+  [ -f hoopa.previous ] && [ -x hoopa.previous ] || exit 1
+  cp -pT --remove-destination hoopa.previous "$bin"
+  cmp hoopa.previous "$bin"
+  "$bin" --version
+)
+```
+
+首次安装没有备份。要撤销安装，先确认 `~/.local/bin/hoopa` 仍是普通文件，并用 `cmp hoopa "$HOME/.local/bin/hoopa"` 核对它与解压所得的文件一致。只删除安装的这份文件，再用 `test ! -e "$HOME/.local/bin/hoopa"` 确认已移除。
 
 使用预编译包无需安装 Go。托管路由需另外安装官方 Mihomo，Tailscale 功能需另外安装官方 Tailscale 工具。压缩包内的 `BUILD-INFO` 记录了源代码提交和编译工具链。
 

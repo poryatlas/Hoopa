@@ -132,7 +132,7 @@ We follow **[Conventional Commits 1.0](https://www.conventionalcommits.org/)**:
   - Run `go vet ./...` and `go test -race ./...` before opening a PR. Follow the [v0.2 verification guide](specs/002-metering-health-alerts/quickstart.md) for dependencies and commands. [CI](.github/workflows/ci.yml) runs Tier 1 with Bash, Zsh and Fish on every PR to `main`. A dedicated job installs checksum-verified official Mihomo `v1.19.36` at `/bin/mihomo` and runs both Tier 1 and Tier 2.
   - Keep unit/integration tests deterministic and offline by default; isolate live network tests behind explicit opt-in flags/build tags.
 - **Honest Verification Evidence**:
-  - Always distinguish offline unit/fixture tests from live external network or real AI agent verification in PR descriptions.
+  - Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md) to distinguish offline unit and fixture tests from live network or real AI agent verification.
 - **Documentation Language Policy**:
   - Entry-point and governance docs (`README`, `docs/PRD`, `docs/ROADMAP`, `CONTRIBUTING`) are English-first with paired `.zh-CN.md` translations kept in sync and verified by CI link/anchor checks.
   - Future deep internal engineering specs or ADRs (e.g., `docs/architecture/` or `docs/adr/`) may use a single primary language to avoid unnecessary bilingual maintenance drift.

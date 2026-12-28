@@ -1,13 +1,19 @@
 # Security Policy
 
+## Reporting scope
+
+You can report issues in Hoopa releases and development builds from `main`. Hoopa has no published backport schedule for older versions.
+
 ## Reporting a Vulnerability
 
-Please **do not** report security vulnerabilities, credential leaks, or control-API bypass issues through public GitHub issues or pull requests.
+Keep all details of vulnerabilities, credential leaks and Control API bypasses out of public issues, pull requests and discussions.
 
-Instead, report security issues privately using **GitHub Private Vulnerability Reporting** (`Security` tab → `Report a vulnerability` on the repository page). Include:
+If the [Security tab](https://github.com/poryatlas/Hoopa/security) offers **Report a vulnerability**, use that private form. If the button is missing or unavailable, ask a maintainer only how to contact them privately. Wait for a confirmed private channel before sharing any details.
 
-- Affected component or version / commit hash;
-- Clear reproduction steps and threat boundaries (e.g., local multi-user host, loopback Control API, config compiler, or route isolation);
+### What to include in a private report
+
+- Affected component, release version or commit hash, and environment.
+- Reproduction steps using sanitized test data and the affected boundary (e.g., local multi-user host, loopback Control API, config compiler, or route isolation).
 - Expected vs. observed behavior.
 
 ## Sensitive Data Reminder
