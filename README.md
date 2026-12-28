@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.png" width="72" height="72" alt="Hoopa Logo">
+  <img src="assets/icon.png" width="72" height="72" alt="Hoopa emblem with curved horns, a forehead ring and a red flame">
 </p>
 
 <h1 align="center">Hoopa</h1>
@@ -382,4 +382,6 @@ git config core.hooksPath .githooks
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Hoopa’s code is released under the [MIT License](LICENSE).
+
+The [icon](assets/icon.png) is [unofficial Pokémon fan art by Pory Atlas](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/docs/ARTWORK.md#hoopa). We chose the [standard SVG](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg) for its clear horns and ring at 72 px and exported it unchanged with `rsvg-convert` at the [previous icon’s](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png) 512 × 512 resolution. The source specifies no reuse license for the artwork. The MIT license does not cover the character.

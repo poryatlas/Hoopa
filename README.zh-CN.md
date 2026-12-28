@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.png" width="72" height="72" alt="Hoopa Logo">
+  <img src="assets/icon.png" width="72" height="72" alt="胡帕圆章，带有弯角、额环和红色火焰">
 </p>
 
 <h1 align="center">Hoopa</h1>
@@ -365,4 +365,6 @@ git config core.hooksPath .githooks
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+Hoopa 的代码采用 [MIT 许可证](LICENSE)。
+
+[图标](assets/icon.png)是 [Pory Atlas 创作的宝可梦非官方同人作品](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/docs/ARTWORK.md#hoopa)。[SVG 标准稿](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg)在 72 px 下仍能看清弯角和额环，因此选用此稿，用 `rsvg-convert` 原样导出，保留[原图标](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png)的 512 × 512 分辨率。原作未注明图稿的复用许可，MIT 许可证不涵盖宝可梦角色。
