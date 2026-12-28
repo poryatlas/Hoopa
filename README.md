@@ -3,7 +3,7 @@
 <p align="center">Hoopa lets developers choose a proxy for each SSH session.</p>
 
 <p align="center">
-  <strong><a href="#install-a-prebuilt-linux-binary">Install on Linux</a></strong> ·
+  <strong><a href="#install-a-prebuilt-linux-binary">Install</a></strong> ·
   English · <a href="README.zh-CN.md">简体中文</a>
 </p>
 

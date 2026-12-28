@@ -3,7 +3,7 @@
 <p align="center">开发者可以用 Hoopa 为每个 SSH 会话单独选择代理。</p>
 
 <p align="center">
-  <strong><a href="#安装-linux-预编译包">安装 Linux 版</a></strong> ·
+  <strong><a href="#安装-linux-预编译包">安装</a></strong> ·
   <a href="README.md">English</a> · 简体中文
 </p>
 
