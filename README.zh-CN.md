@@ -1,41 +1,11 @@
-<p align="center">
-  <img src="assets/banner.png" width="100%" alt="夜色中的沙丘上，胡帕的金环映出阳光下的山谷">
-</p>
+<h1 align="center" id="hoopa"><img src="assets/banner.webp" width="100%" alt="Hoopa — 夜色中的沙丘上，金环映出阳光下的山谷"></h1>
 
-<h1 align="center">
-  <img src="assets/icon.png" width="72" height="72" align="middle" alt="胡帕圆章，带有弯角、额环和红色火焰">&nbsp;Hoopa
-</h1>
+<p align="center">开发者可以用 Hoopa 为每个 SSH 会话单独选择代理。</p>
 
 <p align="center">
-  <strong>面向开发者的开源、SSH 原生多出口代理控制面。</strong>
-</p>
-
-<p align="center">
+  <strong><a href="#安装-linux-预编译包">安装</a></strong> ·
   <a href="README.md">English</a> · 简体中文
 </p>
-
-<p align="center">
-  <a href="#安装-linux-预编译包">安装 Linux 预编译包</a> ·
-  <a href="docs/PRD.zh-CN.md">顶层需求文档 (PRD)</a> ·
-  <a href="docs/ROADMAP.zh-CN.md">产品路线图 (Roadmap)</a> ·
-  <a href="CONTRIBUTING.zh-CN.md">开发与提交规范</a> ·
-  <a href="LICENSE">MIT 协议</a>
-</p>
-
----
-
-> **项目状态** — 本分支在 `v0.2.1` 基础上包含 Linux `v0.2.2` 单端口多目标分流、命名出口池（DAG）、受控托管规则集与双向异常流量风控增强，以及尚未发布的 `v0.3` 通用可扩展启动配置、分层 `doctor` 诊断与统一用户态/宿主机 Tailscale 出入站（Gate）编排能力。单个 Go 可执行文件 `hoopa` 提供独立可用的 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理多出口路由与出口池，还可以统计用量、估算订阅配额、检查健康状态、分层排障、管理 Tailscale 限时入口并接收告警。
-
-## 为什么做 Hoopa？
-
-以 Clash Verge Rev 为代表的桌面代理客户端在单人桌面场景非常成熟，但在无头 Linux SSH 开发机上同时运行多个终端会话、容器、自动化任务或并发编程工作流时，传统单入口桌面客户端和单端口命令行脚本都会遇到明显瓶颈。
-
-Hoopa 旨在补齐这一空白，核心特征包括：
-
-- **坚持官方原生数据面**：绝不魔改或锁死定制内核；独立编排官方 Mihomo、已有外部代理，以及官方未修改的 `tailscaled` / `tailscale`（支持宿主机复用与免 root 用户态）。
-- **逻辑路由（Route）为一等公民**：把已有外部代理（如本地或内网 HTTP 代理）与多份 Mihomo 订阅、多监听端口纳入同一张路由表，让多个并发会话独立选路、互不干扰。
-- **默认 Fail-Closed 安全护栏**：借鉴 Clash Verge 的分层配置编译思想，叠加变更前校验与运行态回滚；锁定出口失效时明确报错，绝不静默回退到 `DIRECT` 或其他地区。
-- **终端优先、零工具链绑定**：支持当前终端会话一键启停与切换代理（关闭时精确恢复原环境变量），一键输出 Shell、Node、Docker、dotenv/IDE 与可复用 `exec` 包装片段，并通过配置化的 `env.profiles` 干净适配任意外部工具。
 
 ## 安装 Linux 预编译包
 
@@ -342,6 +312,17 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
 - **配额**估算分别展示服务商报告的用量和 `raw_local_delta_bytes`。共享状态未知（默认）或显式使用 `hoopa sub add --shared true` 声明多设备共享时，均报告 `local_delta_is_lower_bound: true`。使用 `--shared false` 声明仅单设备使用。当缺少远端 `Subscription-Userinfo` 时，可通过 `metering.guardrails.local_monthly_budgets` 配置本地月预算作为预警基线。
 - **健康**报告分别展示套餐配额、订阅刷新健康和实时节点可用性，并同时覆盖订阅、路由与命名出口池（`pool_outage`）。缺少有效探测证据时，节点可用性显示 `unknown`，原因为 `no_probe_evidence`。刷新失败时保留最近一次有效的订阅缓存。
 
+## 为什么做 Hoopa？
+
+以 Clash Verge Rev 为代表的桌面代理客户端在单人桌面场景非常成熟，但在无头 Linux SSH 开发机上同时运行多个终端会话、容器、自动化任务或并发编程工作流时，传统单入口桌面客户端和单端口命令行脚本都会遇到明显瓶颈。
+
+Hoopa 旨在补齐这一空白，核心特征包括：
+
+- **坚持官方原生数据面**：绝不魔改或锁死定制内核；独立编排官方 Mihomo、已有外部代理，以及官方未修改的 `tailscaled` / `tailscale`（支持宿主机复用与免 root 用户态）。
+- **逻辑路由（Route）为一等公民**：把已有外部代理（如本地或内网 HTTP 代理）与多份 Mihomo 订阅、多监听端口纳入同一张路由表，让多个并发会话独立选路、互不干扰。
+- **默认 Fail-Closed 安全护栏**：借鉴 Clash Verge 的分层配置编译思想，叠加变更前校验与运行态回滚；锁定出口失效时明确报错，绝不静默回退到 `DIRECT` 或其他地区。
+- **终端优先、零工具链绑定**：支持当前终端会话一键启停与切换代理（关闭时精确恢复原环境变量），一键输出 Shell、Node、Docker、dotenv/IDE 与可复用 `exec` 包装片段，并通过配置化的 `env.profiles` 干净适配任意外部工具。
+
 ## 架构总览
 
 ```text
@@ -365,6 +346,8 @@ hoopa sub add <name> (--file <path> | --url-file <path>)
 ```
 
 ## 计划中的版本
+
+> **项目状态** — 本分支在 `v0.2.1` 基础上包含 Linux `v0.2.2` 单端口多目标分流、命名出口池（DAG）、受控托管规则集与双向异常流量风控增强，以及尚未发布的 `v0.3` 通用可扩展启动配置、分层 `doctor` 诊断与统一用户态/宿主机 Tailscale 出入站（Gate）编排能力。单个 Go 可执行文件 `hoopa` 提供独立可用的 CLI、用户级守护进程和带鉴权的回环 Control API。除了管理多出口路由与出口池，还可以统计用量、估算订阅配额、检查健康状态、分层排障、管理 Tailscale 限时入口并接收告警。
 
 | 版本 | 阶段重点 |
 | --- | --- |
@@ -399,6 +382,8 @@ git config core.hooksPath .githooks
 
 Hoopa 的代码采用 [MIT 许可证](LICENSE)。
 
-[图标](assets/icon.png)和[横幅](assets/banner.png)均为 [Pory Atlas 创作的宝可梦非官方同人作品](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.zh-CN.md#hoopa)。两幅作品均未注明复用许可，MIT 许可证不涵盖宝可梦角色。
+<img src="assets/icon.png" width="48" height="48" align="left" alt="胡帕圆章，带有弯角、额环和红色火焰">
 
-项目原样采用 [2172 × 724 横幅](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/hoopa.png)。图标选用 [SVG 标准稿](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg)，在 72 px 下仍能看清弯角和额环。我们用 `rsvg-convert` 原样导出，保留[原图标](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png)的 512 × 512 分辨率。
+[图标](assets/icon.png)和[横幅](assets/banner.webp)均为 [Pory Atlas 创作的宝可梦非官方同人作品](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.zh-CN.md#hoopa)。两幅作品均未注明复用许可，MIT 许可证不涵盖宝可梦角色。
+
+横幅由 [PNG 原图](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/hoopa.png)压缩为 WebP，保留完整画面和 2172 × 724 分辨率。图标选用 [SVG 标准稿](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg)，在 48 px 下仍能看清弯角和额环。我们用 `rsvg-convert` 原样导出，保留[原图标](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png)的 512 × 512 分辨率。

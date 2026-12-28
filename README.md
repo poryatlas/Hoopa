@@ -1,41 +1,11 @@
-<p align="center">
-  <img src="assets/banner.png" width="100%" alt="Hoopa’s golden ring frames a sunlit valley above the dunes at night">
-</p>
+<h1 align="center" id="hoopa"><img src="assets/banner.webp" width="100%" alt="Hoopa — a golden ring above the dunes reveals a sunlit valley"></h1>
 
-<h1 align="center">
-  <img src="assets/icon.png" width="72" height="72" align="middle" alt="Hoopa emblem with curved horns, a forehead ring and a red flame">&nbsp;Hoopa
-</h1>
+<p align="center">Hoopa lets developers choose a proxy for each SSH session.</p>
 
 <p align="center">
-  <strong>An open-source, SSH-native, multi-route proxy control plane for developers.</strong>
-</p>
-
-<p align="center">
+  <strong><a href="#install-a-prebuilt-linux-binary">Install</a></strong> ·
   English · <a href="README.zh-CN.md">简体中文</a>
 </p>
-
-<p align="center">
-  <a href="#install-a-prebuilt-linux-binary">Install on Linux</a> ·
-  <a href="docs/PRD.md">Product Requirements (PRD)</a> ·
-  <a href="docs/ROADMAP.md">Roadmap</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="LICENSE">MIT License</a>
-</p>
-
----
-
-> **Project status** — This branch includes the Linux `v0.2.2` multi-target routing, named outbound pools, controlled rule-sets, and bidirectional traffic guardrail enhancements on top of `v0.2.1`, plus unreleased `v0.3` extensible launch profiles, layered `doctor` diagnostics, and unified userspace/host Tailscale egress & time-bounded Gate orchestration. A single Go binary provides the standalone CLI, user daemon, and authenticated loopback Control API. In addition to managing routes and pools, you can track usage, estimate subscription quotas, check health, diagnose routing layers, manage Tailscale outbound/Gate leases, and receive alerts.
-
-## Why Hoopa?
-
-Desktop GUI proxy clients such as Clash Verge Rev excel at single-user desktop workflows, while ad-hoc single-port CLI scripts break down once you run multiple terminals, containers, background tasks, or concurrent coding workflows on a headless Linux SSH workstation.
-
-Hoopa bridges that gap by combining:
-
-- **Official unmodified data planes** — no custom core forks or binary lock-in; orchestrates official Mihomo (upgraded independently), existing external proxies, and official unmodified `tailscaled` / `tailscale` (both host-shared and non-root userspace).
-- **First-class logical routes** — unify existing external proxies (e.g., a local or corporate HTTP proxy) and multiple Mihomo subscriptions/listeners under one route table so concurrent sessions can use different exits without interfering with one another.
-- **Fail-Closed safety** — layered config compilation with pre-apply validation and runtime rollback; pinned routes fail explicitly instead of silently falling back to `DIRECT` or another region.
-- **Terminal-first & tool-agnostic ergonomics** — instant per-terminal session proxy toggling (`on` / `switch` / `off` with exact state restoration), copy-ready snippets for shells, Node, Docker, dotenv/IDEs, and reusable `exec` wrappers, plus user-configurable `env.profiles` with zero vendor lock-in.
 
 ## Install a prebuilt Linux binary
 
@@ -359,6 +329,17 @@ With `--offline`, usage, quota, health status, and event queries read the publis
 - **Quota** estimates keep provider-reported usage separate from `raw_local_delta_bytes`. Unknown sharing status (the default) and explicit `hoopa sub add --shared true` both yield `local_delta_is_lower_bound: true`. Use `--shared false` to declare single-device use. When provider `Subscription-Userinfo` is unavailable, optional local monthly budgets under `metering.guardrails.local_monthly_budgets` can provide warning/critical alerts.
 - **Health** reports plan quota, subscription refresh health, and live node availability independently across subscriptions, routes, and named pools (`pool_outage`). Without qualifying probe evidence, node availability is `unknown` with reason `no_probe_evidence`. A failed refresh preserves the last valid cached subscription.
 
+## Why Hoopa?
+
+Desktop GUI proxy clients such as Clash Verge Rev excel at single-user desktop workflows, while ad-hoc single-port CLI scripts break down once you run multiple terminals, containers, background tasks, or concurrent coding workflows on a headless Linux SSH workstation.
+
+Hoopa bridges that gap by combining:
+
+- **Official unmodified data planes** — no custom core forks or binary lock-in; orchestrates official Mihomo (upgraded independently), existing external proxies, and official unmodified `tailscaled` / `tailscale` (both host-shared and non-root userspace).
+- **First-class logical routes** — unify existing external proxies (e.g., a local or corporate HTTP proxy) and multiple Mihomo subscriptions/listeners under one route table so concurrent sessions can use different exits without interfering with one another.
+- **Fail-Closed safety** — layered config compilation with pre-apply validation and runtime rollback; pinned routes fail explicitly instead of silently falling back to `DIRECT` or another region.
+- **Terminal-first & tool-agnostic ergonomics** — instant per-terminal session proxy toggling (`on` / `switch` / `off` with exact state restoration), copy-ready snippets for shells, Node, Docker, dotenv/IDEs, and reusable `exec` wrappers, plus user-configurable `env.profiles` with zero vendor lock-in.
+
 ## Architecture
 
 ```text
@@ -382,6 +363,8 @@ With `--offline`, usage, quota, health status, and event queries read the publis
 ```
 
 ## Planned releases
+
+> **Project status** — This branch includes the Linux `v0.2.2` multi-target routing, named outbound pools, controlled rule-sets, and bidirectional traffic guardrail enhancements on top of `v0.2.1`, plus unreleased `v0.3` extensible launch profiles, layered `doctor` diagnostics, and unified userspace/host Tailscale egress & time-bounded Gate orchestration. A single Go binary provides the standalone CLI, user daemon, and authenticated loopback Control API. In addition to managing routes and pools, you can track usage, estimate subscription quotas, check health, diagnose routing layers, manage Tailscale outbound/Gate leases, and receive alerts.
 
 | Release | Focus |
 | --- | --- |
@@ -416,6 +399,8 @@ git config core.hooksPath .githooks
 
 Hoopa’s code is released under the [MIT License](LICENSE).
 
-The [icon](assets/icon.png) and [banner](assets/banner.png) are [unofficial Pokémon fan art by Pory Atlas](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.md#hoopa). The source specifies no reuse license for either image. The MIT license does not cover the character.
+<img src="assets/icon.png" width="48" height="48" align="left" alt="Hoopa emblem with curved horns, a forehead ring and a red flame">
 
-We use the [2172 × 724 banner](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/hoopa.png) unchanged. The [standard SVG](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg) keeps the horns and forehead ring distinct at 72 px. We exported it with `rsvg-convert` at 512 × 512 px to match the [previous icon](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png).
+The [icon](assets/icon.png) and [banner](assets/banner.webp) are [unofficial Pokémon fan art by Pory Atlas](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.md#hoopa). The source specifies no reuse license for either image. The MIT license does not cover the character.
+
+The WebP banner is a compressed version of the [original PNG](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/hoopa.png) and retains the full 2172 × 724 image. The [standard SVG](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/hoopa.svg) keeps the horns and forehead ring distinct at 48 px. We exported it with `rsvg-convert` at 512 × 512 px to match the [previous icon](https://github.com/poryatlas/Hoopa/blob/ffc4ce7d9648ac224d2ecdc50ca864a04036df3b/assets/icon.png).
