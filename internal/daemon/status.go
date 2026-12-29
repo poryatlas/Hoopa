@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/notify"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -179,6 +180,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			result["tailscale"] = tsSummary
 		}
 	}
+	if h := s.notificationHealth(r.Context()); h.State != "unconfigured" || h.Pending+h.Failed > 0 {
+		result["notify"] = h
+	}
 	writeSuccess(w, result)
 }
 
@@ -224,6 +228,9 @@ func ReadOfflineStatus(paths store.Paths) (map[string]any, error) {
 		return nil, err
 	}
 	result := statusData(view, inputs)
+	if h := notify.OfflineHealth(context.Background(), paths); h.State != "unconfigured" || h.Pending+h.Failed > 0 {
+		result["notify"] = h
+	}
 	result["daemon"] = map[string]any{"state": "unknown"}
 	result["core"] = map[string]any{"state": "unknown"}
 	return result, nil

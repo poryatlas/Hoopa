@@ -77,3 +77,57 @@ func malformedNotifyQuery() error {
 	return store.ControlError("invalid_request", "Notification endpoints do not accept query parameters",
 		map[string]any{"reason": "malformed_query"})
 }
+
+func (s *Server) notificationHealth(ctx context.Context) notify.Health {
+	if !s.shutdown.admitV2() {
+		return notify.Health{State: "unknown"}
+	}
+	defer s.shutdown.v2WG.Done()
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	var db *sql.DB
+	if s.telemetry != nil {
+		db = s.telemetry.WriterDB()
+	}
+	return notify.QueryHealth(ctx, s.paths, db, true)
+}
+
+func (s *Server) handleNotifyReplay(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		reply := prepareResponse(nil, store.ControlError("method_not_allowed", "This endpoint requires POST", nil))
+		reply.status = http.StatusMethodNotAllowed
+		reply.write(w)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		writeError(w, malformedNotifyQuery())
+		return
+	}
+	var req struct {
+		Apply bool `json:"apply"`
+	}
+	if err := readRequestV2(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	s.v2Handler(w, r, func(ctx context.Context) (any, error) {
+		ctx, cancel := context.WithTimeout(ctx, telemetryBarrierTimeout)
+		defer cancel()
+		cfg, err := s.loadOperationalNotifyConfig(ctx)
+		if err != nil || len(cfg.BrokenChannels) > 0 {
+			return nil, store.ControlError("validation_failed", "Check notify.yaml and enabled channel files", nil)
+		}
+		if s.telemetry == nil {
+			return nil, store.ControlError("internal_error", "Telemetry store is unavailable", nil)
+		}
+		result, err := notify.ReplayOpen(ctx, s.telemetry.WriterDB(), cfg, req.Apply, time.Now().UTC())
+		if err != nil {
+			return nil, store.ControlError("internal_error", "Cannot prepare notification replay", nil)
+		}
+		if req.Apply && len(result.Deliveries) > 0 {
+			s.wakeNotifyDispatcher()
+		}
+		return result, nil
+	})
+}
