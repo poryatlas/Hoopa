@@ -153,6 +153,7 @@ type ApplyTransaction struct {
 	PreviousLKGID           string           `json:"previous_lkg_id"`
 	PreviousLKGProvenanceID string           `json:"previous_lkg_provenance_id,omitempty"`
 	PriorCoreRunning        bool             `json:"prior_core_running"`
+	RetainedRestore         bool             `json:"retained_restore,omitempty"`
 	CandidateSnapshotID     string           `json:"candidate_snapshot_id"`
 	CandidateProvenanceID   string           `json:"candidate_provenance_id,omitempty"`
 	CandidateConfigPath     string           `json:"candidate_config_path"`

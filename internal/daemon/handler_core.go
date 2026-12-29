@@ -396,6 +396,7 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 		return zero, err
 	}
 	tx.Operation = operation
+	tx.RetainedRestore = target.restore != nil
 	if mode == "stop" {
 		tx.CandidateConfigPath = ""
 	}
@@ -415,7 +416,7 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 
 func (s *Server) activateManagedCore(ctx context.Context, operation, mode string, work *activation, target rollbackTarget, retained bool, previous *string) (any, error) {
 	bundle := target.bundle
-	release, err := s.fenceGateBeforeBind(ctx, nil, bundle.Manifest, 0, nil, false)
+	release, err := s.fenceCoreBind(ctx, bundle.Manifest, target.restore != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -434,8 +435,13 @@ func (s *Server) activateManagedCore(ctx context.Context, operation, mode string
 	if mode == "restart" {
 		err = s.stopAndDrain(settlement, work)
 	}
-	if err == nil && target.restore != nil && s.gate != nil {
-		err = s.gate.CheckRestoreLeases(bundle.Manifest)
+	// Serialize the launch and publication of retained snapshots with
+	// breaker writers. Recheck after the WAL and drain, then after verifying.
+	if target.restore != nil {
+		s.guardrailMu.Lock()
+		if err == nil {
+			err = s.checkRestoreLimits(bundle.Manifest)
+		}
 	}
 	if err == nil {
 		err = s.launch(settlement, tx, work, target.binary, bundle)
@@ -445,6 +451,16 @@ func (s *Server) activateManagedCore(ctx context.Context, operation, mode string
 	}
 	if err == nil && retained {
 		err = verifyRetiredReservations(settlement, tx, bundle.Manifest)
+	}
+	if target.restore != nil {
+		if err == nil {
+			err = s.checkRestoreLimits(bundle.Manifest)
+		}
+		if err != nil {
+			s.guardrailMu.Unlock()
+		} else {
+			defer s.guardrailMu.Unlock()
+		}
 	}
 	var result applyResult
 	if err != nil {

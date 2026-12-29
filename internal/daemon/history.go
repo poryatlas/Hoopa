@@ -203,6 +203,16 @@ func checkRestorePorts(ctx context.Context, work *activation, manifest store.Run
 	return nil
 }
 
+func (s *Server) checkRestoreLimits(manifest store.RuntimeSnapshot) error {
+	if err := s.checkSnapshotBreakers(manifest); err != nil {
+		return err
+	}
+	if s.gate != nil {
+		return s.gate.CheckRestoreLeases(manifest)
+	}
+	return nil
+}
+
 func (s *Server) checkSnapshotBreakers(manifest store.RuntimeSnapshot) error {
 	active, err := store.ActiveBreakerSet(s.state, time.Now().UTC())
 	if err != nil {

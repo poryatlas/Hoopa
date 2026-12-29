@@ -2531,6 +2531,17 @@ func newApplyReservation(cfg store.TailscaleConfig, manifest store.RuntimeSnapsh
 // The last result tells apply whether it must prevalidate a fallback restart
 // before any Gate mapping can be removed.
 func (m *Manager) ReserveBeforeBind(cfg *store.TailscaleConfig, manifest store.RuntimeSnapshot, daemonListen string, proxyPort uint16, strict bool) (check func(context.Context) error, release func(), mayRevoke bool) {
+	return m.reserveBeforeBind(cfg, manifest, daemonListen, proxyPort, strict, false)
+}
+
+// ReserveRestoreBeforeBind refuses to displace a Gate to recover an older
+// snapshot. Check under gateMu so a concurrent Open cannot race the refusal.
+func (m *Manager) ReserveRestoreBeforeBind(manifest store.RuntimeSnapshot, daemonListen string) (func(context.Context) error, func()) {
+	check, release, _ := m.reserveBeforeBind(nil, manifest, daemonListen, 0, false, true)
+	return check, release
+}
+
+func (m *Manager) reserveBeforeBind(cfg *store.TailscaleConfig, manifest store.RuntimeSnapshot, daemonListen string, proxyPort uint16, strict, preserve bool) (check func(context.Context) error, release func(), mayRevoke bool) {
 	var tsCfg store.TailscaleConfig
 	if cfg != nil {
 		tsCfg = *cfg
@@ -2567,7 +2578,7 @@ func (m *Manager) ReserveBeforeBind(cfg *store.TailscaleConfig, manifest store.R
 		}
 	}
 	return func(ctx context.Context) error {
-		err := m.revokeValidatedBeforeBind(ctx, tsCfg, reservation, strict)
+		err := m.revokeValidatedBeforeBind(ctx, tsCfg, reservation, strict, preserve)
 		if err != nil || manifest.UserspaceSOCKSProxyName() == "" {
 			return err
 		}
@@ -2831,20 +2842,23 @@ func (m *Manager) RevokeReservedBeforeBind(ctx context.Context, _ bool) error {
 	return err
 }
 
-func (m *Manager) revokeValidatedBeforeBind(ctx context.Context, cfg store.TailscaleConfig, apply *applyModeReservation, strict bool) error {
+func (m *Manager) revokeValidatedBeforeBind(ctx context.Context, cfg store.TailscaleConfig, apply *applyModeReservation, strict, preserve bool) error {
 	if err := m.gateMu.lockContext(ctx); err != nil {
 		return err
 	}
 	var events []GateEvent
 	defer func() { m.unlockWithGateEvents(ctx, false, events...) }()
 	ownershipErr := m.loadOwnershipLocked()
-	if strict && ownershipErr != nil {
+	if (strict || preserve) && ownershipErr != nil {
 		return ownershipErr
 	}
 	if apply.mode != "" {
 		if err := m.ValidateApplyModeChange(cfg); err != nil {
 			return err
 		}
+	}
+	if preserve {
+		return m.validateApplyEndpoints(apply, true)
 	}
 	if err := m.validateApplyEndpoints(apply, ownershipErr != nil); err != nil {
 		return err

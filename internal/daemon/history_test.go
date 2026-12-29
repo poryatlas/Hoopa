@@ -2,10 +2,13 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +16,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
+	"github.com/poryatlas/hoopa/internal/sub"
 )
 
 func TestRuntimeHistoryBoundedAndDistinct(t *testing.T) {
@@ -256,5 +260,170 @@ func TestHistoryAndStartupSchema(t *testing.T) {
 	}
 	if rec := f.request(t.Context(), http.MethodGet, "/v1/history", "", false); rec.Code != 401 {
 		t.Fatalf("anonymous history %d", rec.Code)
+	}
+}
+
+func TestColdRestoreLaunchLimit(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interrupted=%t", interrupted), func(t *testing.T) {
+			f := newContractLifecycle(t)
+			f.cfg.Core.Startup = "restore"
+			us1Must(t, store.WriteConfig(f.config, f.cfg))
+			f.writeRoutes(f.main)
+			f.stageCurrent(f.seedSecret())
+			s := f.server
+			lkg := s.current.LKGSnapshotID
+			boot := func() {
+				t.Helper()
+				_, err := s.startup(t.Context())
+				us1Must(t, err)
+				s.restoreCoreOnStartup(t.Context())
+			}
+			launches := 0
+			s.opts.beforeLaunch = func(context.Context) { launches++ }
+			if interrupted {
+				// Lose the state commit after the child is verified. The next
+				// daemon must settle the WAL without launching another child.
+				s.opts.afterWAL = func(context.Context) {
+					s.opts.stateIO = func(name string, op stateFileOperation, perform func() error) error {
+						if name == store.RuntimeStateFile && op == stateWrite {
+							return errors.New("interrupted runtime commit")
+						}
+						return perform()
+					}
+				}
+			} else {
+				f.failSelectorReads(4)
+			}
+			boot()
+			if launches != 1 || s.startupReport.Attempts != 1 || s.startupReport.Result != "failed" {
+				t.Fatalf("launches=%d report=%+v", launches, s.startupReport)
+			}
+			s.opts.stateIO, s.opts.afterWAL, s.opts.getSelector = nil, nil, nil
+			boot()
+			if launches != 1 || s.current.CoreHealth != "stopped" || s.current.LKGSnapshotID != lkg {
+				t.Fatalf("launches=%d health=%s LKG=%s", launches, s.current.CoreHealth, s.current.LKGSnapshotID)
+			}
+			tx, err := store.ReadApplyTransaction(s.state)
+			us1Must(t, err)
+			if tx != nil {
+				t.Fatal("startup WAL was not settled")
+			}
+			rec := f.request(t.Context(), http.MethodPost, "/v1/core/start", "{}", true)
+			if rec.Code != 200 || launches != 2 || s.current.CoreHealth != "healthy" {
+				t.Fatalf("manual recovery failed: %d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
+func TestAutomaticRollbackHonorsNewBreaker(t *testing.T) {
+	f := newContractLifecycle(t)
+	f.applyInitial()
+	s := f.server
+	lkg := s.current.LKGSnapshotID
+	f.writeRoutes(f.main, contractRoute("extra", us1Ports(t, 1)[0]))
+	s.opts.afterWAL = func(context.Context) {
+		us1Must(t, store.WriteBreakers(s.state, store.BreakerState{
+			Breakers: map[string]store.ActiveBreaker{"route:main": {}},
+		}))
+	}
+	f.failSelectorReads(2)
+	rec := f.request(t.Context(), http.MethodPost, "/v1/apply", "{}", true)
+	if rec.Code != 500 || !strings.Contains(rec.Body.String(), "breaker_restore_conflict") || s.current.CoreHealth != "stopped" || s.current.LKGSnapshotID != lkg {
+		t.Fatalf("rollback bypassed breaker: %d %s health=%s", rec.Code, rec.Body, s.current.CoreHealth)
+	}
+}
+
+func TestHistoryFailureDoesNotReviveRetiredSubscription(t *testing.T) {
+	for _, stopped := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stopped=%t", stopped), func(t *testing.T) {
+			f := newContractLifecycle(t)
+			f.applyInitial()
+			manager := sub.Manager{Fetcher: route.Fetcher{Paths: f.paths}}
+			_, err := manager.Add(t.Context(), "secondary", "file", filepath.Join(f.paths.ConfigDir, "fixture-source.yaml"), store.FetchConfig{Mode: "direct"})
+			us1Must(t, err)
+			extra := contractRoute("extra", us1Ports(t, 1)[0])
+			extra.Subscriptions = []string{"secondary"}
+			extra.Filter.Nodes = []string{"secondary::HK-01", "secondary::HK-02"}
+			f.writeRoutes(f.main, extra)
+			if r := f.request(t.Context(), http.MethodPost, "/v1/apply", "{}", true); r.Code != 200 {
+				t.Fatal(r.Body)
+			}
+			if stopped {
+				if r := f.request(t.Context(), http.MethodPost, "/v1/core/stop", "{}", true); r.Code != 200 {
+					t.Fatal(r.Body)
+				}
+			}
+			us1Must(t, f.config.RemoveFile("subscriptions/secondary.yaml"))
+			s := f.server
+			lkg := s.current.LKGSnapshotID
+			launches := 0
+			s.opts.beforeLaunch = func(context.Context) { launches++ }
+			f.failSelectorReads(2)
+			rec := f.request(t.Context(), http.MethodPost, "/v1/history/restore", `{"target":"previous"}`, true)
+			if rec.Code != 500 || launches != 1 || s.current.CoreHealth != "stopped" || s.current.LKGSnapshotID != lkg {
+				t.Fatalf("launches=%d health=%s response=%d %s", launches, s.current.CoreHealth, rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
+func TestHistoryRestoreRechecksBreakers(t *testing.T) {
+	for _, beforeLaunch := range []bool{true, false} {
+		t.Run(fmt.Sprintf("before_launch=%t", beforeLaunch), func(t *testing.T) {
+			f := newContractLifecycle(t)
+			f.applyInitial()
+			f.writeRoutes(f.main, contractRoute("extra", us1Ports(t, 1)[0]))
+			if r := f.request(t.Context(), http.MethodPost, "/v1/apply", "{}", true); r.Code != 200 {
+				t.Fatal(r.Body)
+			}
+			s := f.server
+			lkg := s.current.LKGSnapshotID
+			trip := func(context.Context) {
+				us1Must(t, store.WriteBreakers(s.state, store.BreakerState{Breakers: map[string]store.ActiveBreaker{"route:main": {}}}))
+			}
+			launches, want := 0, 0
+			if beforeLaunch {
+				s.opts.afterWAL = trip
+			} else {
+				want = 1
+			}
+			s.opts.beforeLaunch = func(ctx context.Context) {
+				launches++
+				if !beforeLaunch {
+					trip(ctx)
+				}
+			}
+			rec := f.request(t.Context(), http.MethodPost, "/v1/history/restore", `{"target":"previous"}`, true)
+			if rec.Code != 500 || launches != want || s.current.CoreHealth != "stopped" || s.current.LKGSnapshotID != lkg {
+				t.Fatalf("launches=%d health=%s response=%d %s", launches, s.current.CoreHealth, rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
+func TestHistoryRestorePreservesLiteralGate(t *testing.T) {
+	f, _, sock := newV4OfflineHostGate(t)
+	useV4GateMockMihomo(t, f)
+	us1Must(t, f.server.gate.StopScheduler(t.Context()))
+	ports := us1Ports(t, 2)
+	work := contractRoute("work", ports[0])
+	extra := contractRoute("extra", ports[1])
+	for _, routes := range [][]route.Route{{work, extra}, {work}} {
+		us1WriteYAML(t, f.cfgRoot, store.RoutesFile, route.File{SchemaVersion: store.SchemaVersion, Routes: routes})
+		requireV4GateHTTP(t, f, "/v1/apply", "{}", 200, "")
+	}
+	target := fmt.Sprintf("127.0.0.1:%d", ports[1])
+	requireV4GateHTTP(t, f, "/v1/gate/open", fmt.Sprintf(`{"name":"literal","target":%q,"proto":"tcp","port":28573,"ttl":"5m"}`, target), 200, "")
+	before := f.server.current.Generation
+	lease := round4GateState(t, f).Leases["literal"]
+	mapping := readFakeServeState(t, sock).TCP["28573"].TCPForward
+	if lease.Port != 28573 || mapping == "" {
+		t.Fatal("literal Gate fixture missing")
+	}
+	requireV4GateHTTP(t, f, "/v1/history/restore", `{"target":"previous"}`, 409, "gate_conflict")
+	if round4GateState(t, f).Leases["literal"] != lease || readFakeServeState(t, sock).TCP["28573"].TCPForward != mapping || f.server.current.Generation != before {
+		t.Fatal("restore displaced a literal Gate")
 	}
 }
