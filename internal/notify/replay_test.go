@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/meter"
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
@@ -220,5 +222,59 @@ func TestReplayOpenRechecksExpiryAfterWriterWait(t *testing.T) {
 	}
 	if len(result.Deliveries) != 1 || result.Deliveries[0].EventID != active.EventID {
 		t.Fatalf("expected only the active breaker on route rearmed, got %+v", result)
+	}
+}
+
+func TestReplayAfterBreakerResetAndRestore(t *testing.T) {
+	s, root := openNotifyTestStore(t)
+	ctx := t.Context()
+	paths, err := store.ResolvePaths(filepath.Dir(root.Path()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	trip := observation("circuit_breaker:route:main", "circuit_breaker", SeverityCritical, now.Add(-time.Minute))
+	trip.ScopeKind, trip.ScopeName = "route", "main"
+	trip.Context = map[string]any{"expires_at": now.Add(time.Hour)}
+	var first RecordResult
+	notifyTx(t, s, func(tx *sql.Tx) { first, _ = recordNotifyObservation(t, tx, trip) })
+	if err := s.PublishReadOnlySnapshot(ctx, meter.PublishOptions{Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteBreakers(root, store.BreakerState{
+		Baselines: map[string]store.BreakerBaseline{"route:main": {ResetAt: now}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.RemoveFile(meter.TelemetryDBFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := meter.Maintenance(ctx, paths, "restore", "", true); err != nil {
+		t.Fatal(err)
+	}
+	live, err := meter.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	ch := fixtureChannel(t, "https://webhook.invalid/test", "webhook")
+	cfg := PreparedNotifyConfig{Config: NotifyConfig{
+		Channels: []ChannelConfig{ch}, Rules: []RuleConfig{{Channels: []string{ch.Name}}},
+	}, targets: map[string]FrozenTarget{ch.InstanceID: freezeNotifyTarget(t, ch)}}
+	if got, err := ReplayOpen(ctx, live.WriterDB(), cfg, true, time.Now); err != nil || len(got.Deliveries) != 0 {
+		t.Fatalf("replayed a reset breaker: %+v %v", got, err)
+	}
+	trip.SourceKey, trip.ObservedAt = "next-trip", time.Now().UTC()
+	var next RecordResult
+	notifyTx(t, live, func(tx *sql.Tx) { next, _ = recordNotifyObservation(t, tx, trip) })
+	if next.Continued || next.OccurrenceID == first.OccurrenceID || next.EventID == "" {
+		t.Fatalf("lost new breaker after restore: %+v", next)
+	}
+	got, err := ReplayOpen(ctx, live.WriterDB(), cfg, false, time.Now)
+	if err != nil || len(got.Deliveries) != 1 || got.Deliveries[0].EventID != next.EventID {
+		t.Fatalf("expected only the new breaker: %+v %v", got, err)
 	}
 }

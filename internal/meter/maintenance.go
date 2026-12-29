@@ -112,10 +112,13 @@ func Maintenance(ctx context.Context, paths store.Paths, operation, from string,
 		}
 	}
 	image, state := inspectImage(ctx, source, TelemetryRODBFile)
+	r.Snapshot = state
+	now := time.Now().UTC()
+	var resolved []breakerResolution
 	if image != nil {
 		defer image.Close()
 		if published := image.meta.PublishedAt; published != nil {
-			if stamp, err := ParseTimestamp(*published); err == nil && !stamp.After(time.Now()) {
+			if stamp, err := ParseTimestamp(*published); err == nil && !stamp.IsZero() && !stamp.After(now) {
 				r.GapStart = &stamp
 				if last := image.meta.MeteringLastObservedAt; last != nil {
 					if t, err := ParseTimestamp(*last); err == nil && t.Before(stamp) {
@@ -124,11 +127,35 @@ func Maintenance(ctx context.Context, paths store.Paths, operation, from string,
 				}
 			}
 		}
-		if !consistentRestrictions(ctx, image.DB(), ledger) {
+		if r.GapStart == nil {
+			r.Snapshot = "corrupt"
+		}
+		var ok bool
+		resolved, ok = checkRestrictions(ctx, image.DB(), ledger, now)
+		if !ok {
 			r.Breakers = "unknown"
 		}
 	}
-	r.Snapshot = state
+	if from != "" && image != nil {
+		// The independent ledger may have been persisted before publication,
+		// and the local snapshot may be newer than the selected backup.
+		saved, ok := maintenanceLedger(source)
+		if !ok || !coversLedger(ledger, saved, now) {
+			r.Breakers = "unknown"
+		}
+		current, status := inspectImage(ctx, root, TelemetryRODBFile)
+		if current != nil {
+			defer current.Close()
+			if _, ok := checkRestrictions(ctx, current.DB(), ledger, now); !ok {
+				r.Breakers = "unknown"
+			}
+			if !coversDeliveries(ctx, current.DB(), image.DB()) {
+				return r, store.ControlError("recovery_required", "Selected backup would lose notification delivery evidence. Restore from the current snapshot or a newer backup.", nil)
+			}
+		} else if status == "unsupported" || status == "unsafe" {
+			return r, store.ControlError("recovery_required", "Cannot verify the current telemetry snapshot before restoring a backup.", nil)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return r, err
 	}
@@ -151,7 +178,6 @@ func Maintenance(ctx context.Context, paths store.Paths, operation, from string,
 		if r.Snapshot == "missing" {
 			return r, store.ControlError("telemetry_snapshot_unavailable", "No published telemetry-ro.db. Select a known-good private backup with --from.", nil)
 		}
-		now := time.Now().UTC()
 		if image == nil || r.GapStart == nil || r.GapStart.After(now) {
 			return r, store.ControlError("telemetry_snapshot_corrupt", "No verified published telemetry-ro.db. Preserve the original files and select a known-good private backup with --from.", nil)
 		}
@@ -166,7 +192,7 @@ func Maintenance(ctx context.Context, paths store.Paths, operation, from string,
 	}
 	r.Backup = backup
 	if operation == "restore" {
-		if err := restoreImage(ctx, root, image, r); err != nil {
+		if err := restoreImage(ctx, root, image, r, resolved); err != nil {
 			return r, store.ControlError("recovery_required", "Restore incomplete. Keep the daemon stopped and run hoopa telemetry check before retrying.", map[string]any{"backup": backup})
 		}
 	}
@@ -280,13 +306,13 @@ func copyImage(ctx context.Context, dir *store.Root, name string, source *os.Fil
 	return out.Sync()
 }
 
-func restoreImage(ctx context.Context, root *store.Root, image *OfflineReader, r MaintenanceReport) error {
+func restoreImage(ctx context.Context, root *store.Root, image *OfflineReader, r MaintenanceReport, resolved []breakerResolution) error {
 	name := ".telemetry-restore-" + rand.Text()
 	defer (&Store{stateRoot: root}).cleanupTempSnapshot(name)
 	if err := copyImage(ctx, root, name, image.file); err != nil {
 		return err
 	}
-	if err := markRecovery(ctx, filepath.Join(root.Path(), name), *r.GapStart, *r.GapEnd); err != nil {
+	if err := markRecovery(ctx, filepath.Join(root.Path(), name), *r.GapStart, *r.GapEnd, resolved); err != nil {
 		return err
 	}
 	staged, _ := inspectImage(ctx, root, name)
@@ -311,7 +337,7 @@ func restoreImage(ctx context.Context, root *store.Root, image *OfflineReader, r
 	return root.Rename(name, TelemetryDBFile)
 }
 
-func markRecovery(ctx context.Context, path string, start, end time.Time) error {
+func markRecovery(ctx context.Context, path string, start, end time.Time, resolved []breakerResolution) error {
 	db, err := sql.Open("sqlite", sqliteFileURI(path, "mode=rw", "_pragma=foreign_keys(ON)", "_pragma=trusted_schema(OFF)"))
 	if err != nil {
 		return err
@@ -322,6 +348,14 @@ func markRecovery(ctx context.Context, path string, start, end time.Time) error 
 		return err
 	}
 	defer tx.Rollback()
+	// Reconcile old occurrences without synthesizing recovery events or
+	// notifications. The next real trip must be able to open a new incident.
+	for _, b := range resolved {
+		if _, err := tx.ExecContext(ctx, `UPDATE incidents SET state='resolved', resolved_at=?
+			WHERE occurrence_id=? AND state='open'`, FormatTimestamp(b.at), b.id); err != nil {
+			return err
+		}
+	}
 	// This snapshot may predate successful sends. Never let a restart send
 	// the old queue to external recipients without proof that it is unsent.
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_deliveries SET status='unconfirmed',ambiguity_flag=1,
@@ -362,36 +396,85 @@ func maintenanceLedger(root *store.Root) (store.BreakerState, bool) {
 	return ledger, true
 }
 
-// A stale snapshot must not resurrect an explicitly reset breaker. Conversely,
-// evidence of an unexpired trip with neither an active restriction nor a later
-// reset watermark makes recovery unsafe until the operator repairs the ledger.
-func consistentRestrictions(ctx context.Context, db *sql.DB, ledger store.BreakerState) bool {
-	rows, err := db.QueryContext(ctx, `SELECT i.scope_kind, i.scope_name, i.first_seen_at, json_extract(e.context_json,'$.expires_at')
-        FROM incidents i JOIN events e USING(occurrence_id)
-        WHERE i.state='open' AND i.event_type='circuit_breaker' AND e.transition='opened'`)
+type breakerResolution struct {
+	id string
+	at time.Time
+}
+
+// A saved trip must still be covered for its remaining lifetime, or have a
+// demonstrably newer reset. A zero expiration denotes an indefinite trip.
+func reconcileTrip(ledger store.BreakerState, target string, opened, until, now time.Time) (resolved time.Time, ok bool) {
+	if reset := ledger.Baselines[target].ResetAt; !opened.IsZero() && reset.After(opened) && !reset.After(now) {
+		return reset, true
+	}
+	if !until.IsZero() && !now.Before(until) {
+		return until, true
+	}
+	b, active := ledger.Breakers[target]
+	return time.Time{}, active && (b.ExpiresAt.IsZero() || (!until.IsZero() && !b.ExpiresAt.Before(until)))
+}
+
+func coversLedger(ledger, saved store.BreakerState, now time.Time) bool {
+	for target, b := range saved.Breakers {
+		if _, ok := reconcileTrip(ledger, target, b.TriggeredAt, b.ExpiresAt, now); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func checkRestrictions(ctx context.Context, db *sql.DB, ledger store.BreakerState, now time.Time) ([]breakerResolution, bool) {
+	rows, err := db.QueryContext(ctx, `SELECT i.occurrence_id, i.scope_kind, i.scope_name, i.first_seen_at, json_extract(e.context_json,'$.expires_at')
+        FROM incidents i LEFT JOIN events e ON e.occurrence_id=i.occurrence_id AND e.transition='opened'
+        WHERE i.state='open' AND i.event_type='circuit_breaker'`)
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close()
+	var resolved []breakerResolution
+	for rows.Next() {
+		var id, kind, name, first, expiry string
+		if rows.Scan(&id, &kind, &name, &first, &expiry) != nil {
+			return nil, false
+		}
+		until, err := ParseTimestamp(expiry)
+		if err != nil {
+			return nil, false
+		}
+		opened, err := ParseTimestamp(first)
+		if err != nil || opened.IsZero() || !until.After(opened) {
+			return nil, false
+		}
+		at, ok := reconcileTrip(ledger, kind+":"+name, opened, until, now)
+		if !ok {
+			return nil, false
+		}
+		if !at.IsZero() {
+			resolved = append(resolved, breakerResolution{id, at})
+		}
+	}
+	return resolved, rows.Err() == nil
+}
+
+// Readers use separate pinned-FD VFS handles. Compare immutable delivery keys
+// without attaching a pathname or loading the full history into memory.
+func coversDeliveries(ctx context.Context, current, selected *sql.DB) bool {
+	rows, err := current.QueryContext(ctx, `SELECT event_id,channel_instance_id FROM channel_deliveries
+		WHERE ambiguity_flag=1 OR status NOT IN ('failed','dropped')`)
 	if err != nil {
 		return false
 	}
 	defer rows.Close()
-	now := time.Now().UTC()
+	find, err := selected.PrepareContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_deliveries
+		WHERE event_id=? AND channel_instance_id=? AND (ambiguity_flag=1 OR status NOT IN ('failed','dropped')))`)
+	if err != nil {
+		return false
+	}
+	defer find.Close()
 	for rows.Next() {
-		var kind, name, first, expiry string
-		if rows.Scan(&kind, &name, &first, &expiry) != nil {
-			return false
-		}
-		until, err := ParseTimestamp(expiry)
-		if err != nil {
-			return false
-		}
-		if !now.Before(until) {
-			continue
-		}
-		target := kind + ":" + name
-		if b, ok := ledger.Breakers[target]; ok && (b.ExpiresAt.IsZero() || !now.After(b.ExpiresAt)) {
-			continue
-		}
-		opened, err := ParseTimestamp(first)
-		if err != nil || ledger.Baselines[target].ResetAt.Before(opened) {
+		var event, channel string
+		var covered bool
+		if rows.Scan(&event, &channel) != nil || find.QueryRowContext(ctx, event, channel).Scan(&covered) != nil || !covered {
 			return false
 		}
 	}
@@ -407,6 +490,11 @@ func checkLivePresence(root *store.Root) error {
 	if err == nil && st.Size > 0 {
 		return nil
 	}
+	return allowFreshLiveDB(root)
+}
+
+func allowFreshLiveDB(root *store.Root) error {
+	var st unix.Stat_t
 	if err := unix.Fstatat(root.FD(), TelemetryRODBFile, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}

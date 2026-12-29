@@ -218,18 +218,26 @@ func openPinnedImage(ctx context.Context, f *os.File, st unix.Stat_t, allowWAL b
 		}
 	}()
 
-	meta, err := ReadSnapshotMeta(ctx, db)
+	// A future schema can rename any other metadata column. Identify it
+	// before interpreting the v1 layout so recovery never overwrites it.
+	var version int
+	err = db.QueryRowContext(ctx, "SELECT schema_version FROM snapshot_meta WHERE id=1").Scan(&version)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, OfflineStateEmpty, ctxErr
+	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, OfflineStateEmpty, ctxErr
-		}
-		return nil, OfflineStateEmpty, fmt.Errorf("%w: read snapshot_meta: %v", ErrTelemetrySnapshotCorrupt, err)
+		return nil, OfflineStateEmpty, fmt.Errorf("%w: invalid schema version", ErrTelemetrySnapshotCorrupt)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, OfflineStateEmpty, err
+	if version != TelemetrySchemaVersion {
+		return nil, OfflineStateEmpty, fmt.Errorf("%w: %w %d", ErrTelemetrySnapshotCorrupt, errUnsupportedImage, version)
 	}
-	if meta.SchemaVersion != TelemetrySchemaVersion {
-		return nil, OfflineStateEmpty, fmt.Errorf("%w: %w %d", ErrTelemetrySnapshotCorrupt, errUnsupportedImage, meta.SchemaVersion)
+	meta, err := ReadSnapshotMeta(ctx, db)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, OfflineStateEmpty, ctxErr
+	}
+	if err != nil || meta.CommitSeq < 0 {
+		// SQL conversion errors include the original (potentially private) value.
+		return nil, OfflineStateEmpty, fmt.Errorf("%w: invalid snapshot_meta", ErrTelemetrySnapshotCorrupt)
 	}
 
 	// Publication checks the entire image. Opening reads only the schema and metadata pages.
