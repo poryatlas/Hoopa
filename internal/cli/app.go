@@ -33,6 +33,8 @@ type Invocation struct {
 
 	signalContext context.Context
 	doctorHome    string
+	requireReady  bool
+	readyRoute    string
 }
 
 // Command receives the remaining arguments, including any literal -- boundary.

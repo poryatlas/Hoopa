@@ -22,16 +22,17 @@ import (
 )
 
 type applyResult struct {
-	Action             string                 `json:"action"`
-	Starts             int                    `json:"starts"`
-	Reloads            int                    `json:"reloads"`
-	Generation         uint64                 `json:"generation"`
-	SnapshotID         string                 `json:"snapshot_id"`
-	PreviousSnapshotID string                 `json:"previous_snapshot_id"`
-	VerifiedListeners  []verifiedListener     `json:"verified_listeners"`
-	SelectionResults   []selectionResult      `json:"selection_results"`
-	FallbackNotices    []store.FallbackNotice `json:"fallback_notices"`
-	GateReconcileError string                 `json:"gate_reconcile_error,omitempty"`
+	Readiness          map[string]store.RouteReadiness `json:"readiness,omitempty"`
+	Action             string                          `json:"action"`
+	Starts             int                             `json:"starts"`
+	Reloads            int                             `json:"reloads"`
+	Generation         uint64                          `json:"generation"`
+	SnapshotID         string                          `json:"snapshot_id"`
+	PreviousSnapshotID string                          `json:"previous_snapshot_id"`
+	VerifiedListeners  []verifiedListener              `json:"verified_listeners"`
+	SelectionResults   []selectionResult               `json:"selection_results"`
+	FallbackNotices    []store.FallbackNotice          `json:"fallback_notices"`
+	GateReconcileError string                          `json:"gate_reconcile_error,omitempty"`
 
 	record          store.ApplyLastRecord
 	core            coreIdentityView

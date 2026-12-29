@@ -12,6 +12,18 @@
       ],
       "generation": 2,
       "previous_snapshot_id": "",
+      "readiness": {
+        "main": {
+          "authentication": "not_required",
+          "candidates": 2,
+          "dependency": "not_required",
+          "eligible": 2,
+          "listener": "verified",
+          "outbound": "locally_ready",
+          "reason": "local_prerequisites",
+          "state": "ready"
+        }
+      },
       "reloads": 0,
       "selection_results": [
         {

@@ -13,6 +13,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/notify"
 	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/readiness"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"github.com/poryatlas/hoopa/internal/sub"
@@ -180,6 +181,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			result["tailscale"] = tsSummary
 		}
 	}
+	ts, _ := result["tailscale"].(map[string]any)
+	s.routeReadiness(r.Context(), view, consistent, ts)
 	if h := s.notificationHealth(r.Context()); h.State != "unconfigured" || h.Pending+h.Failed > 0 {
 		result["notify"] = h
 	}
@@ -231,6 +234,7 @@ func ReadOfflineStatus(paths store.Paths) (map[string]any, error) {
 		return nil, err
 	}
 	result := statusData(view, inputs)
+	attachReadiness(view, readiness.Evidence{Source: "offline", Pair: "unknown"})
 	if h := notify.OfflineHealth(context.Background(), paths); h.State != "unconfigured" || h.Pending+h.Failed > 0 {
 		result["notify"] = h
 	}

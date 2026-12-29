@@ -179,11 +179,15 @@ func printDoctor(out *bytes.Buffer, r doctor.Report) {
 	if r.Scope == "overview" {
 		fmt.Fprintln(out, "Inspect one route with hoopa doctor --route <name>.")
 	}
+	printNotifyHealth(out, r.Notify)
 	fmt.Fprintf(out, "Routes (%d)\n", len(r.Routes))
 	for _, row := range r.Routes {
 		fmt.Fprintf(out, "%s  %s  port %s\n", row.Name, doctorValue(row.Type), doctorValue(row.Port))
 		check("Availability", row.Availability)
 		check("Ingress", row.Ingress)
+		if row.Readiness != nil {
+			fmt.Fprintln(out, "  ", localReadiness(*row.Readiness))
+		}
 		nodes(row.NodeAvailability)
 		if s := row.Snapshot; s != nil {
 			fmt.Fprintf(out, "  Snapshot %s  generation %d  verified %s\n", s.ID, s.Generation, doctorValue(s.VerifiedAt))

@@ -10,6 +10,8 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/doctor"
 	"github.com/poryatlas/hoopa/internal/meter"
+	"github.com/poryatlas/hoopa/internal/notify"
+	"github.com/poryatlas/hoopa/internal/readiness"
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
@@ -124,6 +126,12 @@ func (r *doctorReader) read(ctx context.Context, paths store.Paths, report *doct
 	)
 	source := "offline_snapshot"
 	if r.client == nil {
+		h := notify.OfflineHealth(ctx, paths)
+		report.Notify = &h
+		for i := range report.Routes {
+			v := readiness.Unknown("offline")
+			report.Routes[i].Readiness = &v
+		}
 		data, err = readOfflineHealth(ctx, paths, meter.HealthQueryOptions{Source: source, DaemonState: "unknown"})
 	} else {
 		source = "live_daemon"
@@ -154,18 +162,20 @@ func (r *doctorReader) read(ctx context.Context, paths store.Paths, report *doct
 }
 
 type doctorStatusRoute struct {
-	Name          string  `json:"name"`
-	Type          string  `json:"type"`
-	Status        string  `json:"status"`
-	Reason        *string `json:"reason"`
-	EmptyRejected *bool   `json:"empty_rejected"`
-	Port          *uint16 `json:"listen_port"`
+	Readiness     *store.RouteReadiness `json:"readiness"`
+	Name          string                `json:"name"`
+	Type          string                `json:"type"`
+	Status        string                `json:"status"`
+	Reason        *string               `json:"reason"`
+	EmptyRejected *bool                 `json:"empty_rejected"`
+	Port          *uint16               `json:"listen_port"`
 }
 
 // Status overlays published types on declarations. Use it to veto stale
 // positive eligibility, never to promote a locally blocked route.
 func doctorStatusDrift(data []byte, report *doctor.Report, generation uint64, snapshotID string) (bool, error) {
 	var status struct {
+		Notify     *notify.Health  `json:"notify"`
 		Generation *uint64         `json:"generation"`
 		Snapshot   json.RawMessage `json:"active_snapshot_id"`
 		Verified   json.RawMessage `json:"verified_at"`
@@ -207,12 +217,14 @@ func doctorStatusDrift(data []byte, report *doctor.Report, generation uint64, sn
 	if report.Scope == "overview" && len(rows) != len(report.Routes) {
 		drift = true
 	}
-	for _, local := range report.Routes {
+	report.Notify = status.Notify
+	for i, local := range report.Routes {
 		live, ok := rows[local.Name]
 		if !ok || local.Type == nil {
 			drift = drift || ok != (local.Type != nil)
 			continue
 		}
+		report.Routes[i].Readiness = live.Readiness
 		if local.Snapshot != nil {
 			at := local.Snapshot.VerifiedAt
 			if (at == nil) != (verified == nil) || at != nil && !at.Equal(*verified) {

@@ -21,6 +21,16 @@
             "::1"
           ],
           "proxy_url": "http://127.0.0.1:10808",
+          "readiness": {
+            "authentication": "not_required",
+            "candidates": 2,
+            "dependency": "not_required",
+            "eligible": 2,
+            "listener": "verified",
+            "outbound": "locally_ready",
+            "reason": "local_prerequisites",
+            "state": "ready"
+          },
           "reason": "",
           "selection_synced": true,
           "status": "available",

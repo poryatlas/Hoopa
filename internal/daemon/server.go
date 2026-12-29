@@ -604,6 +604,10 @@ func (s *Server) runtimeResponse(ctx context.Context, op func(context.Context) (
 			data = result
 			gateReconciled = true
 		}
+		if err == nil && result.SnapshotID != "" {
+			result.Readiness = s.publicationReadiness(ctx, result)
+			data = result
+		}
 	case coreStartResult:
 		if result.gatePublication != nil {
 			s.reconcileGateAfterApply(ctx, result.gatePublication, result.SnapshotID)

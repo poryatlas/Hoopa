@@ -16,30 +16,31 @@ import (
 )
 
 type routeView struct {
-	Name            string   `json:"name"`
-	Type            string   `json:"type"`
-	Description     string   `json:"description"`
-	Status          string   `json:"status"`
-	Reason          string   `json:"reason"`
-	ProxyURL        string   `json:"proxy_url"`
-	NoProxy         []string `json:"no_proxy"`
-	ListenHost      string   `json:"listen_host"`
-	ListenPort      uint16   `json:"listen_port"`
-	EmptyPolicy     string   `json:"empty_policy"`
-	EmptyRejected   bool     `json:"empty_rejected"`
-	BreakerTripped  bool     `json:"breaker_tripped,omitempty"`
-	GroupName       string   `json:"group_name"`
-	AutoGroupName   string   `json:"auto_group_name,omitempty"`
-	Strategy        string   `json:"strategy,omitempty"`
-	RuleMode        string   `json:"rule_mode,omitempty"`
-	DesiredNode     string   `json:"desired_node"`
-	EffectiveNode   string   `json:"effective_node"`
-	LiveNode        *string  `json:"live_node"`
-	ResolvedNode    *string  `json:"resolved_node,omitempty"`
-	ResolvedChain   []string `json:"resolved_chain,omitempty"`
-	ResolvedDelayMS *int     `json:"resolved_delay_ms,omitempty"`
-	SelectionSynced bool     `json:"selection_synced"`
-	FallbackActive  bool     `json:"fallback_active"`
+	Readiness       *store.RouteReadiness `json:"readiness,omitempty"`
+	Name            string                `json:"name"`
+	Type            string                `json:"type"`
+	Description     string                `json:"description"`
+	Status          string                `json:"status"`
+	Reason          string                `json:"reason"`
+	ProxyURL        string                `json:"proxy_url"`
+	NoProxy         []string              `json:"no_proxy"`
+	ListenHost      string                `json:"listen_host"`
+	ListenPort      uint16                `json:"listen_port"`
+	EmptyPolicy     string                `json:"empty_policy"`
+	EmptyRejected   bool                  `json:"empty_rejected"`
+	BreakerTripped  bool                  `json:"breaker_tripped,omitempty"`
+	GroupName       string                `json:"group_name"`
+	AutoGroupName   string                `json:"auto_group_name,omitempty"`
+	Strategy        string                `json:"strategy,omitempty"`
+	RuleMode        string                `json:"rule_mode,omitempty"`
+	DesiredNode     string                `json:"desired_node"`
+	EffectiveNode   string                `json:"effective_node"`
+	LiveNode        *string               `json:"live_node"`
+	ResolvedNode    *string               `json:"resolved_node,omitempty"`
+	ResolvedChain   []string              `json:"resolved_chain,omitempty"`
+	ResolvedDelayMS *int                  `json:"resolved_delay_ms,omitempty"`
+	SelectionSynced bool                  `json:"selection_synced"`
+	FallbackActive  bool                  `json:"fallback_active"`
 }
 
 type groupView struct {
@@ -75,15 +76,16 @@ type nodeView struct {
 }
 
 type routeViews struct {
-	state           store.RuntimeState
-	tx              *store.ApplyTransaction
-	runtime         *core.CoreRuntimeState
-	bundle          store.SnapshotBundle
-	snapshotCorrupt bool
-	routes          []routeView
-	groups          []groupView
-	active          map[string]store.SnapshotRoute
-	activePools     map[string]store.SnapshotPool
+	coreEpoch, selectionEpoch uint64
+	state                     store.RuntimeState
+	tx                        *store.ApplyTransaction
+	runtime                   *core.CoreRuntimeState
+	bundle                    store.SnapshotBundle
+	snapshotCorrupt           bool
+	routes                    []routeView
+	groups                    []groupView
+	active                    map[string]store.SnapshotRoute
+	activePools               map[string]store.SnapshotPool
 }
 
 func (s *Server) views(ctx context.Context, cfg store.Config, declared []route.Route, onlyRoute string) (routeViews, bool, error) {
@@ -106,6 +108,7 @@ func (s *Server) views(ctx context.Context, cfg store.Config, declared []route.R
 		}
 		if idle && !s.unreconciledCoreDrift.Load() && s.coreMutationEpoch.Load() == epoch &&
 			s.selectionEpoch.Load() == selectionEpoch {
+			found.coreEpoch, found.selectionEpoch = epoch, selectionEpoch
 			return found, true, nil
 		}
 	}
@@ -339,11 +342,16 @@ func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	view, _, err := s.views(r.Context(), inputs.config, inputs.routes, "")
+	view, consistent, err := s.views(r.Context(), inputs.config, inputs.routes, "")
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	var ts map[string]any
+	if s.gate != nil {
+		ts = s.gate.StatusSummary(r.Context())
+	}
+	s.routeReadiness(r.Context(), view, consistent, ts)
 	writeSuccess(w, map[string]any{"generation": view.state.Generation, "routes": view.routes})
 }
 
