@@ -112,6 +112,29 @@ func quotaInBothOrders(t *testing.T, run func(t *testing.T, baselineFirst bool))
 	t.Run("tick_after_baseline", func(t *testing.T) { run(t, true) })
 }
 
+func TestV2UnitMeterQuotaSamplingSkew(t *testing.T) {
+	start := meterMonday
+	f := newMeterFixture(t, start)
+	db := f.store.WriterDB()
+	conn := meterConn("quota", start, 0, 0)
+	conn.RegistrationID, conn.SubscriptionName = quotaTestRegistration, quotaTestSubscription
+	f.tick(start, 0, 0, conn)
+	quotaInstall(t, db, start)
+	f.tick(start.Add(time.Second), 0, 0, conn)
+
+	// The connection counter leads the global counter by one read. Once
+	// they converge, only the fresh, provable delta belongs to the quota.
+	conn.Download = 8192
+	f.tick(start.Add(2*time.Second), 0, 0, conn)
+	conn.Download = 32880
+	f.tick(start.Add(3*time.Second), 0, conn.Download, conn)
+	f.tick(start.Add(4*time.Second), 0, conn.Download, conn)
+	quotaAssertLocal(t, db, 0, 24688, true)
+	meterEqual(t, "quota and unattributed bytes conserve the global total", f.rows(`
+		SELECT SUM(proxied_download), SUM(core_unattributed_download),
+		       SUM(proxied_download + core_unattributed_download) FROM meter_ticks`), "[24688,8192,32880]")
+}
+
 func TestV2UnitMeterQuotaBaselineCutOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name              string

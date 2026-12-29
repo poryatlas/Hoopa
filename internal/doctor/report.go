@@ -6,6 +6,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/notify"
+	"github.com/poryatlas/hoopa/internal/store"
 	"github.com/poryatlas/hoopa/internal/tailscale"
 )
 
@@ -25,6 +27,7 @@ type DirectErrorSummary struct {
 }
 
 type Report struct {
+	Notify         *notify.Health              `json:"notify,omitempty"`
 	ObservedAt     time.Time                   `json:"observed_at"`
 	Scope          string                      `json:"scope"`
 	Source         string                      `json:"source"`
@@ -46,6 +49,7 @@ type Check struct {
 	Hint   *string `json:"hint"`
 }
 type RouteReport struct {
+	Readiness        *store.RouteReadiness `json:"readiness,omitempty"`
 	typeConflict     bool
 	Name             string     `json:"name"`
 	Type             *string    `json:"type"`
@@ -184,6 +188,9 @@ func (r *Report) Reduce() Outcome {
 	slices.SortFunc(r.Routes, func(a, b RouteReport) int { return cmp.Compare(a.Name, b.Name) })
 	slices.SortFunc(r.Subscriptions, func(a, b SubscriptionHealth) int { return cmp.Compare(a.Name, b.Name) })
 	var failed, unavailable, inconclusive, warning, positive bool
+	if r.Notify != nil {
+		warning = r.Notify.State == "config_error" || r.Notify.Failed > 0 || r.Notify.Retrying > 0
+	}
 	inconclusive = slices.Contains(r.Advisories, "publication_changed") || slices.Contains(r.Advisories, "timeout")
 	for _, h := range r.Subscriptions {
 		warning = warning || h.Warning()
@@ -198,7 +205,7 @@ func (r *Report) Reduce() Outcome {
 			}
 			slices.SortFunc(s.Subscriptions, func(a, b Subscription) int { return cmp.Compare(a.Name, b.Name) })
 		}
-		warning = warning || row.healthWarning()
+		warning = warning || row.healthWarning() || row.Readiness != nil && (row.Readiness.State == "blocked" || row.Readiness.State == "partial")
 		for _, c := range []Check{row.Availability, row.Ingress} {
 			switch c.Status {
 			case "fail":

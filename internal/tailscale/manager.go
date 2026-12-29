@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/deps/binselect"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/policy"
 	"github.com/poryatlas/hoopa/internal/route"
@@ -535,6 +535,7 @@ func (m *Manager) runnerFor(cfg store.TailscaleConfig, mode, sockPath string) Ru
 	}
 	return Runner{
 		Binary:       cfg.Userspace.EffectiveTailscaleBinary(),
+		Paths:        m.paths,
 		SocketPath:   sockPath,
 		HomeDir:      homeDir,
 		Secrets:      m.authKeySecrets(cfg),
@@ -567,7 +568,21 @@ func removeLease(ctx context.Context, runner Runner, mode string, lease store.Ga
 		}
 		lease.Path = path
 	}
-	return runner.ServeRemove(ctx, lease)
+	if err := runner.ServeRemove(ctx, lease); err != nil {
+		return err
+	}
+	// Serve is persistent. Do not discard host ownership until the exact
+	// mapping has disappeared. A failed read leaves cleanup retryable.
+	if mode == "host" {
+		config, err := runner.ServeStatusJSON(ctx)
+		if err != nil {
+			return err
+		}
+		if _, present, _ := inspectServeLease(config, lease); present {
+			return errors.New("Serve removal could not be confirmed")
+		}
+	}
+	return nil
 }
 
 func hostServeOwnsLease(config *RawServeConfig, lease store.GateLease) (string, bool) {
@@ -1150,6 +1165,8 @@ func (m *Manager) resetUserspaceLeasesLocked(ctx context.Context, runner Runner,
 }
 
 type OpenResult struct {
+	Scope         string    `json:"scope"`
+	Revocation    string    `json:"revocation"`
 	Mode          string    `json:"mode"`
 	ProviderState string    `json:"provider_state"`
 	AuthURL       *string   `json:"auth_url"`
@@ -1428,6 +1445,7 @@ func (m *Manager) Open(ctx context.Context, req OpenRequest) (_ OpenResult, resu
 	view := leaseToView(lease, nodeHost, now, pubRoutes)
 	events = append(events, opened)
 	return OpenResult{
+		Scope: "private_tailnet", Revocation: "daemon_scheduled",
 		Mode:          mode,
 		ProviderState: "running",
 		AuthURL:       nil,
@@ -2513,6 +2531,17 @@ func newApplyReservation(cfg store.TailscaleConfig, manifest store.RuntimeSnapsh
 // The last result tells apply whether it must prevalidate a fallback restart
 // before any Gate mapping can be removed.
 func (m *Manager) ReserveBeforeBind(cfg *store.TailscaleConfig, manifest store.RuntimeSnapshot, daemonListen string, proxyPort uint16, strict bool) (check func(context.Context) error, release func(), mayRevoke bool) {
+	return m.reserveBeforeBind(cfg, manifest, daemonListen, proxyPort, strict, false)
+}
+
+// ReserveRestoreBeforeBind refuses to displace a Gate to recover an older
+// snapshot. Check under gateMu so a concurrent Open cannot race the refusal.
+func (m *Manager) ReserveRestoreBeforeBind(manifest store.RuntimeSnapshot, daemonListen string) (func(context.Context) error, func()) {
+	check, release, _ := m.reserveBeforeBind(nil, manifest, daemonListen, 0, false, true)
+	return check, release
+}
+
+func (m *Manager) reserveBeforeBind(cfg *store.TailscaleConfig, manifest store.RuntimeSnapshot, daemonListen string, proxyPort uint16, strict, preserve bool) (check func(context.Context) error, release func(), mayRevoke bool) {
 	var tsCfg store.TailscaleConfig
 	if cfg != nil {
 		tsCfg = *cfg
@@ -2549,7 +2578,7 @@ func (m *Manager) ReserveBeforeBind(cfg *store.TailscaleConfig, manifest store.R
 		}
 	}
 	return func(ctx context.Context) error {
-		err := m.revokeValidatedBeforeBind(ctx, tsCfg, reservation, strict)
+		err := m.revokeValidatedBeforeBind(ctx, tsCfg, reservation, strict, preserve)
 		if err != nil || manifest.UserspaceSOCKSProxyName() == "" {
 			return err
 		}
@@ -2674,7 +2703,18 @@ func (m *Manager) prepareModeLocked(ctx context.Context, cfg store.TailscaleConf
 
 // ReconcileAfterApply uses only the configuration captured by the committed apply.
 func (m *Manager) ReconcileAfterApply(ctx context.Context, publication *ApplyPublication) error {
-	return m.reconcileApply(ctx, nil, publication)
+	if err := m.reconcileApply(ctx, nil, publication); err != nil {
+		return err
+	}
+	// Reconciliation pauses forwarding and discards the previous policy.
+	// Refresh through the same bounded probe as maintenance before reporting
+	// readiness. A failed or superseded probe still cannot permit forwarding.
+	if publication != nil && publication.UsesUserspaceOutbound() && publication == m.committedApply.Load() && publication == m.verifiedApply.Load() {
+		if guard := m.publishedGuard.Load(); guard != nil {
+			guard.refresh(ctx)
+		}
+	}
+	return nil
 }
 
 // ReconcileDesired reconciles a standalone manager without an apply transaction.
@@ -2802,20 +2842,23 @@ func (m *Manager) RevokeReservedBeforeBind(ctx context.Context, _ bool) error {
 	return err
 }
 
-func (m *Manager) revokeValidatedBeforeBind(ctx context.Context, cfg store.TailscaleConfig, apply *applyModeReservation, strict bool) error {
+func (m *Manager) revokeValidatedBeforeBind(ctx context.Context, cfg store.TailscaleConfig, apply *applyModeReservation, strict, preserve bool) error {
 	if err := m.gateMu.lockContext(ctx); err != nil {
 		return err
 	}
 	var events []GateEvent
 	defer func() { m.unlockWithGateEvents(ctx, false, events...) }()
 	ownershipErr := m.loadOwnershipLocked()
-	if strict && ownershipErr != nil {
+	if (strict || preserve) && ownershipErr != nil {
 		return ownershipErr
 	}
 	if apply.mode != "" {
 		if err := m.ValidateApplyModeChange(cfg); err != nil {
 			return err
 		}
+	}
+	if preserve {
+		return m.validateApplyEndpoints(apply, true)
 	}
 	if err := m.validateApplyEndpoints(apply, ownershipErr != nil); err != nil {
 		return err
@@ -3512,6 +3555,9 @@ func (m *Manager) Status(ctx context.Context, withNetcheck bool, timeout time.Du
 		report.markOwnershipUnavailable()
 		return report, nil
 	}
+	if overdue(current, m.now()) > 0 {
+		report.Advisories = appendUniqueAdvisory(report.Advisories, "gate_cleanup_overdue")
+	}
 	if GateCleanupPending(*current) {
 		report.Advisories = appendUniqueAdvisory(report.Advisories, "gate_cleanup_failed")
 	}
@@ -3612,6 +3658,10 @@ func (m *Manager) StatusSummary(ctx context.Context) map[string]any {
 		"outbound_active": outbound, "active_gate_leases": leaseCount, "earliest_gate_expiry": earliest,
 	}
 	var advisories []string
+	if n := overdue(st, now); n > 0 {
+		report["overdue_gate_leases"] = n
+		advisories = append(advisories, "gate_cleanup_overdue")
+	}
 	if cleanupPending {
 		advisories = append(advisories, "gate_cleanup_failed")
 	}
@@ -4082,15 +4132,16 @@ func (m *Manager) startUserspaceLocked(ctx context.Context, snap configSnapshot,
 			}
 		}
 	}
-	resolved, err := m.runnerFor(cfg, st.Mode, st.SocketPath).binaryPath()
-	if err != nil {
-		return err
+	st.TailscaleBinary, st.TailscaledBinary, err = binselect.LaunchPair(m.paths, cfg)
+	if errors.Is(err, fs.ErrPermission) {
+		return userspacePermissionError()
 	}
-	st.TailscaleBinary = resolved
-	st.TailscaledBinary, err = exec.LookPath(cfg.Userspace.EffectiveTailscaledBinary())
 	if err != nil {
-		return store.ControlError("tailscale_binary_missing", "official tailscaled binary not found", nil)
+		return store.ControlError("tailscale_binary_missing", "official tailscale and tailscaled executables required; run hoopa deps check --scenario gate", nil)
 	}
+	// Keep this launch on the same pair even if the user changes versions.
+	launchConfig := cfg
+	launchConfig.Userspace.TailscaledBinary = st.TailscaledBinary
 
 	m.closeGuardLocked()
 	m.activeLoginID, m.cancelLoginID = "", ""
@@ -4116,7 +4167,7 @@ func (m *Manager) startUserspaceLocked(ctx context.Context, snap configSnapshot,
 		reserved = append(reserved, leaseTargetPort(*m.opening))
 	}
 	m.gateMu.Unlock()
-	proc, err := StartUserspaceTailscaled(ctx, m.paths, m.state, cfg, cpURL, secrets, reserved...)
+	proc, err := StartUserspaceTailscaled(ctx, m.paths, m.state, launchConfig, cpURL, secrets, reserved...)
 	m.gateMu.Lock()
 	if previous != nil {
 		// Expiry may have updated the evidence while the CLI was unlocked.

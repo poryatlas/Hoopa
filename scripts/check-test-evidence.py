@@ -57,6 +57,7 @@ TIER1 = (
     ("internal/platform", "TestV2UnitPlatformProc*"),
     ("internal/sub", "TestV2UnitSub*"),
     ("internal/meter", "TestV2UnitMeter*"),
+    ("internal/meter", "TestV2UnitMeterQuotaSamplingSkew"),
     ("internal/health", "TestV2UnitHealth*"),
     ("internal/notify", "TestV2UnitNotify*"),
     ("internal/daemon", "TestV2ContractRegression*"),
@@ -154,6 +155,62 @@ TIER1 = (
     ("internal/daemon", "TestV4GateApplyDetectsRouteDeletionBeforeWAL"),
     ("internal/daemon", "TestV4GatePinnedRestartRequiresCommittedOutbound"),
     ("internal/daemon", "TestV4GateVerifiesFiftyPublishedListeners"),
+    # Linux SSH migration. Keep each independent failure path visible.
+    ("internal/cli", "TestDepsCLI"),
+    ("internal/daemon", "TestDepsCheckHandler"),
+    ("internal/deps", "TestDepsOfflineScenarios"),
+    ("internal/deps", "TestDepsReadOnlyPrecedence"),
+    ("internal/deps", "TestDepsDryRunRefusalAndConcurrency"),
+    ("internal/deps", "TestDepsBoundedStageAndInterruption"),
+    ("internal/deps", "TestDepsPinnedCatalog"),
+    ("internal/deps", "TestDepsUnsafeDirectoriesAndArchives"),
+    ("internal/deps", "TestDepsStrictSelection"),
+    ("internal/deps", "TestDepsCheckReadsPairOnce"),
+    ("internal/cli", "TestSSHSetupAndConfig"),
+    ("internal/cli", "TestSSHSetupShellGuards"),
+    ("internal/cli", "TestSSHUserUnit"),
+    ("internal/cli", "TestSSHUserDirectories"),
+    ("internal/cli", "TestSSHHelpAndSupportPrivacy"),
+    ("internal/readiness", "TestSSHLocalEvidence"),
+    ("internal/readiness", "TestSSHCompiledRuleTargets"),
+    ("internal/daemon", "TestSSHReadinessAfterPublication/tailscale_binary_missing"),
+    ("internal/daemon", "TestSSHReadinessAfterPublication/needs_login"),
+    ("internal/daemon", "TestRuntimeHistoryBoundedAndDistinct"),
+    ("internal/daemon", "TestRestoreRetainsBreakers"),
+    ("internal/daemon", "TestHistoryRestoreCannotReviveExpiredHostGate"),
+    ("internal/daemon", "TestHistoryRestoreFailureKeepsThePriorLKG"),
+    ("internal/daemon", "TestHistoryAndStartupSchema"),
+    ("internal/tailscale", "TestRebindRestoredOutboundRequiresVerifiedEquivalent"),
+    ("internal/daemon", "TestSSHGateAuditAndReap"),
+    ("internal/daemon", "TestNotifyReplayControlAndStatus"),
+    ("internal/notify", "TestReplayOpenHealthDedupAndRepair"),
+    ("internal/notify", "TestReplayOpenConcurrentQueueLimit"),
+    ("internal/notify", "TestReplayOpenRechecksExpiryAfterWriterWait"),
+    ("internal/notify", "TestReplayAfterBreakerResetAndRestore"),
+    ("internal/cli", "TestTelemetryMaintenanceCLI"),
+    ("internal/cli", "TestSSHDoctorStrictOffline"),
+    ("internal/cli", "TestSSHSetupCancelBlockedInput"),
+    ("internal/cli", "TestSSHDiagnosticsInvalidHome"),
+    ("internal/cli", "TestSSHManualRemovesEmptyStartup"),
+    ("internal/cli", "TestSSHUserFileGuards"),
+    ("internal/daemon", "TestStartupClassifiesLiveTelemetryCorruption"),
+    ("internal/daemon", "TestColdRestoreLaunchLimit"),
+    ("internal/daemon", "TestAutomaticRollbackHonorsNewBreaker"),
+    ("internal/daemon", "TestHistoryFailureDoesNotReviveRetiredSubscription"),
+    ("internal/daemon", "TestHistoryRestoreRechecksBreakers"),
+    ("internal/daemon", "TestHistoryRestorePreservesLiteralGate"),
+    ("internal/daemon", "TestSSHReadinessSelectorChain"),
+    ("internal/daemon", "TestSSHReadinessAfterLostSelectorReply"),
+    ("internal/daemon", "TestSSHReadinessPrivateBridge"),
+    ("internal/meter", "TestOfflineMaintenanceRestore"),
+    ("internal/meter", "TestOfflineMaintenanceOwnershipAndSidecars"),
+    ("internal/meter", "TestMaintenanceRejectsUnaccountedBreaker"),
+    ("internal/meter", "TestMaintenancePreservesRecoverySourceOnEmptyWAL"),
+    ("internal/meter", "TestMaintenanceProtectsFutureLiveSchema"),
+    ("internal/meter", "TestMaintenancePublicationTime"),
+    ("internal/meter", "TestMaintenanceMetadataErrorRedacted"),
+    ("internal/meter", "TestMaintenanceBackupChecksAllBreakerEvidence"),
+    ("internal/meter", "TestMaintenanceBackupProtectsNewerDeliveryEvidence"),
 )
 
 TIER2 = (
@@ -161,6 +218,7 @@ TIER2 = (
     ("internal/cli", "TestTier2ApplyDryRunMihomo*"),
     ("internal/daemon", "TestUS1*"),
     ("internal/daemon", "TestUS2*"),
+    ("internal/daemon", "TestUS2IdempotentApplyAndVerifiedRollback/12_history_and_startup"),
     ("internal/sub", "TestUS4SubRefreshActiveStream"),
     ("internal/daemon", "TestUS5*"),
     ("internal/daemon", "TestUS5DailyOperationsAndCancelableDelay/default_route_operations"),
@@ -209,6 +267,27 @@ def report_error(message):
         print(f"ERROR: {message}", file=sys.stderr)
 
 
+# Test output may contain private paths, response bodies and credentials. Only
+# retain the source prefix of Go testing diagnostics from a local test file.
+TEST_LOCATION = re.compile(r"^[ \t]+([A-Za-z0-9_]{1,200}_test\.go):([1-9][0-9]{0,6}):")
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def diagnostic_location(package, output):
+    if not isinstance(package, str) or not isinstance(output, str):
+        return None
+    match = TEST_LOCATION.match(output)
+    if not match or not package.startswith(MODULE + "/"):
+        return None
+    relative = package[len(MODULE) + 1:]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", relative):
+        return None
+    name, line = match.groups()
+    if (ROOT / relative / name).is_file():
+        return f"{name}:{line}"
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     operation = parser.add_mutually_exclusive_group(required=True)
@@ -241,6 +320,7 @@ def main():
     skips = Counter()
     package_failures = []
     all_failures = []
+    locations = {}
     all_skips = []
     unexpected_tier2 = []
     invalid_lines = 0
@@ -261,7 +341,6 @@ def main():
             try:
                 raw = raw_bytes.decode("utf-8").strip()
             except UnicodeDecodeError:
-                print(raw_bytes.decode("utf-8", errors="replace").strip(), file=sys.stderr)
                 invalid_lines += 1
                 continue
             if not raw:
@@ -271,33 +350,41 @@ def main():
             except json.JSONDecodeError:
                 event = None
             if not isinstance(event, dict):
-                print(raw, file=sys.stderr)
                 invalid_lines += 1
                 continue
 
             action = event.get("Action")
             if not isinstance(action, str) or action not in VALID_ACTIONS:
-                print(raw, file=sys.stderr)
                 invalid_lines += 1
                 continue
             if action == "build-fail":
                 import_path = event.get("ImportPath") or event.get("Package") or "<build>"
                 package_failures.append(str(import_path))
                 continue
+            if action == "output":
+                package, test = event.get("Package"), event.get("Test")
+                location = diagnostic_location(package, event.get("Output"))
+                if location and isinstance(test, str) and test:
+                    recent = locations.setdefault((package, test), [])
+                    if location not in recent:
+                        recent.append(location)
+                        del recent[:-5]
+                continue
             if action not in ("pass", "fail", "skip"):
                 continue
             package = event.get("Package")
             test = event.get("Test", "")
             if not isinstance(package, str) or not isinstance(test, str):
-                print(raw, file=sys.stderr)
                 invalid_lines += 1
                 continue
             if not test:
                 if action == "fail":
                     package_failures.append(package)
                 continue
+            recent = locations.pop((package, test), [])
             if action == "fail":
-                all_failures.append(f"{package}:{test}")
+                suffix = " (diagnostics at " + ", ".join(recent) + ")" if recent else ""
+                all_failures.append(f"{package}:{test}{suffix}")
                 continue
             if action == "skip":
                 all_skips.append(f"{package}:{test}")

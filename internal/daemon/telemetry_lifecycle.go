@@ -28,6 +28,9 @@ func (s *Server) startTelemetry(ctx context.Context) error {
 		return nil
 	}
 	ms, err := meter.Open(ctx, s.state)
+	if errors.Is(err, meter.ErrTelemetrySnapshotCorrupt) {
+		return store.ControlError("telemetry_live_corrupt", "Live telemetry.db is corrupt. Keep the daemon stopped, run hoopa telemetry check and hoopa telemetry backup, then preview hoopa telemetry restore.", map[string]any{"database": meter.TelemetryDBFile})
+	}
 	if err != nil {
 		return err
 	}

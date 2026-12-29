@@ -64,7 +64,7 @@ Portless **Named Outbound Pools** (`config/pools.yaml`) complement routes as int
 A symmetric, strictly optional control-plane abstraction for **time-bounded inbound access** to loopback services on headless workstations:
 - Managed by Hoopa's user daemon using official unmodified `tailscaled` and `tailscale serve` in either `mode: userspace` (isolated `0700` state directory and private Unix socket, optionally sharing one identity with outbound) or `mode: host` (non-destructive per-mapping leases on system `tailscaled` via `--operator`).
 - A single node serves multiple declared ports and paths with private Tailnet access to local loopback targets (`127.0.0.1` / `[::1]`) or Hoopa routes. Hoopa never enables or supports public Funnel and rejects host ports with Funnel enabled.
-- Gate leases have a mandatory TTL. Graceful shutdown (`hoopa daemon stop`, `SIGTERM`, or `SIGINT`) revokes all Gate mappings immediately. After a crash such as `SIGKILL`, daemon startup immediately cleans up expired leases and resumes TTL timers for unexpired leases. Closing the last Gate on a shared userspace outbound node resets Serve and keeps the managed `tailscaled` running for outbound traffic.
+- Gate leases require a TTL. Graceful shutdown attempts immediate removal. Background Serve may stay accessible beyond expiry during a Hoopa outage. Restart retries overdue and interrupted removals and resumes timers for unexpired leases. Unconfirmed cleanup remains visible. Closing the last Gate on a shared node preserves authorized userspace outbound traffic.
 
 ---
 
@@ -146,6 +146,15 @@ Hoopa strictly separates three distinct signals so users can diagnose issues imm
   - **Async, deduplicated delivery**: coalesce repeated failures, include affected scope plus a suggested `doctor` command, and emit a follow-up **recovery notification** when healthy again.
   - **Channels**: Terminal/Log, **DingTalk Webhook**, Generic Webhook (Feishu / Slack / Telegram / custom receivers), and optional local desktop notifications.
   - **Key Events**: Subscription refresh failure, automatic config rollback, expiry/quota warning, route/pool/subscription outage, opt-in traffic guardrail alerts & Fail-Closed circuit-breaker notices (local monthly budget, rolling burst, large connection, breaker trip/reset/expiry), and Tailscale Gate lifecycle notices (opened / expiring / closed).
+
+### 4.7 Linux SSH onboarding and migration
+
+- **Installation.** Support Linux amd64 and arm64 without root. Compare CLI and daemon tools with running versions. Verify and install official, unmodified binaries only on request. Prefer explicit paths, then private selections, then PATH. External-only and Gate-only workflows can omit Mihomo. Keep the existing GeoData commands.
+- **Evidence.** Report publication, listener ownership, dependencies, authentication and local outbound eligibility separately. Preserve differences among mixed pool members. Unknowns fail strict checks. Remote reachability needs separate verification. Diagnostics are previewed locally.
+- **User control.** Preview initialization and validated scalar edits. Obtain separate choices for shell integration, downloads and a user unit. Use a predictable workspace and PATH. Never elevate privileges, change linger or manage system services.
+- **Recovery.** Keep failure recovery against the last known good snapshot. Separately retain up to ten previously verified versions for runtime diff and undo. Cold restoration requires opt-in and respects intentional stops. Reject expired Gate reuse, subscription identity changes and breaker bypass. Report delivery health independently and preview replay before explicit enqueue. Require exclusive offline telemetry recovery, preserving old files, breaker restrictions and gap records.
+
+See [migration and acceptance](LINUX-SSH.md), [recovery](RECOVERY.md) and the [CLI and API addendum](../specs/005-linux-ssh-readiness/contracts/linux-ssh.md).
 
 ---
 

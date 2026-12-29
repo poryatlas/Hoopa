@@ -259,3 +259,23 @@ func readGateSecret(path string) string {
 	}
 	return strings.TrimSpace(string(bytes))
 }
+
+func (s *Server) handleGateAudit(w http.ResponseWriter, r *http.Request) {
+	s.gateHandler(w, r, func(ctx context.Context) (any, error) {
+		if s.gate == nil {
+			return nil, store.ControlError("tailscale_disabled", "Gate manager is not initialized", nil)
+		}
+		if r.URL.RawQuery != "" {
+			return nil, store.ControlError("invalid_request", "Gate audits do not accept query parameters", nil)
+		}
+		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		if r.Method == http.MethodPost {
+			if err := readRequest(r, &struct{}{}); err != nil {
+				return nil, err
+			}
+			return s.gate.Reap(ctx)
+		}
+		return s.gate.Audit(ctx)
+	})
+}

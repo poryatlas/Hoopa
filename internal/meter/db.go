@@ -51,6 +51,11 @@ func Open(ctx context.Context, stateRoot *store.Root) (*Store, error) {
 	if stateRoot == nil {
 		return nil, errors.New("telemetry store requires a state root")
 	}
+	// A published image proves this home was initialized. Do not replace
+	// the last recovery source with a fresh empty schema after a lost live DB.
+	if err := checkLivePresence(stateRoot); err != nil {
+		return nil, err
+	}
 	dbPath := filepath.Join(stateRoot.Path(), TelemetryDBFile)
 	if err := ensurePrivateDBFile(stateRoot, TelemetryDBFile); err != nil {
 		return nil, err
@@ -70,7 +75,7 @@ func Open(ctx context.Context, stateRoot *store.Root) (*Store, error) {
 	writerDB.SetMaxOpenConns(1)
 	writerDB.SetMaxIdleConns(1)
 
-	changed, err := initLiveDB(ctx, writerDB)
+	changed, err := initLiveDB(ctx, writerDB, stateRoot)
 	if err != nil {
 		_ = writerDB.Close()
 		return nil, err
@@ -154,7 +159,7 @@ func sqliteFileURI(absPath string, params ...string) string {
 }
 
 // initLiveDB returns whether startup initialized or repaired telemetry rows.
-func initLiveDB(ctx context.Context, db *sql.DB) (bool, error) {
+func initLiveDB(ctx context.Context, db *sql.DB, root *store.Root) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		// The driver's connection pragmas can detect corruption before BEGIN.
@@ -176,14 +181,23 @@ func initLiveDB(ctx context.Context, db *sql.DB) (bool, error) {
 	`).Scan(&tableCount); err != nil {
 		return false, fmt.Errorf("%w: read live telemetry schema: %w", ErrTelemetrySnapshotCorrupt, err)
 	}
-	if tableCount > 0 {
+	if tableCount == 0 {
+		// A WAL header can survive an interrupted initialization. A published
+		// snapshot distinguishes this from a genuinely new workspace.
+		if err := allowFreshLiveDB(root); err != nil {
+			return false, err
+		}
+	} else {
 		var version int
-		var commitSeq int64
-		if err := tx.QueryRowContext(ctx, `SELECT schema_version, commit_seq FROM snapshot_meta WHERE id = 1`).Scan(&version, &commitSeq); err != nil {
-			return false, fmt.Errorf("%w: read live snapshot_meta: %w", ErrTelemetrySnapshotCorrupt, err)
+		if err := tx.QueryRowContext(ctx, `SELECT schema_version FROM snapshot_meta WHERE id = 1`).Scan(&version); err != nil {
+			return false, fmt.Errorf("%w: read live schema version", ErrTelemetrySnapshotCorrupt)
 		}
 		if version != TelemetrySchemaVersion {
 			return false, fmt.Errorf("unsupported telemetry schema_version %d (want %d)", version, TelemetrySchemaVersion)
+		}
+		var commitSeq int64
+		if err := tx.QueryRowContext(ctx, `SELECT commit_seq FROM snapshot_meta WHERE id = 1`).Scan(&commitSeq); err != nil || commitSeq < 0 {
+			return false, fmt.Errorf("%w: invalid live commit sequence", ErrTelemetrySnapshotCorrupt)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, schemaDDL); err != nil {

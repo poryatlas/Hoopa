@@ -11,7 +11,9 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/daemon"
 	"github.com/poryatlas/hoopa/internal/doctor"
+	"github.com/poryatlas/hoopa/internal/notify"
 	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/store"
 	"golang.org/x/sys/unix"
 )
 
@@ -99,13 +101,14 @@ func (a App) daemonCommand(inv Invocation, args []string) error {
 	return printControlResult(inv, data, "Daemon stopped")
 }
 
-const statusUsage = "hoopa status [--offline]"
+const statusUsage = "hoopa status [--offline] [--require-ready [--route <name>]]"
 
 type statusTailscaleSummary struct {
 	Mode                    string        `json:"mode"`
 	ProviderState           string        `json:"provider_state"`
 	OutboundActive          bool          `json:"outbound_active"`
 	ActiveGateLeases        *int          `json:"active_gate_leases"`
+	OverdueGateLeases       int           `json:"overdue_gate_leases,omitempty"`
 	CleanupFailedGateLeases int           `json:"cleanup_failed_gate_leases,omitempty"`
 	EarliestGateExpiry      *time.Time    `json:"earliest_gate_expiry"`
 	Advisories              []string      `json:"advisories,omitempty"`
@@ -115,9 +118,12 @@ type statusTailscaleSummary struct {
 func (a App) statusCommand(inv Invocation, args []string) error {
 	flags := commandFlags("status")
 	offline := flags.Bool("offline", false, "read disk status")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	strict := flags.Bool("require-ready", false, "return 6 for unmet or unknown local prerequisites")
+	only := flags.String("route", "", "limit the postcondition to this route")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || flagPresent(flags, "route") && (!*strict || store.ValidateRouteName(*only) != nil) {
 		return commandUsage("Invalid status arguments", statusUsage)
 	}
+	inv.requireReady, inv.readyRoute = *strict, *only
 	if *offline {
 		data, err := daemon.ReadOfflineStatus(inv.Paths)
 		if err != nil {
@@ -133,17 +139,19 @@ func (a App) statusCommand(inv Invocation, args []string) error {
 				ActiveGateLeases: doctor.ActiveGateLeaseCount(report), EarliestGateExpiry: report.EarliestGateExpiry,
 				CleanupFailedGateLeases: report.CleanupFailedGateLeases,
 			}
+			for _, lease := range report.Leases {
+				if !lease.ExpiresAt.After(time.Now()) {
+					ts.OverdueGateLeases++
+				}
+			}
 			if ts.ActiveGateLeases == nil {
 				ts.Advisories = []string{doctor.GateStateUnavailable}
 			}
 			ts.GateCleanup = doctor.GateCleanupCheck(report.Advisories, report.Leases)
 			if ts.GateCleanup != nil {
-				ts.Advisories = append(ts.Advisories, doctor.GateCleanupFailed)
+				ts.Advisories = append(ts.Advisories, ts.GateCleanup.Reason)
 			}
 			data["tailscale"] = ts
-		}
-		if inv.JSON {
-			return WriteSuccess(inv.Stdout, data)
 		}
 		raw, err := json.Marshal(data)
 		if err != nil {
@@ -168,8 +176,13 @@ func (a App) onlineStatus(inv Invocation, client *controlClient, daemonOnly bool
 	return printStatus(inv, data, daemonOnly)
 }
 
-func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) error {
+func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) (retErr error) {
 	var summary struct {
+		Notify  *notify.Health `json:"notify"`
+		Startup *struct {
+			Result, Reason string
+			Attempts       int
+		} `json:"startup"`
 		Daemon struct {
 			State      string `json:"state"`
 			PID        int    `json:"pid"`
@@ -182,8 +195,9 @@ func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) error {
 		Generation       uint64 `json:"generation"`
 		ActiveSnapshotID string `json:"active_snapshot_id"`
 		Routes           []struct {
-			Name   string `json:"name"`
-			Status string `json:"status"`
+			Name      string                `json:"name"`
+			Status    string                `json:"status"`
+			Readiness *store.RouteReadiness `json:"readiness"`
 		} `json:"routes"`
 		Subscriptions []struct {
 			Name          string `json:"name"`
@@ -195,6 +209,22 @@ func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) error {
 	}
 	if err := json.Unmarshal(data, &summary); err != nil {
 		return err
+	}
+	if inv.requireReady {
+		defer func() {
+			if retErr != nil {
+				return
+			}
+			rows := map[string]store.RouteReadiness{}
+			for _, r := range summary.Routes {
+				v := store.RouteReadiness{}
+				if r.Readiness != nil && r.Status == "available" {
+					v = *r.Readiness
+				}
+				rows[r.Name] = v
+			}
+			retErr = requireReady(rows, inv.readyRoute)
+		}()
 	}
 	var cleanup *doctor.Check
 	if ts := summary.Tailscale; ts != nil {
@@ -227,6 +257,10 @@ func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) error {
 		}
 		fmt.Fprintf(&out, "Core %s\nGeneration %d\nActive snapshot %s\n",
 			summary.Core.State, summary.Generation, summary.ActiveSnapshotID)
+		printNotifyHealth(&out, summary.Notify)
+		if startup := summary.Startup; startup != nil {
+			fmt.Fprintf(&out, "Core startup %s %s (attempts=%d)\n", startup.Result, startup.Reason, startup.Attempts)
+		}
 		counts := make(map[string]int)
 		for _, r := range summary.Routes {
 			counts[r.Status]++
@@ -234,7 +268,11 @@ func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) error {
 		fmt.Fprintf(&out, "Routes %d (%d available, %d unavailable, %d unpublished)\n",
 			len(summary.Routes), counts["available"], counts["unavailable"], counts["unpublished"])
 		for _, r := range summary.Routes {
-			fmt.Fprintf(&out, "  %s (%s)\n", r.Name, r.Status)
+			fmt.Fprintf(&out, "  %s (%s)", r.Name, r.Status)
+			if r.Readiness != nil {
+				fmt.Fprint(&out, " ", localReadiness(*r.Readiness))
+			}
+			fmt.Fprintln(&out)
 		}
 		fmt.Fprintf(&out, "Subscriptions %d\n", len(summary.Subscriptions))
 		for _, sub := range summary.Subscriptions {
@@ -252,6 +290,9 @@ func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) error {
 		} else if !daemonOnly || cleanup != nil {
 			fmt.Fprintf(&out, "Tailscale %s (%s, outbound=%v, active_gates=%d",
 				ts.Mode, ts.ProviderState, ts.OutboundActive, *ts.ActiveGateLeases)
+			if ts.OverdueGateLeases > 0 {
+				fmt.Fprintf(&out, ", overdue_gates=%d", ts.OverdueGateLeases)
+			}
 			if ts.CleanupFailedGateLeases > 0 {
 				fmt.Fprintf(&out, ", cleanup_failed_gates=%d", ts.CleanupFailedGateLeases)
 			}

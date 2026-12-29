@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/buildinfo"
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/meter"
 	"github.com/poryatlas/hoopa/internal/notify"
@@ -58,12 +59,13 @@ type Options struct {
 }
 
 type Server struct {
-	paths      store.Paths
-	opts       Options
-	daemonLock *store.DaemonLock
-	state      *store.Root
-	discovery  store.DaemonDiscovery
-	shutdown   shutdownCoord
+	startupReport *startupReport
+	paths         store.Paths
+	opts          Options
+	daemonLock    *store.DaemonLock
+	state         *store.Root
+	discovery     store.DaemonDiscovery
+	shutdown      shutdownCoord
 
 	// Lock order: daemon flock, runtimeMu, config flock, probeBudgetMu.
 	runtimeMu           sync.Mutex
@@ -129,7 +131,7 @@ type Server struct {
 
 	gate                 *tailscale.Manager
 	gateEvents           gateEventQueue
-	coreSOCKSFingerprint string // guarded by runtimeMu
+	coreSOCKSFingerprint atomic.Pointer[string] // sampled by read-only route views
 }
 
 type shutdownCoord struct {
@@ -278,6 +280,7 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, s.stopTelemetry()) }()
+	s.restoreCoreOnStartup(ctx)
 	s.startGateEventReplay()
 	if err := runtime.WriteJSONAtomic(store.DaemonDiscoveryFile, s.discovery); err != nil {
 		return errors.Join(err, s.removeDiscovery(runtime))
@@ -409,6 +412,8 @@ func (s *Server) removeDiscovery(runtime *store.Root) error {
 func (s *Server) handler() http.Handler {
 	api := http.NewServeMux()
 	api.HandleFunc("GET /v1/status", s.handleStatus)
+	api.HandleFunc("GET /v1/version", func(w http.ResponseWriter, r *http.Request) { writeSuccess(w, buildinfo.Current()) })
+	api.HandleFunc("GET /v1/deps/check", s.handleDepsCheck)
 	api.HandleFunc("/v1/usage", v2GetHandler(s.handleUsage))
 	api.HandleFunc("/v1/quota", v2GetHandler(s.handleQuota))
 	api.HandleFunc("/v1/health", v2GetHandler(s.handleHealth))
@@ -417,10 +422,13 @@ func (s *Server) handler() http.Handler {
 	api.HandleFunc("/v1/events/{event_id}", v2GetHandler(s.handleEvent))
 	api.HandleFunc("/v1/notify/channels", v2GetHandler(s.handleNotifyChannels))
 	api.HandleFunc("/v1/notify/test", s.handleNotifyTest)
+	api.HandleFunc("/v1/notify/replay", s.handleNotifyReplay)
 	api.HandleFunc("POST /v1/daemon/stop", s.handleStopDaemon)
 	api.HandleFunc("POST /v1/apply", s.handleApply)
 	api.HandleFunc("GET /v1/apply/last", s.handleApplyLast)
 	api.HandleFunc("POST /v1/rollback", s.handleRollback)
+	api.HandleFunc("GET /v1/history", s.handleHistory)
+	api.HandleFunc("POST /v1/history/restore", s.handleRestoreHistory)
 	api.HandleFunc("GET /v1/routes", s.handleRoutes)
 	api.HandleFunc("GET /v1/groups", s.handleGroups)
 	api.HandleFunc("GET /v1/groups/{route}/nodes", s.handleNodes)
@@ -437,6 +445,8 @@ func (s *Server) handler() http.Handler {
 	api.HandleFunc("GET /v1/breakers", s.handleBreakers)
 	api.HandleFunc("POST /v1/breakers/{target}/reset", s.handleBreakerReset)
 	api.HandleFunc("/v1/gate/status", v2GetHandler(s.handleGateStatus))
+	api.HandleFunc("GET /v1/gate/audit", s.handleGateAudit)
+	api.HandleFunc("POST /v1/gate/reap", s.handleGateAudit)
 	api.HandleFunc("POST /v1/gate/open", s.handleGateOpen)
 	api.HandleFunc("POST /v1/gate/extend", s.handleGateExtend)
 	api.HandleFunc("POST /v1/gate/close", s.handleGateClose)
@@ -595,6 +605,10 @@ func (s *Server) runtimeResponse(ctx context.Context, op func(context.Context) (
 			result.GateReconcileError = s.reconcileGateAfterApply(ctx, result.gatePublication, result.SnapshotID)
 			data = result
 			gateReconciled = true
+		}
+		if err == nil && result.SnapshotID != "" {
+			result.Readiness = s.publicationReadiness(ctx, result)
+			data = result
 		}
 	case coreStartResult:
 		if result.gatePublication != nil {

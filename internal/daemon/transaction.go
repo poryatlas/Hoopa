@@ -22,16 +22,17 @@ import (
 )
 
 type applyResult struct {
-	Action             string                 `json:"action"`
-	Starts             int                    `json:"starts"`
-	Reloads            int                    `json:"reloads"`
-	Generation         uint64                 `json:"generation"`
-	SnapshotID         string                 `json:"snapshot_id"`
-	PreviousSnapshotID string                 `json:"previous_snapshot_id"`
-	VerifiedListeners  []verifiedListener     `json:"verified_listeners"`
-	SelectionResults   []selectionResult      `json:"selection_results"`
-	FallbackNotices    []store.FallbackNotice `json:"fallback_notices"`
-	GateReconcileError string                 `json:"gate_reconcile_error,omitempty"`
+	Readiness          map[string]store.RouteReadiness `json:"readiness,omitempty"`
+	Action             string                          `json:"action"`
+	Starts             int                             `json:"starts"`
+	Reloads            int                             `json:"reloads"`
+	Generation         uint64                          `json:"generation"`
+	SnapshotID         string                          `json:"snapshot_id"`
+	PreviousSnapshotID string                          `json:"previous_snapshot_id"`
+	VerifiedListeners  []verifiedListener              `json:"verified_listeners"`
+	SelectionResults   []selectionResult               `json:"selection_results"`
+	FallbackNotices    []store.FallbackNotice          `json:"fallback_notices"`
+	GateReconcileError string                          `json:"gate_reconcile_error,omitempty"`
 
 	record          store.ApplyLastRecord
 	core            coreIdentityView
@@ -612,6 +613,30 @@ func routesFromManifest(manifest store.RuntimeSnapshot) map[string]store.ActiveR
 
 func healthyState(current store.RuntimeState, manifest store.RuntimeSnapshot, provenanceID string) store.RuntimeState {
 	now := time.Now().UTC()
+	// Rotate the history in the same W2 commit as the new LKG. An aborted
+	// candidate, WAL replay or same-snapshot restart must never create a version.
+	if current.LKGSnapshotID != manifest.SnapshotID {
+		history := make([]store.SnapshotHistoryEntry, 0, store.MaxHistory)
+		if current.LKGSnapshotID != "" && current.LKGVerifiedAt != nil {
+			entry := store.SnapshotHistoryEntry{
+				SnapshotID: current.LKGSnapshotID, ProvenanceID: current.LKGProvenanceID,
+				VerifiedAt: *current.LKGVerifiedAt,
+			}
+			if proof := current.UserspaceOutbound; proof != nil && proof.SnapshotID == entry.SnapshotID {
+				entry.UserspaceOutbound = proof
+			}
+			history = append(history, entry)
+		}
+		for _, entry := range current.History {
+			if len(history) == store.MaxHistory {
+				break
+			}
+			if entry.SnapshotID != manifest.SnapshotID {
+				history = append(history, entry)
+			}
+		}
+		current.History = history
+	}
 	current.ActiveSnapshotID, current.LKGSnapshotID = manifest.SnapshotID, manifest.SnapshotID
 	current.ActiveProvenanceID, current.LKGProvenanceID = provenanceID, provenanceID
 	current.VerifiedAt, current.LKGVerifiedAt = &now, &now

@@ -11,9 +11,12 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const configUsage = "hoopa config <init|show> [--json]"
+const configUsage = "hoopa config <init|show|set> [--json]"
 
 func configCommand(inv Invocation, args []string) error {
+	if len(args) > 0 && args[0] == "set" {
+		return setConfig(inv, args[1:])
+	}
 	if len(args) != 1 {
 		return commandUsage("Expected one config operation", configUsage)
 	}
@@ -89,7 +92,7 @@ func configSummary(cfg store.Config, onDisk bool) map[string]any {
 		"daemon":        map[string]any{"listen": cfg.Daemon.Listen},
 		"core": map[string]any{
 			"controller_listen": cfg.Core.ControllerListen, "listener_bind": cfg.Core.ListenerBind,
-			"log_level": cfg.Core.LogLevel, "geodata_refresh": cfg.Core.GeoDataSources.EffectiveRefresh().Enabled,
+			"startup": cfg.Core.Startup, "log_level": cfg.Core.LogLevel, "geodata_refresh": cfg.Core.GeoDataSources.EffectiveRefresh().Enabled,
 		},
 		"env": map[string]any{
 			"default_no_proxy_count": len(cfg.Env.DefaultNoProxy), "profiles": profiles,

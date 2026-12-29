@@ -23,7 +23,7 @@ func TestCompletionOffline(t *testing.T) {
 	f.call(ExitUsage, "completion", "fish", "bash")
 	query("completion", "hoopa", "comp")
 	query("clear\nset\nshow", "hoopa", "--json", "route", "default", "")
-	query("init\nshow", "hoopa", "config", "")
+	query("init\nset\nshow", "hoopa", "config", "")
 	query("generic\nnode", "hoopa", "run", "us", "--target", "")
 	query("", "hoopa", "nodes", "")
 	query("", "hoopa", "sub", "show", "")

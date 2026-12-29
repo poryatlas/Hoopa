@@ -16,7 +16,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/tailscale"
 )
 
-const doctorUsage = `hoopa doctor [--route <name>] [--tailscale] [--offline] [--target <profile>]
+const doctorUsage = `hoopa doctor [--route <name>] [--require-ready] [--tailscale] [--offline] [--target <profile>]
        hoopa doctor --route <name> --probe <echo-url>
        hoopa doctor --route <name> [--target <profile>] --observe <host:port> -- <command> [args...]
        hoopa doctor --route <name> [--target <profile>] --self-check -- <adapter> [args...]
@@ -36,6 +36,7 @@ type doctorOptions struct {
 	endpoint            string
 	argv                []string
 	offline             bool
+	strict              bool
 	tailscale           bool
 	timeout             time.Duration
 }
@@ -58,6 +59,10 @@ func parseDoctor(args []string) (doctorOptions, error) {
 			return o, invalid
 		}
 		seen[name] = true
+		if name == "--require-ready" && !inline {
+			o.strict = true
+			continue
+		}
 		if name == "--offline" && !inline {
 			o.offline = true
 			continue
@@ -109,7 +114,7 @@ func parseDoctor(args []string) (doctorOptions, error) {
 		}
 	}
 	child := o.mode == "observe" || o.mode == "self_check"
-	if child != (boundary >= 0) || o.mode != "inspect" && (o.offline || o.tailscale || o.route == "") ||
+	if child != (boundary >= 0) || o.mode != "inspect" && (o.strict || o.offline || o.tailscale || o.route == "") ||
 		o.target != "" && (o.route == "" || o.mode == "probe") {
 		return o, invalid
 	}
@@ -142,7 +147,7 @@ func (a App) doctorCommand(inv Invocation, args []string) error {
 		}
 		return reportDoctorError(ctx, inv, err)
 	}
-	return reportDoctor(ctx, inv, r)
+	return reportDoctor(ctx, inv, r, o)
 }
 
 func doctorValidationError() error {

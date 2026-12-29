@@ -1210,7 +1210,15 @@ func crV2StatusGolden(t *testing.T, f *contractAPI, name string) []byte {
 	// Encode both with the same canonical ordering after normalizing those values.
 	got, err := json.Marshal(map[string]any{"status": rec.Code, "body": f.normalize("", body)})
 	us1Must(t, err)
-	want, err := json.Marshal(readContractJSON(t, raw))
+	expected := readContractJSON(t, raw)
+	// This controller fixture reports a live selector without a proxy
+	// listener. Its legacy status stays available, but readiness must fail.
+	if name == "status" {
+		row := expected["body"].(map[string]any)["data"].(map[string]any)["routes"].([]any)[0].(map[string]any)
+		v := row["readiness"].(map[string]any)
+		v["listener"], v["state"], v["reason"], v["outbound"] = "unverified", "blocked", "listener_unverified", "unknown"
+	}
+	want, err := json.Marshal(expected)
 	us1Must(t, err)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("legacy %s golden mismatch\ngot:  %s\nwant: %s", name, got, want)

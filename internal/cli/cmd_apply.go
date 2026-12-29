@@ -9,14 +9,17 @@ import (
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/compiler"
+	"github.com/poryatlas/hoopa/internal/store"
 )
 
-const applyUsage = "hoopa apply [--dry-run]"
+const applyUsage = "hoopa apply [--dry-run | --require-ready [--route <name>]]"
 
 func (a App) applyCommand(inv Invocation, args []string) error {
 	flags := commandFlags("apply")
 	dryRun := flags.Bool("dry-run", false, "validate without publishing")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	strict := flags.Bool("require-ready", false, "exit 6 if local prerequisites are unverified after publishing")
+	only := flags.String("route", "", "limit the postcondition, not the publication")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *strict && *dryRun || flagPresent(flags, "route") && (!*strict || store.ValidateRouteName(*only) != nil) {
 		return commandUsage("Invalid apply arguments", applyUsage)
 	}
 	ctx, cancel := commandContext(120 * time.Second)
@@ -44,11 +47,12 @@ func (a App) applyCommand(inv Invocation, args []string) error {
 		return err
 	}
 	var result struct {
-		Action             string `json:"action"`
-		SnapshotID         string `json:"snapshot_id"`
-		Starts             int    `json:"starts"`
-		Reloads            int    `json:"reloads"`
-		GateReconcileError string `json:"gate_reconcile_error"`
+		Readiness          map[string]store.RouteReadiness `json:"readiness"`
+		Action             string                          `json:"action"`
+		SnapshotID         string                          `json:"snapshot_id"`
+		Starts             int                             `json:"starts"`
+		Reloads            int                             `json:"reloads"`
+		GateReconcileError string                          `json:"gate_reconcile_error"`
 	}
 	if err := json.Unmarshal(data, &result); err != nil {
 		return err
@@ -57,7 +61,13 @@ func (a App) applyCommand(inv Invocation, args []string) error {
 	if result.GateReconcileError != "" {
 		message += "\nTailscale Gate reconciliation failed: " + result.GateReconcileError
 	}
-	return printControlResult(inv, data, message)
+	if err := printControlResult(inv, data, message+readinessLines(result.Readiness)); err != nil {
+		return err
+	}
+	if *strict {
+		return requireReady(result.Readiness, *only)
+	}
+	return nil
 }
 
 func printDryRun(w io.Writer, result compiler.DryRunResult) error {
@@ -72,6 +82,9 @@ func printDryRun(w io.Writer, result compiler.DryRunResult) error {
 	}
 	for _, listener := range result.PlannedListeners {
 		fmt.Fprintf(&out, "Listen %s at %s (%s)\n", listener.Route, listener.ProxyURL, listener.Protocol)
+	}
+	if len(result.Readiness) > 0 {
+		fmt.Fprintln(&out, "Local prerequisites (no live test)"+readinessLines(result.Readiness))
 	}
 	diff := result.RouteDiff
 	for _, list := range []struct {

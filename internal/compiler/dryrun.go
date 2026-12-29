@@ -10,23 +10,26 @@ import (
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/deps/binselect"
 	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/readiness"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"golang.org/x/sys/unix"
 )
 
 type DryRunResult struct {
-	Action              string            `json:"action"`
-	PlannedExecMode     string            `json:"planned_exec_mode,omitempty"`
-	Starts              int               `json:"starts"`
-	Reloads             int               `json:"reloads"`
-	EphemeralSecret     bool              `json:"ephemeral_secret"`
-	CandidateSnapshotID string            `json:"candidate_snapshot_id"`
-	MihomoConfigSHA256  string            `json:"mihomo_config_sha256"`
-	RuntimeInputSHA256  string            `json:"runtime_input_sha256"`
-	PlannedListeners    []plannedListener `json:"planned_listeners"`
-	RouteDiff           routeDiff         `json:"route_diff"`
+	Readiness           map[string]store.RouteReadiness `json:"readiness,omitempty"`
+	Action              string                          `json:"action"`
+	PlannedExecMode     string                          `json:"planned_exec_mode,omitempty"`
+	Starts              int                             `json:"starts"`
+	Reloads             int                             `json:"reloads"`
+	EphemeralSecret     bool                            `json:"ephemeral_secret"`
+	CandidateSnapshotID string                          `json:"candidate_snapshot_id"`
+	MihomoConfigSHA256  string                          `json:"mihomo_config_sha256"`
+	RuntimeInputSHA256  string                          `json:"runtime_input_sha256"`
+	PlannedListeners    []plannedListener               `json:"planned_listeners"`
+	RouteDiff           routeDiff                       `json:"route_diff"`
 }
 
 type plannedListener struct {
@@ -143,7 +146,7 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 		return DryRunResult{}, err
 	}
 	defer scratch.Close()
-	binary, identity, err := core.OpenMihomoBinary(candidate.Config.Core.Binary)
+	binary, identity, err := core.OpenMihomoBinaryFor(paths, candidate.Config.Core.Binary)
 	if err != nil {
 		return DryRunResult{}, err
 	}
@@ -175,8 +178,16 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 	for _, r := range manifest.Routes {
 		listeners = append(listeners, plannedListener{r.Name, "tcp", r.ListenHost, r.ListenPort, r.ProxyURL})
 	}
+	e := readiness.Evidence{Source: "planned", Pair: "unknown"}
+	if len(manifest.TailscaleOutbounds) > 0 {
+		e.Pair = "present"
+		if _, _, err := binselect.Pair(paths, candidate.GateInputs.Tailscale); err != nil {
+			e.Pair = "missing"
+		}
+	}
 	return DryRunResult{
-		Action: "dry_run", PlannedExecMode: plannedExecMode, EphemeralSecret: ephemeral, CandidateSnapshotID: manifest.SnapshotID,
+		Readiness: readiness.Evaluate(candidate.SnapshotBundle, e),
+		Action:    "dry_run", PlannedExecMode: plannedExecMode, EphemeralSecret: ephemeral, CandidateSnapshotID: manifest.SnapshotID,
 		MihomoConfigSHA256: manifest.MihomoConfigSHA256, RuntimeInputSHA256: manifest.RuntimeInputSHA256,
 		PlannedListeners: listeners, RouteDiff: diff,
 	}, nil

@@ -45,6 +45,11 @@ func (s *Server) startup(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if tx != nil {
+		if s.startupReport != nil {
+			// The original transaction owns recovery, especially a pending stop.
+			s.startupReport.snapshotID = ""
+			s.startupReport.Reason = "transaction_recovery"
+		}
 		if s.current.CommittedTxID != tx.TxID {
 			// Recovery has to confirm the WAL directory sync even after a
 			// crash that lost the prior daemon's in-memory durability flags.
@@ -102,6 +107,9 @@ func (s *Server) bindConfig(ctx context.Context) (string, error) {
 		return "", err
 	}
 	s.publishMemory(current)
+	if cfg.Core.Startup == "restore" {
+		s.startupReport = planStartup(current)
+	}
 	return address.String(), nil
 }
 
@@ -341,6 +349,12 @@ func (s *Server) rollbackOrIsolate(ctx context.Context, tx store.ApplyTransactio
 	if err := s.settlementBlocked(cause); err != nil {
 		return applyResult{}, err
 	}
+	// A cold restore already tried this exact LKG. A history restore
+	// requested while stopped must not start a different snapshot either.
+	// Use the WAL flag even when the candidate survived a daemon crash.
+	if tx.RetainedRestore && !tx.PriorCoreRunning {
+		return s.isolateOrStop(ctx, tx, work, recovered, "core_stopped", "", false)
+	}
 	detail := ""
 	var target rollbackTarget
 	if prechecked != nil {
@@ -361,12 +375,30 @@ func (s *Server) rollbackOrIsolate(ctx context.Context, tx store.ApplyTransactio
 	}
 	lkg := target.bundle
 	if lkg.Manifest.SnapshotID != "" {
+		if tx.RetainedRestore {
+			entry := store.SnapshotHistoryEntry{SnapshotID: tx.PreviousLKGID, ProvenanceID: tx.PreviousLKGProvenanceID, UserspaceOutbound: s.current.UserspaceOutbound}
+			lock, err := s.paths.LockConfigContext(ctx, false)
+			if err == nil {
+				err = s.checkRestoreReferences(lock, lkg, entry, nil)
+				lock.Close()
+			}
+			if err != nil {
+				return s.isolateOrStop(ctx, tx, work, recovered, "core_stopped", "restore_references_changed", false)
+			}
+		}
 		if prechecked == nil {
 			release, err := s.fenceAutomaticRestore(ctx, lkg)
 			if err != nil {
 				return s.isolateOrStop(ctx, tx, work, recovered, "core_stopped", "gate_restore_conflict", false)
 			}
 			defer release()
+		}
+		// Automatic rollback and WAL replay bypass beginRollback. A breaker
+		// may also have tripped since the original activation was prepared.
+		s.guardrailMu.Lock()
+		defer s.guardrailMu.Unlock()
+		if err := s.checkSnapshotBreakers(lkg.Manifest); err != nil {
+			return s.isolateOrStop(ctx, tx, work, recovered, "core_stopped", "breaker_restore_conflict", false)
 		}
 		hot, err := s.hotCompatible(work, lkg.Manifest)
 		if err == nil && hot && (prechecked == nil || target.mode == "reload") {

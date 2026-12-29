@@ -172,7 +172,7 @@ func doctorDrift(r *doctor.Report, offline bool) {
 	}
 	for i := range r.Routes {
 		row := &r.Routes[i]
-		row.Snapshot, row.Port = nil, nil
+		row.Snapshot, row.Port, row.Readiness = nil, nil, nil
 		row.NodeAvailability = doctor.NodeSignal{Status: "unknown"}
 		row.Availability = doctor.Result("unknown", "publication_changed", "Retry after publication settles.")
 		row.Ingress = doctor.Result("skipped", "publication_changed", "")

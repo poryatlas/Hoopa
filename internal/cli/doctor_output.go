@@ -11,6 +11,7 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/doctor"
 	"github.com/poryatlas/hoopa/internal/envfmt"
+	"github.com/poryatlas/hoopa/internal/store"
 	"golang.org/x/sys/unix"
 )
 
@@ -106,7 +107,7 @@ func isDoctorTerminal(fd int) bool {
 	return err == nil
 }
 
-func reportDoctor(ctx context.Context, inv Invocation, r doctor.Report) error {
+func reportDoctor(ctx context.Context, inv Invocation, r doctor.Report, o doctorOptions) error {
 	r.ObservedAt = time.Now().UTC()
 	outcome := r.Reduce()
 	var buf bytes.Buffer
@@ -126,6 +127,20 @@ func reportDoctor(ctx context.Context, inv Invocation, r doctor.Report) error {
 	}
 	if err := writeDoctor(ctx, inv.Stdout, buf.Bytes(), false); err != nil {
 		return err
+	}
+	// Only a successfully rendered report can yield a strict postcondition.
+	if o.strict {
+		rows := map[string]store.RouteReadiness{}
+		for _, row := range r.Routes {
+			v := store.RouteReadiness{}
+			if row.Readiness != nil && row.Ingress.Status == "pass" {
+				v = *row.Readiness
+			}
+			rows[row.Name] = v
+		}
+		if err := requireReady(rows, o.route); err != nil {
+			return err
+		}
 	}
 	switch outcome {
 	case doctor.RouteUnavailable:
@@ -179,11 +194,15 @@ func printDoctor(out *bytes.Buffer, r doctor.Report) {
 	if r.Scope == "overview" {
 		fmt.Fprintln(out, "Inspect one route with hoopa doctor --route <name>.")
 	}
+	printNotifyHealth(out, r.Notify)
 	fmt.Fprintf(out, "Routes (%d)\n", len(r.Routes))
 	for _, row := range r.Routes {
 		fmt.Fprintf(out, "%s  %s  port %s\n", row.Name, doctorValue(row.Type), doctorValue(row.Port))
 		check("Availability", row.Availability)
 		check("Ingress", row.Ingress)
+		if row.Readiness != nil {
+			fmt.Fprintln(out, "  ", localReadiness(*row.Readiness))
+		}
 		nodes(row.NodeAvailability)
 		if s := row.Snapshot; s != nil {
 			fmt.Fprintf(out, "  Snapshot %s  generation %d  verified %s\n", s.ID, s.Generation, doctorValue(s.VerifiedAt))

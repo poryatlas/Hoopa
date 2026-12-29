@@ -275,7 +275,7 @@ func (s *Server) checkRestartTarget(ctx context.Context, id string) (rollbackTar
 	if err := s.validateSnapshotPorts(bundle.Manifest); err != nil {
 		return target, err
 	}
-	bin, identity, err := core.OpenMihomoBinary(cfg.Core.Binary)
+	bin, identity, err := core.OpenMihomoBinaryFor(s.paths, cfg.Core.Binary)
 	if err != nil {
 		return target, err
 	}
@@ -361,6 +361,24 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 		return zero, err
 	}
 	bundle := target.bundle
+	if mode != "stop" {
+		if err := s.checkSnapshotBreakers(bundle.Manifest); err != nil {
+			return zero, err
+		}
+	}
+	if target.restore != nil {
+		if s.gate != nil {
+			if err := s.gate.CheckRestoreLeases(bundle.Manifest); err != nil {
+				return zero, err
+			}
+		}
+		if err := s.checkRestoreReferences(lock, bundle, *target.restore, &target); err != nil {
+			return zero, err
+		}
+		if err := checkRestorePorts(ctx, work, bundle.Manifest); err != nil {
+			return zero, err
+		}
+	}
 	provID := target.provenanceID
 	if stage && provID != "" {
 		existingProv, err := store.ReadProvenance(s.state, provID)
@@ -378,6 +396,7 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 		return zero, err
 	}
 	tx.Operation = operation
+	tx.RetainedRestore = target.restore != nil
 	if mode == "stop" {
 		tx.CandidateConfigPath = ""
 	}
@@ -397,7 +416,7 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 
 func (s *Server) activateManagedCore(ctx context.Context, operation, mode string, work *activation, target rollbackTarget, retained bool, previous *string) (any, error) {
 	bundle := target.bundle
-	release, err := s.fenceGateBeforeBind(ctx, nil, bundle.Manifest, 0, nil, false)
+	release, err := s.fenceCoreBind(ctx, bundle.Manifest, target.restore != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -416,6 +435,14 @@ func (s *Server) activateManagedCore(ctx context.Context, operation, mode string
 	if mode == "restart" {
 		err = s.stopAndDrain(settlement, work)
 	}
+	// Serialize the launch and publication of retained snapshots with
+	// breaker writers. Recheck after the WAL and drain, then after verifying.
+	if target.restore != nil {
+		s.guardrailMu.Lock()
+		if err == nil {
+			err = s.checkRestoreLimits(bundle.Manifest)
+		}
+	}
 	if err == nil {
 		err = s.launch(settlement, tx, work, target.binary, bundle)
 	}
@@ -425,11 +452,29 @@ func (s *Server) activateManagedCore(ctx context.Context, operation, mode string
 	if err == nil && retained {
 		err = verifyRetiredReservations(settlement, tx, bundle.Manifest)
 	}
+	if target.restore != nil {
+		if err == nil {
+			err = s.checkRestoreLimits(bundle.Manifest)
+		}
+		if err != nil {
+			s.guardrailMu.Unlock()
+		} else {
+			defer s.guardrailMu.Unlock()
+		}
+	}
 	var result applyResult
 	if err != nil {
 		result, err = s.rollbackOrIsolate(settlement, tx, false, work, err, retained, nil)
 	} else {
-		result, err = s.finishTransaction(tx, healthyState(s.current, bundle.Manifest, tx.CandidateProvenanceID), work, "applied", false, nil)
+		next := healthyState(s.current, bundle.Manifest, tx.CandidateProvenanceID)
+		if target.restore != nil {
+			next.UserspaceOutbound = target.restore.UserspaceOutbound
+		}
+		priorOutbound := s.current.UserspaceOutbound
+		result, err = s.finishTransaction(tx, next, work, "applied", false, nil)
+		if err == nil && target.restore != nil && s.gate != nil {
+			s.gate.RebindRestoredOutbound(priorOutbound)
+		}
 	}
 	if err != nil {
 		return nil, err

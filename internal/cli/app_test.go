@@ -66,6 +66,10 @@ func TestAppNestedHelp(t *testing.T) {
 			if got["usage"] != want {
 				t.Errorf("help %q: %s", tc.args, &stdout)
 			}
+		} else if strings.Contains(want, "[flags]") {
+			if !strings.HasPrefix(stdout.String(), want+"\n") || !strings.Contains(stdout.String(), "--port") || !strings.Contains(stdout.String(), "Example") {
+				t.Errorf("missing detailed help: %s", &stdout)
+			}
 		} else if stdout.String() != want+"\n" {
 			t.Errorf("help %q: %q", tc.args, &stdout)
 		}

@@ -115,7 +115,7 @@
   - 在 `hoopa core logs --direct-errors` 与 `hoopa doctor` 中聚合近期 `DIRECT` 拨号超时/重置/EOF 域名，辅助定位漏网海外域名。
   - 可选双向异常流量风控（默认 `metering.guardrails.enabled: false`、`action: alert`）：支持本地月预算、滚动窗口总流量/上行突增告警、单连接大流量审计以及显式 opt-in Fail-Closed 熔断（`action: reject`：多目标分流保留 `DIRECT` 仅熔断超限 Pool/代理目标，`pinned` 专口整口切 `REJECT` 并断开活跃连接、留存 Top 域名/进程快照，支持 TTL 自动恢复与 `hoopa breaker list|reset` 手动解除）。
 
-> **SSH 后续计划** — `hoopa env status` 全终端代理体检、`doctor` 可选的多目标对比探测、`config set` 与 Tailscale 共存预设仍在队列中。
+> **SSH 后续计划** — `hoopa env status` 全终端代理体检、`doctor` 可选的多目标对比探测与 Tailscale 共存预设仍在队列中。
 
 ### 版本验收标准
 - 单端口多目标路由按有序规则准确分发至命名出口池、`DIRECT` 与 `REJECT`，同时 `pinned` 专口保持独立选择器与严格 Fail-Closed 语义。
@@ -145,12 +145,17 @@
   - 可选 `extra_mihomo_outbounds` 编译为官方 Mihomo 原生 `type: tailscale` 代理（`hoopa-ts-<name>`），在只读 `mihomo-home` 之外使用受控 `SAFE_PATHS` 隔离 `0700` `state-dir`、`TmpDir` 沙箱 `mihomo -t` 校验及无端口内部 `ts://` MagicDNS。
   - 子进程默认剥离终端代理变量（`control_proxy.mode: direct`），支持固定 `--udp-port`、显式防回环的 `control_proxy.mode: route`（仅代理控制面 HTTPS 与 TCP DERP 中继，不代理 UDP WireGuard）、`gate status` / `doctor --tailscale` 中的 `direct` vs `DERP` / `netcheck` 诊断以及 `scope_kind: gate` 事件与通知。
 
+- **Linux SSH 首次使用与迁移（Pack 5–10，待发行）**
+  - 按场景检查与管理官方依赖，支持离线安装、选版与回退。按路由报告本机就绪状态，提供可选严格退出码、命令帮助、构建信息和脱敏诊断。
+  - 通过 `setup`、`config set` 和用户服务管理引导首次使用。增加有界的已验证发布历史、运行态撤销和可选冷启动恢复。
+  - 核对 Gate 映射和重试清理，报告投递健康并去重补发，离线检查、备份和恢复计量数据。按[迁移指南](LINUX-SSH.zh-CN.md)和[恢复指南](RECOVERY.zh-CN.md)完成发布前验收。
+
 > **范围取舍说明**：跨路由 AI 模型列表与流式 `diff` 属于应用层业务验证，已移出 Hoopa 代理控制面范畴；交互式前端（`hoopa-ring.nvim`、独立 TUI）从 v0.3 解耦，优先确保独立 CLI 简洁可靠、率先投入日常使用。
 
 ### 版本验收标准
 - 修改 Hoopa 路由表端口或上游绑定后，所有已保存的 `exec` / `--launch` 启动定义（内置及自定义 `env.profiles`）自动生效，无需修改外部配置。
 - `doctor` 能准确归因真实客户端路径，并在失效端口自检中暴露绕过或 `NO_PROXY` 泄露。
-- 用户态 Tailscale 出站无需 root 权限，可与宿主机 Tailnet 共存。临时 Gate 仅通过私有 Tailnet 暴露声明的回环端口，并在守护进程重启后继续执行 TTL 到期回收。Hoopa 始终禁止启用公网 Funnel，也不支持 Funnel，并拒绝宿主机上已启用 Funnel 的端口。
+- 用户态 Tailscale 出站无需 root 权限，可与宿主机 Tailnet 共存。临时 Gate 仅通过私有 Tailnet 暴露声明的回环端口，守护进程重启后重试逾期回收。异常停机期间存活的 Serve 映射可能超过 TTL。Hoopa 始终禁止启用公网 Funnel，也不支持 Funnel，并拒绝宿主机上已启用 Funnel 的端口。
 - 在发布正式版本前，完成真实订阅、真实通知与日常 SSH 工作流的实网（Tier 3）试用验收。
 
 ---

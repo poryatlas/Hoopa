@@ -16,13 +16,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/buildinfo"
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
-const Version = "0.2.2"
+const Version = buildinfo.Version
 
 type Invocation struct {
 	Paths  store.Paths
@@ -33,6 +34,8 @@ type Invocation struct {
 
 	signalContext context.Context
 	doctorHome    string
+	requireReady  bool
+	readyRoute    string
 }
 
 // Command receives the remaining arguments, including any literal -- boundary.
@@ -76,6 +79,9 @@ func (a App) Run(args []string) int {
 		}
 		return a.report(globals.json, a.printUsage(globals.json, rest))
 	}
+	if len(rest) > 1 && rest[0] == "version" && rest[1] == "--verbose" && !globals.version {
+		rest = append([]string{"diagnostics"}, rest[2:]...)
+	}
 	if globals.version || (len(rest) > 0 && rest[0] == "version") {
 		if len(rest) > 1 || (len(rest) == 1 && rest[0] != "version") {
 			return a.report(globals.json, a.usageError("unexpected argument to version"))
@@ -84,6 +90,9 @@ func (a App) Run(args []string) int {
 	}
 	if len(rest) == 0 {
 		return a.report(globals.json, a.usageError("a command is required"))
+	}
+	if rest[0] == "tailscale" && len(rest) > 1 && slices.Contains([]string{"login", "logout", "status", "logs"}, rest[1]) {
+		rest[0] = "gate"
 	}
 	command := a.command(rest[0])
 	if command == nil {
@@ -97,11 +106,14 @@ func (a App) Run(args []string) int {
 	} else {
 		inv.Paths, err = store.ResolvePaths(globals.home)
 		if err != nil {
+			if rest[0] == "diagnostics" {
+				err = fmt.Errorf("%w: cannot resolve workspace", store.ErrValidation)
+			}
 			return a.report(globals.json, err)
 		}
 	}
 	switch rest[0] {
-	case "usage", "quota", "health", "events", "notify", "doctor", "gate":
+	case "diagnostics", "setup", "deps", "telemetry", "usage", "quota", "health", "events", "notify", "doctor", "gate":
 		ctx, stop := WithSignalContext(context.Background())
 		defer stop()
 		inv.signalContext = ctx
@@ -159,6 +171,14 @@ func (a App) command(name string) Command {
 		return command
 	}
 	switch name {
+	case "diagnostics":
+		return a.diagnosticsCommand
+	case "setup":
+		return setupCommand
+	case "deps":
+		return a.depsCommand
+	case "telemetry":
+		return a.telemetryCommand
 	case "config":
 		return configCommand
 	case "completion":
@@ -294,7 +314,7 @@ func (a App) printVersion(asJSON bool) error {
 func (a App) printUsage(asJSON bool, command []string) error {
 	usage := a.usage()
 	if synopsis := helpSynopsis(command); synopsis != "" {
-		usage = "Usage: " + synopsis
+		usage = "Usage: " + synopsis + commandDetails(command)
 	}
 	if asJSON {
 		return WriteSuccess(a.Stdout, map[string]string{"usage": usage})
@@ -312,7 +332,20 @@ func helpSynopsis(command []string) string {
 		op = command[1]
 	}
 	switch command[0] {
+	case "diagnostics":
+		return diagnosticsUsage
+	case "version":
+		return "hoopa version [--verbose [--offline]]"
+	case "setup":
+		return setupUsage
+	case "deps":
+		return depsSynopsis(op)
+	case "telemetry":
+		return telemetryUsage
 	case "config":
+		if op == "set" {
+			return configSetUsage
+		}
 		if op == "init" || op == "show" {
 			return "hoopa config " + op + " [--json]"
 		}
@@ -405,6 +438,8 @@ func helpSynopsis(command []string) string {
 		return eventsListSynopsis + "\n       " + eventsShowSynopsis
 	case "notify":
 		switch op {
+		case "replay":
+			return "hoopa notify replay [--dry-run | --apply]"
 		case "test":
 			return notifyTestSynopsis
 		case "channels":
@@ -444,7 +479,7 @@ func helpSynopsis(command []string) string {
 }
 
 func builtinCommands() []string {
-	return []string{"help", "version", "completion", "config", "route", "pool", "tailscale", "gate", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
+	return []string{"help", "version", "diagnostics", "setup", "deps", "telemetry", "completion", "config", "route", "pool", "tailscale", "gate", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
 		"groups", "nodes", "delay", "best", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "breaker", "doctor"}
 }
 

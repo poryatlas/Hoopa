@@ -28,6 +28,38 @@
           "route": "stayed"
         }
       ],
+      "readiness": {
+        "added": {
+          "authentication": "not_required",
+          "candidates": 2,
+          "dependency": "not_required",
+          "eligible": 2,
+          "listener": "planned",
+          "outbound": "unknown",
+          "reason": "not_published",
+          "state": "unknown"
+        },
+        "main": {
+          "authentication": "not_required",
+          "candidates": 2,
+          "dependency": "not_required",
+          "eligible": 2,
+          "listener": "planned",
+          "outbound": "unknown",
+          "reason": "not_published",
+          "state": "unknown"
+        },
+        "stayed": {
+          "authentication": "not_required",
+          "candidates": 2,
+          "dependency": "not_required",
+          "eligible": 2,
+          "listener": "planned",
+          "outbound": "unknown",
+          "reason": "not_published",
+          "state": "unknown"
+        }
+      },
       "reloads": 0,
       "route_diff": {
         "added": [

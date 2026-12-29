@@ -20,6 +20,7 @@ import (
 )
 
 var (
+	errUnsupportedImage = errors.New("unsupported schema_version")
 	// ErrTelemetrySnapshotUnavailable indicates telemetry.db exists in an
 	// initialized home, but telemetry-ro.db has not been published yet.
 	ErrTelemetrySnapshotUnavailable = errors.New("telemetry_snapshot_unavailable")
@@ -133,6 +134,17 @@ func openOfflineSnapshot(ctx context.Context, paths store.Paths, hooks *offlineO
 		}
 		return nil, OfflineStateEmpty, fmt.Errorf("%w: %v", ErrTelemetrySnapshotCorrupt, err)
 	}
+	reader, status, err := openPinnedImage(ctx, f, st, false, hooks)
+	if err == nil {
+		reader.stateRoot = stateRoot
+		keepStateRoot = true
+	}
+	return reader, status, err
+}
+
+// openPinnedImage takes ownership of f. Only offline maintenance under the
+// daemon lock may inspect a checkpointed live DB with a WAL-format header.
+func openPinnedImage(ctx context.Context, f *os.File, st unix.Stat_t, allowWAL bool, hooks *offlineOpenHooks) (*OfflineReader, OfflineSnapshotState, error) {
 	keepFile := false
 	defer func() {
 		if !keepFile {
@@ -162,7 +174,7 @@ func openOfflineSnapshot(ctx context.Context, paths store.Paths, hooks *offlineO
 	}
 	// Reject uncheckpointed WAL-format snapshot files (bytes 18/19 == 2); published
 	// offline images MUST be self-contained rollback-journal (DELETE) images.
-	if hdr[18] == 2 || hdr[19] == 2 {
+	if !allowWAL && (hdr[18] == 2 || hdr[19] == 2) {
 		return nil, OfflineStateEmpty, fmt.Errorf("%w: offline snapshot is in WAL format instead of self-contained DELETE mode", ErrTelemetrySnapshotCorrupt)
 	}
 
@@ -206,18 +218,26 @@ func openOfflineSnapshot(ctx context.Context, paths store.Paths, hooks *offlineO
 		}
 	}()
 
-	meta, err := ReadSnapshotMeta(ctx, db)
+	// A future schema can rename any other metadata column. Identify it
+	// before interpreting the v1 layout so recovery never overwrites it.
+	var version int
+	err = db.QueryRowContext(ctx, "SELECT schema_version FROM snapshot_meta WHERE id=1").Scan(&version)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, OfflineStateEmpty, ctxErr
+	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, OfflineStateEmpty, ctxErr
-		}
-		return nil, OfflineStateEmpty, fmt.Errorf("%w: read snapshot_meta: %v", ErrTelemetrySnapshotCorrupt, err)
+		return nil, OfflineStateEmpty, fmt.Errorf("%w: invalid schema version", ErrTelemetrySnapshotCorrupt)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, OfflineStateEmpty, err
+	if version != TelemetrySchemaVersion {
+		return nil, OfflineStateEmpty, fmt.Errorf("%w: %w %d", ErrTelemetrySnapshotCorrupt, errUnsupportedImage, version)
 	}
-	if meta.SchemaVersion != TelemetrySchemaVersion {
-		return nil, OfflineStateEmpty, fmt.Errorf("%w: unsupported schema_version %d", ErrTelemetrySnapshotCorrupt, meta.SchemaVersion)
+	meta, err := ReadSnapshotMeta(ctx, db)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, OfflineStateEmpty, ctxErr
+	}
+	if err != nil || meta.CommitSeq < 0 {
+		// SQL conversion errors include the original (potentially private) value.
+		return nil, OfflineStateEmpty, fmt.Errorf("%w: invalid snapshot_meta", ErrTelemetrySnapshotCorrupt)
 	}
 
 	// Publication checks the entire image. Opening reads only the schema and metadata pages.
@@ -240,16 +260,14 @@ func openOfflineSnapshot(ctx context.Context, paths store.Paths, hooks *offlineO
 		return nil, OfflineStateEmpty, fmt.Errorf("%w: missing required tables", ErrTelemetrySnapshotCorrupt)
 	}
 
-	keepStateRoot = true
 	keepFile = true
 	keepVFS = true
 	keepDB = true
 	return &OfflineReader{
-		stateRoot: stateRoot,
-		file:      f,
-		vfsFS:     vfsFS,
-		db:        db,
-		meta:      meta,
+		file:  f,
+		vfsFS: vfsFS,
+		db:    db,
+		meta:  meta,
 	}, OfflineStateReady, nil
 }
 

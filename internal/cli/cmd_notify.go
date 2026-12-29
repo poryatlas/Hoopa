@@ -21,6 +21,8 @@ func (a App) notifyCommand(inv Invocation, args []string) (err error) {
 	var channel string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
+		case "replay":
+			return a.notifyReplay(inv, args[1:])
 		case "channels":
 			args = args[1:]
 		case "test":
@@ -112,4 +114,35 @@ func (a App) notifyCommand(inv Invocation, args []string) (err error) {
 	}
 	_, err = fmt.Fprint(inv.Stdout, out.String())
 	return err
+}
+
+func (a App) notifyReplay(inv Invocation, args []string) error {
+	flags := commandFlags("notify replay")
+	apply := flags.Bool("apply", false, "queue deliveries for still-open incidents")
+	preview := flags.Bool("dry-run", false, "preview matching deliveries without sending (default)")
+	if flags.Parse(args) != nil || flags.NArg() != 0 || (*apply && *preview) {
+		return commandUsage("Invalid replay arguments", "hoopa notify replay [--dry-run | --apply] [--json]")
+	}
+	ctx, cancel := inv.v2CommandContext(15 * time.Second)
+	defer cancel()
+	data, err := a.CallV2LiveOnly(ctx, inv.Paths, false, http.MethodPost, "/v1/notify/replay", map[string]bool{"apply": *apply})
+	if err != nil {
+		return err
+	}
+	if inv.JSON {
+		return WriteSuccess(inv.Stdout, data)
+	}
+	var result notify.ReplayResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		return err
+	}
+	action := "Preview (use --apply to queue)"
+	if result.Applied {
+		action = "Queued"
+	}
+	fmt.Fprintf(inv.Stdout, "%s %d deliveries, %d deferred\n", action, len(result.Deliveries), result.Deferred)
+	for _, item := range result.Deliveries {
+		fmt.Fprintf(inv.Stdout, "  %q → %q\n", item.EventID, item.Channel)
+	}
+	return nil
 }

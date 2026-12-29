@@ -248,7 +248,7 @@ func (s *Server) planApply(ctx context.Context, work *activation, secret string,
 	if err != nil {
 		return applyPlan{}, err
 	}
-	plan.binary, plan.identity, err = core.OpenMihomoBinary(plan.candidate.Config.Core.Binary)
+	plan.binary, plan.identity, err = core.OpenMihomoBinaryFor(s.paths, plan.candidate.Config.Core.Binary)
 	if err != nil {
 		return applyPlan{}, err
 	}
@@ -568,6 +568,18 @@ func (s *Server) fenceGateBeforeBind(ctx context.Context, cfg *store.TailscaleCo
 	if mayRevoke && validateRestart != nil {
 		validateRestart()
 	}
+	return s.runGatePrebind(ctx, check, release)
+}
+
+func (s *Server) fenceCoreBind(ctx context.Context, manifest store.RuntimeSnapshot, preserve bool) (func(), error) {
+	if !preserve || s.gate == nil {
+		return s.fenceGateBeforeBind(ctx, nil, manifest, 0, nil, false)
+	}
+	check, release := s.gate.ReserveRestoreBeforeBind(manifest, s.effectiveListen())
+	return s.runGatePrebind(ctx, check, release)
+}
+
+func (s *Server) runGatePrebind(ctx context.Context, check func(context.Context) error, release func()) (func(), error) {
 	s.gatePrebind = make(chan struct{})
 	s.runtimeMu.Unlock()
 	err := check(ctx)

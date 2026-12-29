@@ -73,7 +73,7 @@ func TestV4GatePinnedRestartRequiresCommittedOutbound(t *testing.T) {
 		t.Helper()
 		pub := (daemonGateAdapter{server: f.server}).PublishedRoutes()[pinned.Name]
 		endpoint := f.server.gate.MihomoSOCKSEndpoint()
-		if pub.Status != "available" || endpoint == nil || endpoint.Fingerprint != f.server.coreSOCKSFingerprint {
+		if pub.Status != "available" || endpoint == nil || endpoint.Fingerprint != f.server.loadedSOCKSFingerprint() {
 			t.Fatalf("missing published route or loaded bridge: route=%+v bridge=%+v", pub, endpoint)
 		}
 		// The mock core owns the route listener and reloads the compiled
@@ -82,7 +82,7 @@ func TestV4GatePinnedRestartRequiresCommittedOutbound(t *testing.T) {
 		conn, err := tls.DialWithDialer(dialer, "tcp", endpoint.Listen, &tls.Config{
 			InsecureSkipVerify: true, // Verify the pin from the core activation.
 			VerifyConnection: func(state tls.ConnectionState) error {
-				if store.SHA256Hex(state.PeerCertificates[0].Raw) != f.server.coreSOCKSFingerprint {
+				if store.SHA256Hex(state.PeerCertificates[0].Raw) != f.server.loadedSOCKSFingerprint() {
 					return errors.New("bridge fingerprint mismatch")
 				}
 				return nil

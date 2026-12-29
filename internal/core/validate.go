@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/poryatlas/hoopa/internal/deps/binselect"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/store"
 	"go.yaml.in/yaml/v3"
@@ -34,7 +35,12 @@ func validationFailed(message string) error {
 // OpenMihomoBinary opens the external executable as a regular file and
 // records its identity. The caller retains the FD through validation and exec.
 func OpenMihomoBinary(binary string) (*os.File, platform.FileIdentity, error) {
-	path, err := exec.LookPath(binary)
+	return OpenMihomoBinaryFor(store.Paths{}, binary)
+}
+
+// OpenMihomoBinaryFor honors the selection for this workspace before PATH.
+func OpenMihomoBinaryFor(paths store.Paths, binary string) (*os.File, platform.FileIdentity, error) {
+	path, err := binselect.ResolveForLaunch(paths, "mihomo", binary)
 	if err != nil {
 		return nil, platform.FileIdentity{}, validationFailed("could not find the configured Mihomo binary")
 	}

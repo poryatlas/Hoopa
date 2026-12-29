@@ -161,17 +161,26 @@ func TestV2US2QuotaLifecycleMihomoScenarioB(t *testing.T) {
 	}
 	cut, err := time.Parse(time.RFC3339Nano, *fresh.SnapshotFetchedAt)
 	us1Must(t, err)
-	v2MihomoEventually(t, "metering checkpoint strictly after the quota cut", func() bool {
-		report := v2MihomoLiveUsage(t, f)
-		if report.LatestObservedAt == nil {
-			return false
-		}
-		stamp, err := time.Parse(time.RFC3339Nano, *report.LatestObservedAt)
-		us1Must(t, err)
-		return stamp.After(cut)
-	})
+	// Mihomo samples global and per-connection counters separately. Send each
+	// exact-attribution burst just after a fresh sample, while both are idle.
+	// A burst straddling a sample can legitimately be marked unattributed
+	// (see TestV2UnitMeterQuotaSamplingSkew).
+	sendChunk := func(body io.Reader, chunks chan<- string) {
+		t.Helper()
+		after := time.Now()
+		v2MihomoEventually(t, "fresh idle checkpoint after the quota cut", func() bool {
+			report := v2MihomoLiveUsage(t, f)
+			if report.LatestObservedAt == nil {
+				return false
+			}
+			stamp, err := time.Parse(time.RFC3339Nano, *report.LatestObservedAt)
+			us1Must(t, err)
+			return stamp.After(cut) && stamp.After(after) && time.Since(stamp) < time.Duration(sampleMS)*time.Millisecond/2
+		})
+		us2V2Chunk(t, body, chunks, payload)
+	}
 
-	us2V2Chunk(t, pinBody, pinChunks, payload)
+	sendChunk(pinBody, pinChunks)
 	pinnedCounts := v2MihomoCounts(v2MihomoConnections(t, controller))
 	v2MihomoAwaitUsage(t, f, pinnedCounts)
 	pinned := us2V2Show(t, f, "primary")
@@ -180,7 +189,7 @@ func TestV2US2QuotaLifecycleMihomoScenarioB(t *testing.T) {
 		t.Fatalf("known pinned stream did not accrue a clean quota delta: %+v", pinned)
 	}
 
-	us2V2Chunk(t, directBody, directChunks, payload)
+	sendChunk(directBody, directChunks)
 	directCounts := v2MihomoCounts(v2MihomoConnections(t, controller))
 	afterDirect := v2MihomoAwaitUsage(t, f, directCounts)
 	directQuota := us2V2Show(t, f, "primary")
@@ -245,7 +254,7 @@ func TestV2US2QuotaLifecycleMihomoScenarioB(t *testing.T) {
 	beforeNew := v2MihomoCounts(v2MihomoConnections(t, controller))
 	v2MihomoAwaitUsage(t, f, beforeNew)
 	newStart := us2V2Show(t, f, "primary")
-	us2V2Chunk(t, newBody, pinChunks, payload)
+	sendChunk(newBody, pinChunks)
 	afterNew := v2MihomoCounts(v2MihomoConnections(t, controller))
 	v2MihomoAwaitUsage(t, f, afterNew)
 	newQuota := us2V2Show(t, f, "primary")
