@@ -101,7 +101,7 @@ func (a App) Run(args []string) int {
 		}
 	}
 	switch rest[0] {
-	case "usage", "quota", "health", "events", "notify", "doctor", "gate":
+	case "deps", "usage", "quota", "health", "events", "notify", "doctor", "gate":
 		ctx, stop := WithSignalContext(context.Background())
 		defer stop()
 		inv.signalContext = ctx
@@ -159,6 +159,8 @@ func (a App) command(name string) Command {
 		return command
 	}
 	switch name {
+	case "deps":
+		return a.depsCommand
 	case "config":
 		return configCommand
 	case "completion":
@@ -312,6 +314,8 @@ func helpSynopsis(command []string) string {
 		op = command[1]
 	}
 	switch command[0] {
+	case "deps":
+		return depsSynopsis(op)
 	case "config":
 		if op == "init" || op == "show" {
 			return "hoopa config " + op + " [--json]"
@@ -444,7 +448,7 @@ func helpSynopsis(command []string) string {
 }
 
 func builtinCommands() []string {
-	return []string{"help", "version", "completion", "config", "route", "pool", "tailscale", "gate", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
+	return []string{"help", "version", "deps", "completion", "config", "route", "pool", "tailscale", "gate", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
 		"groups", "nodes", "delay", "best", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "breaker", "doctor"}
 }
 

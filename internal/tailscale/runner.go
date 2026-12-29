@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/deps/binselect"
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
@@ -28,6 +29,7 @@ const (
 // allowlisted environment, explicit --socket binding, bounded output reads,
 // and secret redaction on every diagnostic error.
 type Runner struct {
+	Paths        store.Paths
 	Binary       string
 	SocketPath   string
 	HomeDir      string
@@ -141,14 +143,13 @@ func (r Runner) binaryPath() (string, error) {
 	if strings.TrimSpace(bin) == "" {
 		bin = store.DefaultTailscaleBinary
 	}
-	resolved, err := exec.LookPath(bin)
+	resolved, err := binselect.ResolveForLaunch(r.Paths, "tailscale", bin)
 	if err != nil {
 		if r.ProviderMode == "userspace" && (errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)) {
 			return "", userspacePermissionError()
 		}
 		return "", store.ControlError("tailscale_binary_missing",
-			fmt.Sprintf("official tailscale binary %q not found on PATH", bin),
-			map[string]any{"binary": bin})
+			"official tailscale executable unavailable", nil)
 	}
 	return resolved, nil
 }

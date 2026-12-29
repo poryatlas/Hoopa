@@ -248,7 +248,7 @@ func (s *Server) planApply(ctx context.Context, work *activation, secret string,
 	if err != nil {
 		return applyPlan{}, err
 	}
-	plan.binary, plan.identity, err = core.OpenMihomoBinary(plan.candidate.Config.Core.Binary)
+	plan.binary, plan.identity, err = core.OpenMihomoBinaryFor(s.paths, plan.candidate.Config.Core.Binary)
 	if err != nil {
 		return applyPlan{}, err
 	}

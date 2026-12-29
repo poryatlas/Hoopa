@@ -491,7 +491,7 @@ func (s *Server) prepareLKG(ctx context.Context, work *activation, bundle store.
 	if binary == "" {
 		return nil, platform.FileIdentity{}, loadErr
 	}
-	file, identity, err := core.OpenMihomoBinary(binary)
+	file, identity, err := core.OpenMihomoBinaryFor(s.paths, binary)
 	if err != nil {
 		return nil, identity, err
 	}

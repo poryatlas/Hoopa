@@ -443,6 +443,7 @@ func (s *Server) handler() http.Handler {
 	api.HandleFunc("POST /v1/gate/login", s.handleGateLogin)
 	api.HandleFunc("POST /v1/gate/logout", s.handleGateLogout)
 	api.HandleFunc("/v1/gate/logs", v2GetHandler(s.handleGateLogs))
+	api.HandleFunc("GET /v1/deps/check", s.handleDepsCheck)
 	protected := s.authorize(api)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/v1/") {

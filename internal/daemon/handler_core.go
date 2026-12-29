@@ -275,7 +275,7 @@ func (s *Server) checkRestartTarget(ctx context.Context, id string) (rollbackTar
 	if err := s.validateSnapshotPorts(bundle.Manifest); err != nil {
 		return target, err
 	}
-	bin, identity, err := core.OpenMihomoBinary(cfg.Core.Binary)
+	bin, identity, err := core.OpenMihomoBinaryFor(s.paths, cfg.Core.Binary)
 	if err != nil {
 		return target, err
 	}

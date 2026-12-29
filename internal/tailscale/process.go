@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/deps/binselect"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -149,11 +150,10 @@ func StartUserspaceTailscaled(ctx context.Context, paths store.Paths, stateRoot 
 		secrets = append(append([]string(nil), secrets...), key)
 	}
 	bin := cfg.Userspace.EffectiveTailscaledBinary()
-	resolved, err := exec.LookPath(bin)
+	resolved, _, err := binselect.Resolve(paths, "tailscaled", bin)
 	if err != nil {
 		return nil, store.ControlError("tailscale_binary_missing",
-			fmt.Sprintf("official tailscaled binary %q not found on PATH", bin),
-			map[string]any{"binary": bin})
+			"official tailscaled executable unavailable", nil)
 	}
 
 	// Ensure private 0700 state, log, and runtime directories.

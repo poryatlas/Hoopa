@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/deps/binselect"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/policy"
 	"github.com/poryatlas/hoopa/internal/route"
@@ -535,6 +535,7 @@ func (m *Manager) runnerFor(cfg store.TailscaleConfig, mode, sockPath string) Ru
 	}
 	return Runner{
 		Binary:       cfg.Userspace.EffectiveTailscaleBinary(),
+		Paths:        m.paths,
 		SocketPath:   sockPath,
 		HomeDir:      homeDir,
 		Secrets:      m.authKeySecrets(cfg),
@@ -4082,15 +4083,16 @@ func (m *Manager) startUserspaceLocked(ctx context.Context, snap configSnapshot,
 			}
 		}
 	}
-	resolved, err := m.runnerFor(cfg, st.Mode, st.SocketPath).binaryPath()
-	if err != nil {
-		return err
+	st.TailscaleBinary, st.TailscaledBinary, err = binselect.LaunchPair(m.paths, cfg)
+	if errors.Is(err, fs.ErrPermission) {
+		return userspacePermissionError()
 	}
-	st.TailscaleBinary = resolved
-	st.TailscaledBinary, err = exec.LookPath(cfg.Userspace.EffectiveTailscaledBinary())
 	if err != nil {
-		return store.ControlError("tailscale_binary_missing", "official tailscaled binary not found", nil)
+		return store.ControlError("tailscale_binary_missing", "official tailscale and tailscaled executables required; run hoopa deps check --scenario gate", nil)
 	}
+	// Keep this launch on the same pair even if the user changes versions.
+	launchConfig := cfg
+	launchConfig.Userspace.TailscaledBinary = st.TailscaledBinary
 
 	m.closeGuardLocked()
 	m.activeLoginID, m.cancelLoginID = "", ""
@@ -4116,7 +4118,7 @@ func (m *Manager) startUserspaceLocked(ctx context.Context, snap configSnapshot,
 		reserved = append(reserved, leaseTargetPort(*m.opening))
 	}
 	m.gateMu.Unlock()
-	proc, err := StartUserspaceTailscaled(ctx, m.paths, m.state, cfg, cpURL, secrets, reserved...)
+	proc, err := StartUserspaceTailscaled(ctx, m.paths, m.state, launchConfig, cpURL, secrets, reserved...)
 	m.gateMu.Lock()
 	if previous != nil {
 		// Expiry may have updated the evidence while the CLI was unlocked.

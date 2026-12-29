@@ -143,7 +143,7 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 		return DryRunResult{}, err
 	}
 	defer scratch.Close()
-	binary, identity, err := core.OpenMihomoBinary(candidate.Config.Core.Binary)
+	binary, identity, err := core.OpenMihomoBinaryFor(paths, candidate.Config.Core.Binary)
 	if err != nil {
 		return DryRunResult{}, err
 	}
