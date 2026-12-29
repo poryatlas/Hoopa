@@ -58,12 +58,13 @@ type Options struct {
 }
 
 type Server struct {
-	paths      store.Paths
-	opts       Options
-	daemonLock *store.DaemonLock
-	state      *store.Root
-	discovery  store.DaemonDiscovery
-	shutdown   shutdownCoord
+	startupReport *startupReport
+	paths         store.Paths
+	opts          Options
+	daemonLock    *store.DaemonLock
+	state         *store.Root
+	discovery     store.DaemonDiscovery
+	shutdown      shutdownCoord
 
 	// Lock order: daemon flock, runtimeMu, config flock, probeBudgetMu.
 	runtimeMu           sync.Mutex
@@ -278,6 +279,7 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, s.stopTelemetry()) }()
+	s.restoreCoreOnStartup(ctx)
 	s.startGateEventReplay()
 	if err := runtime.WriteJSONAtomic(store.DaemonDiscoveryFile, s.discovery); err != nil {
 		return errors.Join(err, s.removeDiscovery(runtime))
@@ -445,6 +447,8 @@ func (s *Server) handler() http.Handler {
 	api.HandleFunc("/v1/gate/logs", v2GetHandler(s.handleGateLogs))
 	api.HandleFunc("GET /v1/deps/check", s.handleDepsCheck)
 	api.HandleFunc("/v1/notify/replay", s.handleNotifyReplay)
+	api.HandleFunc("GET /v1/history", s.handleHistory)
+	api.HandleFunc("POST /v1/history/restore", s.handleRestoreHistory)
 	protected := s.authorize(api)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/v1/") {

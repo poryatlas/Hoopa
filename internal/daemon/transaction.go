@@ -612,6 +612,30 @@ func routesFromManifest(manifest store.RuntimeSnapshot) map[string]store.ActiveR
 
 func healthyState(current store.RuntimeState, manifest store.RuntimeSnapshot, provenanceID string) store.RuntimeState {
 	now := time.Now().UTC()
+	// Rotate the history in the same W2 commit as the new LKG. An aborted
+	// candidate, WAL replay or same-snapshot restart must never create a version.
+	if current.LKGSnapshotID != manifest.SnapshotID {
+		history := make([]store.SnapshotHistoryEntry, 0, store.MaxHistory)
+		if current.LKGSnapshotID != "" && current.LKGVerifiedAt != nil {
+			entry := store.SnapshotHistoryEntry{
+				SnapshotID: current.LKGSnapshotID, ProvenanceID: current.LKGProvenanceID,
+				VerifiedAt: *current.LKGVerifiedAt,
+			}
+			if proof := current.UserspaceOutbound; proof != nil && proof.SnapshotID == entry.SnapshotID {
+				entry.UserspaceOutbound = proof
+			}
+			history = append(history, entry)
+		}
+		for _, entry := range current.History {
+			if len(history) == store.MaxHistory {
+				break
+			}
+			if entry.SnapshotID != manifest.SnapshotID {
+				history = append(history, entry)
+			}
+		}
+		current.History = history
+	}
 	current.ActiveSnapshotID, current.LKGSnapshotID = manifest.SnapshotID, manifest.SnapshotID
 	current.ActiveProvenanceID, current.LKGProvenanceID = provenanceID, provenanceID
 	current.VerifiedAt, current.LKGVerifiedAt = &now, &now

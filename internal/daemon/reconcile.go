@@ -45,6 +45,11 @@ func (s *Server) startup(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if tx != nil {
+		if s.startupReport != nil {
+			// The original transaction owns recovery, especially a pending stop.
+			s.startupReport.snapshotID = ""
+			s.startupReport.Reason = "transaction_recovery"
+		}
 		if s.current.CommittedTxID != tx.TxID {
 			// Recovery has to confirm the WAL directory sync even after a
 			// crash that lost the prior daemon's in-memory durability flags.
@@ -102,6 +107,9 @@ func (s *Server) bindConfig(ctx context.Context) (string, error) {
 		return "", err
 	}
 	s.publishMemory(current)
+	if cfg.Core.Startup == "restore" {
+		s.startupReport = planStartup(current)
+	}
 	return address.String(), nil
 }
 

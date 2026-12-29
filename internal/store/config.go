@@ -299,6 +299,7 @@ type DaemonConfig struct {
 }
 
 type CoreConfig struct {
+	Startup          string         `yaml:"startup,omitempty"`
 	Binary           string         `yaml:"binary"`
 	ControllerListen string         `yaml:"controller_listen"`
 	ListenerBind     string         `yaml:"listener_bind"`
@@ -445,6 +446,11 @@ func (c Config) ValidateWithDaemonListen(daemonOverride string) error {
 	}
 	if daemon.Port() == controller.Port() {
 		return invalidf("daemon.listen and core.controller_listen share port %d", daemon.Port())
+	}
+	switch c.Core.Startup {
+	case "", "manual", "restore":
+	default:
+		return invalidf("core.startup must be manual or restore")
 	}
 	if c.Core.Binary == "" {
 		return invalidf("core.binary must name the Mihomo executable")

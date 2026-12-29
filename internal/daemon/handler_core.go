@@ -361,6 +361,24 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 		return zero, err
 	}
 	bundle := target.bundle
+	if mode != "stop" {
+		if err := s.checkSnapshotBreakers(bundle.Manifest); err != nil {
+			return zero, err
+		}
+	}
+	if target.restore != nil {
+		if s.gate != nil {
+			if err := s.gate.CheckRestoreLeases(bundle.Manifest); err != nil {
+				return zero, err
+			}
+		}
+		if err := s.checkRestoreReferences(lock, bundle, *target.restore, &target); err != nil {
+			return zero, err
+		}
+		if err := checkRestorePorts(ctx, work, bundle.Manifest); err != nil {
+			return zero, err
+		}
+	}
 	provID := target.provenanceID
 	if stage && provID != "" {
 		existingProv, err := store.ReadProvenance(s.state, provID)
@@ -416,6 +434,9 @@ func (s *Server) activateManagedCore(ctx context.Context, operation, mode string
 	if mode == "restart" {
 		err = s.stopAndDrain(settlement, work)
 	}
+	if err == nil && target.restore != nil && s.gate != nil {
+		err = s.gate.CheckRestoreLeases(bundle.Manifest)
+	}
 	if err == nil {
 		err = s.launch(settlement, tx, work, target.binary, bundle)
 	}
@@ -429,7 +450,15 @@ func (s *Server) activateManagedCore(ctx context.Context, operation, mode string
 	if err != nil {
 		result, err = s.rollbackOrIsolate(settlement, tx, false, work, err, retained, nil)
 	} else {
-		result, err = s.finishTransaction(tx, healthyState(s.current, bundle.Manifest, tx.CandidateProvenanceID), work, "applied", false, nil)
+		next := healthyState(s.current, bundle.Manifest, tx.CandidateProvenanceID)
+		if target.restore != nil {
+			next.UserspaceOutbound = target.restore.UserspaceOutbound
+		}
+		priorOutbound := s.current.UserspaceOutbound
+		result, err = s.finishTransaction(tx, next, work, "applied", false, nil)
+		if err == nil && target.restore != nil && s.gate != nil {
+			s.gate.RebindRestoredOutbound(priorOutbound)
+		}
 	}
 	if err != nil {
 		return nil, err

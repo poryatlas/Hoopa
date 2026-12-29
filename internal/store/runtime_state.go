@@ -19,7 +19,19 @@ const (
 	ApplyTxFile      = "apply-tx.json"
 )
 
+// SnapshotHistoryEntry is a reference to a previously verified runtime. Never
+// retain desired config, credentials or Gate leases in the history index.
+type SnapshotHistoryEntry struct {
+	SnapshotID        string                      `json:"snapshot_id"`
+	ProvenanceID      string                      `json:"provenance_id,omitempty"`
+	VerifiedAt        time.Time                   `json:"verified_at"`
+	UserspaceOutbound *CommittedUserspaceOutbound `json:"userspace_outbound,omitempty"`
+}
+
+const MaxHistory = 10
+
 type RuntimeState struct {
+	History            []SnapshotHistoryEntry      `json:"history,omitempty"`
 	ConfigDir          string                      `json:"config_dir"`
 	Generation         uint64                      `json:"generation"`
 	CommittedTxID      string                      `json:"committed_tx_id"`
@@ -357,6 +369,18 @@ func readRuntimeState(root *Root) (RuntimeState, []byte, error) {
 }
 
 func (s RuntimeState) validatePublished() error {
+	if len(s.History) > MaxHistory {
+		return invalidf("state.json history exceeds its retention limit")
+	}
+	seen := map[string]bool{s.LKGSnapshotID: true}
+	for _, item := range s.History {
+		if seen[item.SnapshotID] || !isLowerHex(item.SnapshotID, 16) || item.VerifiedAt.IsZero() ||
+			(item.ProvenanceID != "" && !IsSHA256(item.ProvenanceID)) ||
+			(item.UserspaceOutbound != nil && item.UserspaceOutbound.SnapshotID != item.SnapshotID) {
+			return invalidf("state.json contains an invalid history reference")
+		}
+		seen[item.SnapshotID] = true
+	}
 	switch s.CoreHealth {
 	case "stopped", "healthy", "degraded", "isolated":
 	default:

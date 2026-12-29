@@ -2675,7 +2675,18 @@ func (m *Manager) prepareModeLocked(ctx context.Context, cfg store.TailscaleConf
 
 // ReconcileAfterApply uses only the configuration captured by the committed apply.
 func (m *Manager) ReconcileAfterApply(ctx context.Context, publication *ApplyPublication) error {
-	return m.reconcileApply(ctx, nil, publication)
+	if err := m.reconcileApply(ctx, nil, publication); err != nil {
+		return err
+	}
+	// Reconciliation pauses forwarding and discards the previous policy.
+	// Refresh through the same bounded probe as maintenance before reporting
+	// readiness. A failed or superseded probe still cannot permit forwarding.
+	if publication != nil && publication.UsesUserspaceOutbound() && publication == m.committedApply.Load() && publication == m.verifiedApply.Load() {
+		if guard := m.publishedGuard.Load(); guard != nil {
+			guard.refresh(ctx)
+		}
+	}
+	return nil
 }
 
 // ReconcileDesired reconciles a standalone manager without an apply transaction.

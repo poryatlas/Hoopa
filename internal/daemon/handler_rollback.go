@@ -84,6 +84,7 @@ func (s *Server) readApplyLast(draining bool) (any, error) {
 }
 
 type rollbackResult struct {
+	AlreadyLKG        bool                   `json:"already_lkg,omitempty"`
 	Operation         string                 `json:"operation"`
 	Outcome           string                 `json:"outcome"`
 	Generation        uint64                 `json:"generation"`
@@ -101,12 +102,14 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		if err := s.reconcileOrBlockPendingTx(ctx, true); err != nil {
 			return nil, err
 		}
+		alreadyLKG := len(s.current.History) != 0 && s.current.CoreHealth == "healthy" && s.current.ActiveSnapshotID == s.current.LKGSnapshotID
 		result, err := s.rollback(ctx)
 		if err != nil {
 			return nil, err
 		}
 		return rollbackResult{
-			Operation: result.record.Operation, Outcome: result.record.Outcome,
+			AlreadyLKG: alreadyLKG,
+			Operation:  result.record.Operation, Outcome: result.record.Outcome,
 			Generation: result.Generation, SnapshotID: result.SnapshotID,
 			VerifiedListeners: result.VerifiedListeners, FallbackNotices: result.FallbackNotices,
 		}, nil
@@ -116,6 +119,9 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 // rollbackTarget records explicit rollback preflight. A corrupt target keeps
 // any verified manifest for reservations when rollback must isolate the core.
 type rollbackTarget struct {
+	// Only history and automatic cold starts require a fresh check against
+	// today's outbound declarations under the final publication lock.
+	restore      *store.SnapshotHistoryEntry
 	bundle       store.SnapshotBundle
 	provenanceID string
 	binary       *os.File
@@ -269,6 +275,11 @@ func (s *Server) beginRollback(ctx context.Context, work *activation, lkgID stri
 		return zero, err
 	}
 	manifest := target.bundle.Manifest
+	if target.mode != "" {
+		if err := s.checkSnapshotBreakers(manifest); err != nil {
+			return zero, err
+		}
+	}
 	manifest.SnapshotID = lkgID
 	mode := target.mode
 	switch {

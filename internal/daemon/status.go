@@ -183,6 +183,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if h := s.notificationHealth(r.Context()); h.State != "unconfigured" || h.Pending+h.Failed > 0 {
 		result["notify"] = h
 	}
+	if s.startupReport != nil {
+		result["startup"] = s.startupReport
+	}
 	writeSuccess(w, result)
 }
 

@@ -56,6 +56,7 @@ func TestUS2IdempotentApplyAndVerifiedRollback(t *testing.T) {
 		{"09_xdg_cache_wipe", us2CacheWipe},
 		{"10_disconnected_client", us2DisconnectedClient},
 		{"11_dryrun_shutdown", us2DryRunShutdown},
+		{"12_history_and_startup", us2HistoryAndStartup},
 	} {
 		t.Run(tc.name, func(t *testing.T) { tc.run(t, cli) })
 	}
