@@ -312,3 +312,100 @@ func TestDepsUnsafeDirectoriesAndArchives(t *testing.T) {
 		t.Fatal("state write followed symlink")
 	}
 }
+
+func TestDepsStrictSelection(t *testing.T) {
+	p := workspace(t)
+	r, ok := binselect.Find("tailscale", "")
+	if !ok {
+		t.Fatal("missing release")
+	}
+	root, err := store.OpenRoot(binselect.Dir(p, r.Tool), true)
+	must(t, err)
+	defer root.Close()
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	for _, name := range []string{"tailscale", "tailscaled"} {
+		must(t, os.WriteFile(filepath.Join(dir, name), []byte("fixture"), 0700))
+	}
+	version := `"` + r.Version + `"`
+	for _, data := range []string{
+		`{"previous":` + version + `}`,
+		`{"current":` + version + `}`,
+		`{"current":null,"previous":` + version + `}`,
+		`{"current":` + version + `,"previous":null}`,
+		`{"current":false,"previous":` + version + `}`,
+		`{"current":` + version + `,"previous":[]}`,
+		`{"current":"","previous":` + version + `,"extra":true}`,
+		`{"Current":"","previous":` + version + `}`,
+		`{"current":` + version + `,"current":"","previous":` + version + `}`,
+		`{"current":"","previous":"","previ\u006fus":` + version + `}`,
+	} {
+		must(t, root.WriteFileAtomic("selected.json", []byte(data), 0600))
+		if _, err := binselect.Read(p, r.Tool); !errors.Is(err, binselect.ErrInvalid) {
+			t.Fatalf("selection %s: %v", data, err)
+		}
+		if UserspaceAvailable(p, store.DefaultTailscaleConfig()) {
+			t.Fatalf("invalid selection fell through to PATH: %s", data)
+		}
+	}
+	resolve := binselect.NewResolver(p)
+	// An atomic replacement between lookups must not change the first
+	// result, even if it was an error. A new operation sees the repair.
+	if _, _, err := resolve("tailscale", ""); !errors.Is(err, binselect.ErrInvalid) {
+		t.Fatalf("unexpected CLI error: %v", err)
+	}
+	must(t, root.WriteJSONAtomic("selected.json", binselect.Selection{Previous: r.Version}))
+	if _, _, err := resolve("tailscaled", ""); !errors.Is(err, binselect.ErrInvalid) {
+		t.Fatalf("selection changed during lookup: %v", err)
+	}
+	if !UserspaceAvailable(p, store.DefaultTailscaleConfig()) {
+		t.Fatal("explicit PATH selection ignored")
+	}
+}
+
+func TestDepsCheckReadsPairOnce(t *testing.T) {
+	p := workspace(t)
+	root, err := store.OpenRoot(binselect.Dir(p, "tailscale"), true)
+	must(t, err)
+	defer root.Close()
+	must(t, root.WriteFileAtomic("selected.json", []byte(`{"current":null}`), 0600))
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	must(t, err)
+	defer unix.Close(fd)
+	// Observe both open and close so repeated opens cannot coalesce.
+	_, err = unix.InotifyAddWatch(fd, filepath.Join(root.Path(), "selected.json"), unix.IN_OPEN|unix.IN_CLOSE_NOWRITE)
+	must(t, err)
+	report, err := Check(t.Context(), p, "gate")
+	must(t, err)
+	var events [8 * unix.SizeofInotifyEvent]byte
+	if n, err := unix.Read(fd, events[:]); err != nil || n != 2*unix.SizeofInotifyEvent {
+		t.Fatalf("expected one open and close, got %d event bytes: %v", n, err)
+	}
+	if report.Binaries[1].Status != "invalid_managed" || report.Binaries[2].Status != "invalid_managed" {
+		t.Fatalf("inconsistent managed errors: %+v", report)
+	}
+	config, err := store.OpenRoot(p.ConfigDir, true)
+	must(t, err)
+	defer config.Close()
+	cfg := store.DefaultTailscaleConfig()
+	cfg.Mode = "userspace"
+	cfg.Userspace.TailscaledBinary = filepath.Join(p.Root, "missing-daemon")
+	must(t, store.WriteTailscaleConfig(config, cfg))
+	report, err = Check(t.Context(), p, "gate")
+	must(t, err)
+	if report.Binaries[1].Status != "invalid_managed" || report.Binaries[2].Source != "configured" || report.Binaries[2].Status != "missing" {
+		t.Fatalf("managed error masked configured daemon: %+v", report)
+	}
+	_, err = unix.Read(fd, events[:])
+	must(t, err)
+	cfg.Userspace.TailscaleBinary = filepath.Join(p.Root, "missing-cli")
+	must(t, store.WriteTailscaleConfig(config, cfg))
+	report, err = Check(t.Context(), p, "gate")
+	must(t, err)
+	if report.Binaries[1].Source != "configured" || report.Binaries[2].Source != "configured" {
+		t.Fatalf("explicit paths ignored: %+v", report)
+	}
+	if _, err := unix.Read(fd, events[:]); !errors.Is(err, unix.EAGAIN) {
+		t.Fatalf("explicit paths should not read selection: %v", err)
+	}
+}

@@ -2,8 +2,10 @@
 package binselect
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -93,6 +95,37 @@ type Selection struct {
 	Previous string `json:"previous"`
 }
 
+// An explicit empty string means PATH. Missing, null or ambiguous fields
+// must never silently select an executable outside the managed directory.
+func (s *Selection) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return ErrInvalid
+	}
+	fields := make(map[string]string, 2)
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil || (key != "current" && key != "previous") {
+			return ErrInvalid
+		}
+		name := key.(string)
+		if _, duplicate := fields[name]; duplicate {
+			return ErrInvalid
+		}
+		value, err := dec.Token()
+		version, ok := value.(string)
+		if err != nil || !ok {
+			return ErrInvalid
+		}
+		fields[name] = version
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || len(fields) != 2 {
+		return ErrInvalid
+	}
+	*s = Selection{Current: fields["current"], Previous: fields["previous"]}
+	return nil
+}
+
 func Dir(p store.Paths, tool string) string { return filepath.Join(p.StateDir, "deps", tool) }
 
 var ErrInvalid = fmt.Errorf("%w: invalid managed dependency or selection", store.ErrValidation)
@@ -131,26 +164,32 @@ func Read(p store.Paths, tool string) (Selection, error) {
 
 // Resolve never falls back to PATH if a configured or managed binary fails.
 func Resolve(p store.Paths, name, configured string) (path, source string, err error) {
-	tool := name
-	if name == "tailscaled" {
-		tool = "tailscale"
-	}
-	if configured != "" && configured != name {
-		path, err = exec.LookPath(configured)
-		return path, "configured", err
-	}
-	s, err := Read(p, tool)
-	if err != nil {
-		return "", "managed", err
-	}
-	return s.lookup(p, name, configured)
+	return NewResolver(p)(name, configured)
 }
 
-func (s Selection) lookup(p store.Paths, name, configured string) (path, source string, err error) {
-	if configured != "" && configured != name {
-		path, err = exec.LookPath(configured)
-		return path, "configured", err
+// NewResolver scopes a Tailscale selection to one check or launch. Read it
+// lazily so explicit paths never require access to managed state.
+func NewResolver(p store.Paths) func(name, configured string) (path, source string, err error) {
+	tailscale := sync.OnceValues(func() (Selection, error) { return Read(p, "tailscale") })
+	return func(name, configured string) (path, source string, err error) {
+		if configured != "" && configured != name {
+			path, err = exec.LookPath(configured)
+			return path, "configured", err
+		}
+		var s Selection
+		if name == "tailscale" || name == "tailscaled" {
+			s, err = tailscale()
+		} else {
+			s, err = Read(p, name)
+		}
+		if err != nil {
+			return "", "managed", err
+		}
+		return s.lookup(p, name)
 	}
+}
+
+func (s Selection) lookup(p store.Paths, name string) (path, source string, err error) {
 	if s.Current == "" {
 		path, err = exec.LookPath(name)
 		return path, "path", err
@@ -259,18 +298,12 @@ func Verify(dir string, r Release, name string, hash bool) error {
 // explicit executable still takes precedence independently for each tool.
 func Pair(p store.Paths, cfg store.TailscaleConfig) (cli, daemon string, err error) {
 	u := cfg.Userspace
-	var s Selection
-	if u.EffectiveTailscaleBinary() == "tailscale" || u.EffectiveTailscaledBinary() == "tailscaled" {
-		s, err = Read(p, "tailscale")
-		if err != nil {
-			return "", "", err
-		}
-	}
-	cli, _, err = s.lookup(p, "tailscale", u.EffectiveTailscaleBinary())
+	resolve := NewResolver(p)
+	cli, _, err = resolve("tailscale", u.EffectiveTailscaleBinary())
 	if err != nil {
 		return "", "", err
 	}
-	daemon, _, err = s.lookup(p, "tailscaled", u.EffectiveTailscaledBinary())
+	daemon, _, err = resolve("tailscaled", u.EffectiveTailscaledBinary())
 	return
 }
 

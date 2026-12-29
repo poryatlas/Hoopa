@@ -101,6 +101,7 @@ func Check(ctx context.Context, paths store.Paths, scenario string) (Report, err
 	if state != nil {
 		defer state.Close()
 	}
+	resolve := binselect.NewResolver(paths)
 	for _, input := range []struct {
 		name, setting string
 		required      bool
@@ -113,7 +114,7 @@ func Check(ctx context.Context, paths store.Paths, scenario string) (Report, err
 			return rep, ctx.Err()
 		}
 		b := Binary{Name: input.name, Required: input.required, Runtime: "unknown"}
-		path, source, err := binselect.Resolve(paths, b.Name, input.setting)
+		path, source, err := resolve(b.Name, input.setting)
 		b.Source = source
 		switch {
 		case errors.Is(err, os.ErrPermission):
