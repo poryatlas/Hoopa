@@ -67,6 +67,8 @@ hoopa telemetry restore --dry-run --json
 
 For a previous backup, set `backup` to its directory name and append `--from "$backup"` to both restore commands. Recovery uses the published image in that directory. Check `gap_start` and `gap_end`. Only if you accept this possible loss window, run `hoopa telemetry restore --apply --json`. It backs up originals again, preserves independent breaker restrictions and marks restored pending or in-flight deliveries unconfirmed. If interrupted, repeat the check first.
 
+Hoopa checks the selected backup and the current readable snapshot against the independent breaker ledger. An active restriction must still be covered or have a later recorded reset. Recovery closes expired and reset incidents without sending a notification. If the backup could lose delivery evidence and allow duplicates, both preview and apply refuse it with exit 8. Try the current snapshot or a newer verified backup. Keep the ledger and original databases intact.
+
 After `applied=true`, restart the daemon using its original launch method. Inspect `hoopa breaker list` and `hoopa usage --window month --json` for restrictions and gaps. Keep the recovery plan in the backup even if no prior metering segment existed.
 
 ## Restore service after SSH logout or reboot
@@ -93,7 +95,7 @@ hoopa rollback list
 hoopa rollback diff previous
 ```
 
-Use `hoopa rollback previous` after accepting the restart impact. For a specific entry, set `snapshot` to its listed ID, inspect `hoopa rollback diff "$snapshot"` and run `hoopa rollback --to "$snapshot"`. Verify the active ID and ports. Restore leaves disk declarations unchanged and does not restore Gate leases. Reconcile the declarations and inspect `hoopa apply --dry-run` before publishing again. Keep active breakers in force.
+Use `hoopa rollback previous` after accepting the restart impact. For a specific entry, set `snapshot` to its listed ID, inspect `hoopa rollback diff "$snapshot"` and run `hoopa rollback --to "$snapshot"`. Verify the active ID and ports. Restore leaves disk declarations unchanged and does not restore Gate leases. Reconcile the declarations and inspect `hoopa apply --dry-run` before publishing again. Keep active breakers in force. A port conflict with a Gate leaves the existing mapping in place. If the core was stopped before a failed history restore, it stays stopped. Check the cause before trying a manual start. Let the current daemon finish any pending recovery before switching back to an older version.
 
 **Dependency selection.** If an upgrade caused the failure, inspect the selected and running versions.
 

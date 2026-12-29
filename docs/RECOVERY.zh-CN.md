@@ -67,6 +67,8 @@ hoopa telemetry restore --dry-run --json
 
 如需使用先前的备份，将变量 `backup` 设为其目录名，在预览和正式恢复命令后都加上 `--from "$backup"`。恢复使用该目录中已发布的只读快照。检查 `gap_start` 和 `gap_end`，确认可接受这个可能丢失记录的时间段后，再执行 `hoopa telemetry restore --apply --json`。命令会再次备份原文件，保留独立的熔断限制，并将快照中待投递或投递中的通知标记为未确认。若中途被打断，先重新检查。
 
+Hoopa 会用独立熔断账本核对所选备份和当前可读的快照。账本必须仍能覆盖生效中的限制，或留有更晚的重置记录。恢复会关闭已过期或已重置的事件，不会发送通知。如果使用备份可能丢失投递记录并导致重复发送，预览和执行都会以 8 退出。请尝试当前快照或更新的已验证备份，并保留账本和原始数据库。
+
 确认 `applied=true` 后，用原方式启动守护进程。通过 `hoopa breaker list` 和 `hoopa usage --window month --json` 检查限制和计量缺口。即使此前没有计量分段，也应保留备份中的恢复计划。
 
 ## SSH 退出或重启后恢复服务
@@ -93,7 +95,7 @@ hoopa rollback list
 hoopa rollback diff previous
 ```
 
-确认可接受核心重启的影响后，执行 `hoopa rollback previous`。如需指定某一版，把变量 `snapshot` 设为列表中的快照 ID，先用 `hoopa rollback diff "$snapshot"` 检查，再执行 `hoopa rollback --to "$snapshot"`。核对活动快照 ID 和端口。恢复操作保留磁盘声明，不会恢复 Gate 租约。再次发布前，先核对并修正声明，再查看 `hoopa apply --dry-run` 的结果。保留正在生效的熔断限制。
+确认可接受核心重启的影响后，执行 `hoopa rollback previous`。如需指定某一版，把变量 `snapshot` 设为列表中的快照 ID，先用 `hoopa rollback diff "$snapshot"` 检查，再执行 `hoopa rollback --to "$snapshot"`。核对活动快照 ID 和端口。恢复操作保留磁盘声明，不会恢复 Gate 租约。再次发布前，先核对并修正声明，再查看 `hoopa apply --dry-run` 的结果。保留正在生效的熔断限制。端口与 Gate 冲突时，现有映射会保留。如果恢复前核心已停止，恢复失败后核心仍会保持停止。手动启动前先排查原因。切回旧版前，先让当前版本的守护进程处理完未完成的恢复事务。
 
 **依赖选择。** 若升级引发故障，先核对已选版本和实际运行版本。
 

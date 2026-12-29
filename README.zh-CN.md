@@ -282,7 +282,7 @@ hoopa doctor --route private-net
 
 **两者共用。** 在已登录的出站节点上执行上面的 `gate open`、`audit` 和 `close`，关闭入口后再次核对出站。未配置 Exit Node 时，仅测试获准访问的私网目标。Hoopa 负责定时撤销后台 Serve 映射。异常停机期间，映射可能在到期后继续生效。重启后检查 `hoopa gate audit`，用 `hoopa gate reap` 重试待清理项。
 
-`apply` 的 `ok=true` 表示发布成功，`available` 保留原路由语义。检查 `data.readiness` 或状态中的 `data.routes[].readiness`，区分监听、依赖、认证和出站。混合池可能为 `partial`。本机 `ready` 仍需要真实目标验证。给 `apply`、`status` 或 `doctor` 加上 `--require-ready`，未就绪或无法确认时返回 6。发布后的检查失败会保留已提交的快照和成功响应。`apply --route` 只限定检查范围，仍然发布全部变更。
+`apply` 的 `ok=true` 表示发布成功，`available` 保留原路由语义。检查 `data.readiness` 或状态中的 `data.routes[].readiness`，区分监听、依赖、认证和出站。混合池可能为 `partial`。只有直连或拒绝规则时，没有可验证的代理出口。选择器写入尚未确认，或私有用户态桥接缺失时，受影响的路由无法通过严格检查。本机 `ready` 仍需要真实目标验证。给 `apply`、`status` 或 `doctor` 加上 `--require-ready`，未就绪或无法确认时返回 6。发布后的检查失败会保留已提交的快照和成功响应。`apply --route` 只限定检查范围，仍然发布全部变更。
 
 `hoopa gate login` 会先显示认证 URL，再等待登录。按 Ctrl+C 或登录超时会清理当前登录尝试中尚未认证的仅 Gate 进程。`hoopa gate status --netcheck --json` 会省略未测量的字段，并通过 `netcheck_error` 报告探测失败。对等节点路径区分直连、对等中继、DERP、空闲和未知。
 

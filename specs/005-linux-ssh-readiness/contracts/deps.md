@@ -91,7 +91,7 @@ resolved as an installed version.
 
 An explicit path or custom command name takes precedence over the workspace
 selection. Default tool names resolve through that selection, then PATH when
-there is no selection. A broken selection never silently falls through.
+there is no selection. A broken selection never silently falls through. Both fields must be present exactly once as strings. Only an explicit empty string selects PATH in an existing record. Each Tailscale check or launch resolves the managed pair from a single read.
 `--no-select` stops after installation. Selecting another managed Mihomo checks
 the active snapshot, if present, with that binary and the existing validator.
 The normal publication checks still apply to future changes.
