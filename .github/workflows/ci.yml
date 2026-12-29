@@ -25,6 +25,9 @@ jobs:
           empty_tree=$(git hash-object -t tree /dev/null)
           git diff-tree --check "$empty_tree" HEAD
 
+      - name: Verify test evidence redaction
+        run: python3 -B scripts/test_check_test_evidence.py
+
       - name: Check tracked paths for forbidden temporary or runtime files
         run: |
           bad=""
