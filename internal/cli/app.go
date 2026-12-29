@@ -161,6 +161,8 @@ func (a App) command(name string) Command {
 	switch name {
 	case "deps":
 		return a.depsCommand
+	case "telemetry":
+		return a.telemetryCommand
 	case "config":
 		return configCommand
 	case "completion":
@@ -316,6 +318,8 @@ func helpSynopsis(command []string) string {
 	switch command[0] {
 	case "deps":
 		return depsSynopsis(op)
+	case "telemetry":
+		return telemetryUsage
 	case "config":
 		if op == "init" || op == "show" {
 			return "hoopa config " + op + " [--json]"
@@ -448,7 +452,7 @@ func helpSynopsis(command []string) string {
 }
 
 func builtinCommands() []string {
-	return []string{"help", "version", "deps", "completion", "config", "route", "pool", "tailscale", "gate", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
+	return []string{"help", "version", "telemetry", "deps", "completion", "config", "route", "pool", "tailscale", "gate", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
 		"groups", "nodes", "delay", "best", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "breaker", "doctor"}
 }
 

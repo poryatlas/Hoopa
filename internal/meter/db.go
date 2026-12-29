@@ -51,6 +51,11 @@ func Open(ctx context.Context, stateRoot *store.Root) (*Store, error) {
 	if stateRoot == nil {
 		return nil, errors.New("telemetry store requires a state root")
 	}
+	// A published image proves this home was initialized. Do not replace
+	// the last recovery source with a fresh empty schema after a lost live DB.
+	if err := checkLivePresence(stateRoot); err != nil {
+		return nil, err
+	}
 	dbPath := filepath.Join(stateRoot.Path(), TelemetryDBFile)
 	if err := ensurePrivateDBFile(stateRoot, TelemetryDBFile); err != nil {
 		return nil, err
