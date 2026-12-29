@@ -60,6 +60,12 @@ For a first install there is no backup. To undo it, check that `~/.local/bin/hoo
 
 No Go installation is required. Install official Mihomo separately for managed routes and the official Tailscale tools for Tailscale features. Each archive includes the source commit and toolchain in `BUILD-INFO`.
 
+**After installation**
+
+- [Set up your shell](#first-run-and-shell-completion) and [switch session routes](#route-and-session-management).
+- [Diagnose a route](#extensible-launch-profiles-and-layered-diagnostics) or [check usage and alerts](#v02-metering-health-and-alerts).
+- [Set up Tailscale egress or temporary inbound access](#unified-tailscale-egress-and-time-bounded-gate-v03).
+
 ## Build and test on Linux
 
 Install Go 1.24 or later. Managed routes use the official unmodified Mihomo binary.
