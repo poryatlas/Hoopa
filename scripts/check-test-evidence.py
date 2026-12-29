@@ -57,6 +57,7 @@ TIER1 = (
     ("internal/platform", "TestV2UnitPlatformProc*"),
     ("internal/sub", "TestV2UnitSub*"),
     ("internal/meter", "TestV2UnitMeter*"),
+    ("internal/meter", "TestV2UnitMeterQuotaSamplingSkew"),
     ("internal/health", "TestV2UnitHealth*"),
     ("internal/notify", "TestV2UnitNotify*"),
     ("internal/daemon", "TestV2ContractRegression*"),
