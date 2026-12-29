@@ -459,3 +459,18 @@ func doctorConnectionCases(t *testing.T) {
 		})
 	}
 }
+
+func TestSSHDoctorStrictOffline(t *testing.T) {
+	f := us3NewCLI(t, filepath.Join(t.TempDir(), "home"))
+	f.call(0, "route", "add", "unpublished", "--type", "rule-routed", "--rule-mode", "rules", "--default-target", "REJECT", "--port", "28181")
+	f.call(ExitRuntime, "doctor", "--offline", "--json")
+	out, _ := f.call(ExitRouteUnavailable, "doctor", "--offline", "--require-ready", "--json")
+	if r := us3JSON[doctor.Report](t, out); len(r.Routes) != 1 || r.Routes[0].Availability.Reason != "unpublished" {
+		t.Fatalf("lost diagnostic details %s", out)
+	}
+	f.app.Stdout = us3WriterFunc(func([]byte) (int, error) { return 0, io.ErrClosedPipe })
+	f.call(ExitRuntime, "doctor", "--offline", "--require-ready", "--json")
+	f.app.Stdout = &f.stdout
+	us3Write(t, filepath.Join(f.paths.ConfigDir, store.RoutesFile), "malformed: [", 0600)
+	f.call(ExitValidation, "doctor", "--offline", "--require-ready", "--json")
+}

@@ -131,7 +131,7 @@ type Server struct {
 
 	gate                 *tailscale.Manager
 	gateEvents           gateEventQueue
-	coreSOCKSFingerprint string // guarded by runtimeMu
+	coreSOCKSFingerprint atomic.Pointer[string] // sampled by read-only route views
 }
 
 type shutdownCoord struct {

@@ -2,14 +2,18 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 )
@@ -158,4 +162,101 @@ func TestSSHReadinessAfterPublication(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSSHReadinessSelectorChain(t *testing.T) {
+	parent, child, leaf := "hoopa-pool::parent", "hoopa-pool::child", "leaf"
+	groups := []groupView{
+		{GroupName: parent, Now: &child, ResolvedNode: &leaf, ResolvedChain: []string{child, leaf}, SelectionSynced: true},
+		{GroupName: child, Now: &leaf},
+		{GroupName: "other", Now: &leaf, SelectionSynced: true},
+	}
+	if got := verifiedSelections(groups); len(got) != 1 || got["other"] != leaf {
+		t.Fatalf("unconfirmed child: %v", got)
+	}
+	groups[1].SelectionSynced = true
+	if got := verifiedSelections(groups); len(got) != 3 || got[parent] != leaf {
+		t.Fatalf("confirmed chain: %v", got)
+	}
+}
+
+func TestSSHReadinessAfterLostSelectorReply(t *testing.T) {
+	ports := us1Ports(t, 3)
+	a, b, custom := contractRoute("a", ports[0]), contractRoute("b", ports[1]), contractRoute("custom", ports[2])
+	custom.Type = route.RuleRouted
+	f := newV4GateDaemonFixture(t, store.TailscaleConfig{}, []route.Route{a, b, custom}, nil)
+	useV4GateMockMihomo(t, f)
+	us1Must(t, f.server.gate.StopScheduler(t.Context()))
+	requireV4GateHTTP(t, f, "/v1/apply", "{}", 200, "")
+	f.server.opts.putSelector = func(ctx context.Context, client *core.Client, group, node string) (core.MutationResult, error) {
+		result, err := client.PutGroup(ctx, group, node)
+		if err != nil {
+			return result, err
+		}
+		return core.MutationResult{WroteAnyByte: result.WroteAnyByte}, io.ErrUnexpectedEOF
+	}
+	rec := f.do(http.MethodPut, "/v1/groups/a/select", fmt.Sprintf(`{"node":%q}`, contractSecond))
+	if rec.Code != 409 || !bytes.Contains(rec.Body.Bytes(), []byte("selector_write_unconfirmed")) {
+		t.Fatalf("select: %d %s", rec.Code, rec.Body)
+	}
+	rows := sshReadinessStatus(t, f)
+	if rows["a"].State == "ready" || rows["a"].Reason != "selection_unverified" || rows["b"].State != "ready" || rows["custom"].Candidates != 0 || rows["custom"].Reason != "no_proxy_target" {
+		t.Fatalf("unexpected selections %+v", rows)
+	}
+}
+
+func sshReadinessStatus(t *testing.T, f *v4GateDaemonFixture) map[string]store.RouteReadiness {
+	t.Helper()
+	rec := f.do(http.MethodGet, "/v1/status", "")
+	var reply struct {
+		Data struct {
+			Routes []routeView `json:"routes"`
+		} `json:"data"`
+	}
+	if rec.Code != 200 {
+		t.Fatalf("status %d %s", rec.Code, rec.Body)
+	}
+	us1Must(t, json.Unmarshal(rec.Body.Bytes(), &reply))
+	rows := map[string]store.RouteReadiness{}
+	for _, r := range reply.Data.Routes {
+		if r.Readiness == nil {
+			t.Fatalf("no readiness for %s", r.Name)
+		}
+		rows[r.Name] = *r.Readiness
+	}
+	return rows
+}
+
+func TestSSHReadinessPrivateBridge(t *testing.T) {
+	cfg, _ := round4Userspace(t, true)
+	ports := us1Ports(t, 2)
+	independent := contractRoute("independent", ports[0])
+	private := route.Route{Name: "private", Type: route.Pinned, ListenPort: ports[1], Tailscale: []string{"default"}}
+	f := newV4GateDaemonFixture(t, cfg, []route.Route{independent, private}, nil)
+	useV4GateMockMihomo(t, f)
+	us1Must(t, f.server.gate.StopScheduler(t.Context()))
+	f.server.opts.afterWAL = func(context.Context) { f.server.gate.CloseMihomoSOCKS() }
+	rec := f.do(http.MethodPost, "/v1/apply", "{}")
+	var reply struct {
+		Data applyResult `json:"data"`
+	}
+	us1Must(t, json.Unmarshal(rec.Body.Bytes(), &reply))
+	if rec.Code != 200 || reply.Data.GateReconcileError == "" {
+		t.Fatalf("apply %d %s", rec.Code, rec.Body)
+	}
+	check := func(rows map[string]store.RouteReadiness) {
+		t.Helper()
+		if rows["private"].State != "blocked" || rows["private"].Eligible != 0 || rows["independent"].State != "ready" {
+			t.Fatalf("unbound SOCKS proxy %+v", rows)
+		}
+	}
+	check(reply.Data.Readiness)
+	check(sshReadinessStatus(t, f))
+	f.server.opts.afterWAL = nil
+	requireV4GateHTTP(t, f, "/v1/apply", "{}", 200, "")
+	waitForCondition(t, 8*time.Second, "private bridge bound", func() bool { return sshReadinessStatus(t, f)["private"].State == "ready" })
+	f.server.recordSOCKSBinding(&store.UserspaceSOCKSEndpoint{Fingerprint: "different"})
+	check(sshReadinessStatus(t, f))
+	f.server.recordSOCKSBinding(nil)
+	check(sshReadinessStatus(t, f))
 }

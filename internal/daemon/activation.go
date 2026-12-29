@@ -176,10 +176,19 @@ func (s *Server) mihomoSOCKS(manifest store.RuntimeSnapshot) *store.UserspaceSOC
 }
 
 func (s *Server) recordSOCKSBinding(endpoint *store.UserspaceSOCKSEndpoint) {
-	s.coreSOCKSFingerprint = ""
-	if endpoint != nil {
-		s.coreSOCKSFingerprint = endpoint.Fingerprint
+	if endpoint == nil || endpoint.Fingerprint == "" {
+		s.coreSOCKSFingerprint.Store(nil)
+		return
 	}
+	fingerprint := endpoint.Fingerprint
+	s.coreSOCKSFingerprint.Store(&fingerprint)
+}
+
+func (s *Server) loadedSOCKSFingerprint() string {
+	if fingerprint := s.coreSOCKSFingerprint.Load(); fingerprint != nil {
+		return *fingerprint
+	}
+	return ""
 }
 
 func (s *Server) needsSOCKSBinding(manifest store.RuntimeSnapshot) bool {
@@ -187,7 +196,7 @@ func (s *Server) needsSOCKSBinding(manifest store.RuntimeSnapshot) bool {
 		return false
 	}
 	endpoint := s.mihomoSOCKS(manifest)
-	return endpoint == nil || endpoint.Fingerprint != s.coreSOCKSFingerprint
+	return endpoint == nil || endpoint.Fingerprint == "" || endpoint.Fingerprint != s.loadedSOCKSFingerprint()
 }
 
 func (s *Server) launch(ctx context.Context, tx store.ApplyTransaction, work *activation, binary *os.File, bundle store.SnapshotBundle) error {

@@ -147,19 +147,7 @@ func (a App) doctorCommand(inv Invocation, args []string) error {
 		}
 		return reportDoctorError(ctx, inv, err)
 	}
-	err = reportDoctor(ctx, inv, r)
-	if err == nil && o.strict {
-		rows := map[string]store.RouteReadiness{}
-		for _, row := range r.Routes {
-			v := store.RouteReadiness{}
-			if row.Readiness != nil && row.Ingress.Status == "pass" {
-				v = *row.Readiness
-			}
-			rows[row.Name] = v
-		}
-		return requireReady(rows, o.route)
-	}
-	return err
+	return reportDoctor(ctx, inv, r, o)
 }
 
 func doctorValidationError() error {

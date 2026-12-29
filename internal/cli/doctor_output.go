@@ -11,6 +11,7 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/doctor"
 	"github.com/poryatlas/hoopa/internal/envfmt"
+	"github.com/poryatlas/hoopa/internal/store"
 	"golang.org/x/sys/unix"
 )
 
@@ -106,7 +107,7 @@ func isDoctorTerminal(fd int) bool {
 	return err == nil
 }
 
-func reportDoctor(ctx context.Context, inv Invocation, r doctor.Report) error {
+func reportDoctor(ctx context.Context, inv Invocation, r doctor.Report, o doctorOptions) error {
 	r.ObservedAt = time.Now().UTC()
 	outcome := r.Reduce()
 	var buf bytes.Buffer
@@ -126,6 +127,20 @@ func reportDoctor(ctx context.Context, inv Invocation, r doctor.Report) error {
 	}
 	if err := writeDoctor(ctx, inv.Stdout, buf.Bytes(), false); err != nil {
 		return err
+	}
+	// Only a successfully rendered report can yield a strict postcondition.
+	if o.strict {
+		rows := map[string]store.RouteReadiness{}
+		for _, row := range r.Routes {
+			v := store.RouteReadiness{}
+			if row.Readiness != nil && row.Ingress.Status == "pass" {
+				v = *row.Readiness
+			}
+			rows[row.Name] = v
+		}
+		if err := requireReady(rows, o.route); err != nil {
+			return err
+		}
 	}
 	switch outcome {
 	case doctor.RouteUnavailable:

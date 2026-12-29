@@ -31,10 +31,12 @@ func Evaluate(bundle store.SnapshotBundle, e Evidence) map[string]store.RouteRea
 	}
 	needsRules := false
 	for _, r := range m.Routes {
-		needsRules = needsRules || r.RuleMode == "rules"
+		needsRules = needsRules || r.SubruleName != ""
 	}
 	if needsRules {
-		_ = yaml.Unmarshal(bundle.YAML, &policy)
+		if err := yaml.Unmarshal(bundle.YAML, &policy); err != nil {
+			policy.Rules = nil
+		}
 	}
 	kinds := map[string]string{}
 	for _, ts := range m.TailscaleOutbounds {
@@ -47,10 +49,11 @@ func Evaluate(bundle store.SnapshotBundle, e Evidence) map[string]store.RouteRea
 	out := make(map[string]store.RouteReadiness, len(m.Routes))
 	for _, r := range m.Routes {
 		groups := map[string][]string{}
-		if r.RuleMode == "rules" {
+		// Custom mode omits RuleMode but still dispatches via sub-rules.
+		if r.SubruleName != "" || r.Type == "rule-routed" {
 			for _, rule := range policy.Rules[r.SubruleName] {
-				parts := strings.Split(strings.TrimSuffix(rule, ",no-resolve"), ",")
-				target := parts[len(parts)-1]
+				rule = strings.TrimSuffix(rule, ",no-resolve")
+				target := rule[strings.LastIndexByte(rule, ',')+1:]
 				if p, ok := pools[target]; ok && !p.EmptyRejected && !p.BreakerTripped {
 					groups[target] = p.Candidates
 				}

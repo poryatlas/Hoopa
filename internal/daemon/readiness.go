@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
@@ -15,7 +16,7 @@ import (
 func (s *Server) routeReadiness(ctx context.Context, view routeViews, consistent bool, ts map[string]any) map[string]store.RouteReadiness {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	e := readiness.Evidence{Source: "live", Pair: "unknown", Listeners: map[string]bool{}, Selected: map[string]string{}}
+	e := readiness.Evidence{Source: "live", Pair: "unknown", Listeners: map[string]bool{}}
 	e.Provider, _ = ts["provider_state"].(string)
 	e.Active, _ = ts["outbound_active"].(bool)
 	if len(view.bundle.Manifest.TailscaleOutbounds) > 0 {
@@ -42,12 +43,12 @@ func (s *Server) routeReadiness(ctx context.Context, view routeViews, consistent
 			owned, err := platform.VerifyTCPListenerContext(ctx, view.runtime.ProcessIdentity, netip.AddrPortFrom(addr, r.ListenPort))
 			e.Listeners[r.Name] = err == nil && owned
 		}
-		for _, g := range view.groups {
-			if g.ResolvedNode != nil {
-				e.Selected[g.GroupName] = *g.ResolvedNode
-			} else if g.Now != nil {
-				e.Selected[g.GroupName] = *g.Now
-			}
+		e.Selected = verifiedSelections(view.groups)
+		if e.Active && view.bundle.Manifest.UserspaceSOCKSProxyName() != "" {
+			// A healthy public guard does not prove that the loaded core
+			// uses the current private bridge. The epoch check below also
+			// covers changes to the loaded fingerprint during activation.
+			e.Active = s.gate != nil && !s.needsSOCKSBinding(view.bundle.Manifest)
 		}
 	}
 	// The controller, provider and listener checks run outside runtimeMu.
@@ -57,6 +58,40 @@ func (s *Server) routeReadiness(ctx context.Context, view routeViews, consistent
 		e = readiness.Evidence{Source: "stale"}
 	}
 	return attachReadiness(view, e)
+}
+
+// A successful controller GET cannot clear a pending selector write.
+// For a composite pool every selected child must independently confirm
+// the same next hop seen while resolving the parent's chain.
+func verifiedSelections(groups []groupView) map[string]string {
+	confirmed := make(map[string]string, len(groups))
+	for _, g := range groups {
+		if g.SelectionSynced && g.Now != nil {
+			confirmed[g.GroupName] = *g.Now
+		}
+	}
+	selected := make(map[string]string, len(groups))
+outer:
+	for _, g := range groups {
+		now, ok := confirmed[g.GroupName]
+		if !ok {
+			continue
+		}
+		if g.ResolvedNode == nil {
+			if !isNestedManagedGroup(now) {
+				selected[g.GroupName] = now
+			}
+			continue
+		}
+		for i, name := range g.ResolvedChain {
+			// Only child pool selectors have independent write guards.
+			if strings.HasPrefix(name, "hoopa-pool::") && (i+1 >= len(g.ResolvedChain) || confirmed[name] != g.ResolvedChain[i+1]) {
+				continue outer
+			}
+		}
+		selected[g.GroupName] = *g.ResolvedNode
+	}
+	return selected
 }
 
 func attachReadiness(view routeViews, e readiness.Evidence) map[string]store.RouteReadiness {

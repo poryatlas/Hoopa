@@ -49,3 +49,27 @@ func TestSSHLocalEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestSSHCompiledRuleTargets(t *testing.T) {
+	for _, mode := range []string{"", "custom", "hybrid", "subscription", "rules"} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			manifest := store.RuntimeSnapshot{Routes: []store.SnapshotRoute{{Name: "app", Type: "rule-routed", RuleMode: mode, SubruleName: "app", GroupName: "unused", Candidates: []string{"one", "two"}}}, Pools: []store.SnapshotPool{{GroupName: "mixed", Candidates: []string{"three"}}}}
+			ev := Evidence{Source: "live", Listeners: map[string]bool{"app": true}, Selected: map[string]string{"unused": "one", "mixed": "three"}}
+			for _, tc := range []struct {
+				rules, state string
+				count        int
+			}{
+				{`"MATCH,DIRECT"`, "unknown", 0},
+				{`"MATCH,REJECT"`, "unknown", 0},
+				{`"DOMAIN,example.invalid,unused","MATCH,DIRECT"`, "ready", 2},
+				{`"IP-CIDR,192.0.2.0/24,mixed,no-resolve","MATCH,REJECT"`, "ready", 1},
+				{`"IP-CIDR,192.0.2.0/24,mixed,no-resolve","MATCH,unused"`, "ready", 3},
+			} {
+				got := Evaluate(store.SnapshotBundle{Manifest: manifest, YAML: []byte("sub-rules:\n  app: [" + tc.rules + "]\n")}, ev)["app"]
+				if got.State != tc.state || got.Candidates != tc.count || got.Eligible != tc.count {
+					t.Fatalf("rules=%s: %+v", tc.rules, got)
+				}
+			}
+		})
+	}
+}
