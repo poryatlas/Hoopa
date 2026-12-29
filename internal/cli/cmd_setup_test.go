@@ -50,11 +50,13 @@ func TestSSHSetupAndConfig(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for key, value := range map[string]string{"core.startup": "restore", "core.log_level": "info", "metering.enabled": "false", "probe.concurrency": "5"} {
-		wg.Go(func() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			if err := setConfig(Invocation{Paths: f.paths, Stdout: io.Discard}, []string{key, value}); err != nil {
 				t.Errorf("%s: %v", key, err)
 			}
-		})
+		}()
 	}
 	wg.Wait()
 	var cfg store.Config
@@ -65,6 +67,19 @@ func TestSSHSetupAndConfig(t *testing.T) {
 	f.call(0, "config", "set", "core.startup", "restore")
 	if us3Read(t, config) != data {
 		t.Fatal("non-idempotent edit")
+	}
+	f.call(0, "config", "set", "core.startup", "manual", "--dry-run")
+	if us3Read(t, config) != data {
+		t.Fatal("preview modified startup")
+	}
+	f.call(0, "config", "set", "core.startup", "manual")
+	manual := us3Read(t, config)
+	if strings.Contains(manual, "startup:") || !strings.Contains(manual, "# retain me") {
+		t.Fatal("manual should omit the opt-in field for old versions")
+	}
+	f.call(0, "config", "set", "core.startup", "manual")
+	if us3Read(t, config) != manual {
+		t.Fatal("manual mode rewrote configuration")
 	}
 	f.call(0, "route", "add", "edge", "--type", "rule-routed", "--rule-mode", "rules", "--default-target", "REJECT", "--port", "28181")
 	f.call(ExitValidation, "config", "set", "core.controller_listen", "127.0.0.1:28181")

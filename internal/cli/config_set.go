@@ -76,12 +76,13 @@ func setConfig(inv Invocation, args []string) error {
 	if err != nil {
 		return invalid
 	}
+	var parent *yaml.Node
 	node := doc.Content[0]
 	for _, part := range strings.Split(key, ".") {
 		if node.Kind != yaml.MappingNode || node.Anchor != "" {
 			return invalid
 		}
-		node = configChild(node, part)
+		parent, node = node, configChild(node, part)
 	}
 	if node.Anchor != "" || node.Kind == yaml.AliasNode {
 		return invalid
@@ -91,6 +92,23 @@ func setConfig(inv Invocation, args []string) error {
 		return invalid
 	}
 	node.LineComment, node.HeadComment, node.FootComment = line, head, foot
+	// Older daemons reject unknown YAML keys. The absence of startup
+	// already means manual, so reverting the opt-in must remove the key.
+	if key == "core.startup" && value == "manual" {
+		for i := 0; i < len(parent.Content); i += 2 {
+			if parent.Content[i+1] != node {
+				continue
+			}
+			k := parent.Content[i]
+			for _, comment := range []string{k.HeadComment, k.LineComment, k.FootComment, head, line, foot} {
+				if comment != "" {
+					parent.FootComment = strings.TrimSpace(parent.FootComment + "\n" + comment)
+				}
+			}
+			parent.Content = append(parent.Content[:i], parent.Content[i+2:]...)
+			break
+		}
+	}
 	data, err := yaml.Marshal(doc)
 	cfg := store.DefaultConfig()
 	if err != nil || store.DecodeYAML(data, &cfg) != nil || cfg.Validate() != nil {
