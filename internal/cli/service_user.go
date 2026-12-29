@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -151,34 +152,35 @@ func userService(paths store.Paths, action string, dry bool) (serviceReport, err
 
 // Publish by link so a concurrently installed or hand-written unit always wins.
 func installUnit(path, unit string) error {
-	dir := filepath.Dir(path)
-	if err := ensureUserDirectory(dir); err != nil {
-		return err
-	}
-	if actual, err := filepath.EvalSymlinks(dir); err != nil || actual != dir {
-		return fmt.Errorf("%w: unsafe unit directory", store.ErrValidation)
-	}
-	tmp, err := os.CreateTemp(dir, ".hoopa-")
+	dir, err := openUserDirectory(filepath.Dir(path), true)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	defer unix.Close(dir)
+	name := ".hoopa-" + rand.Text()
+	fd, err := unix.Openat(dir, name, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	tmp := os.NewFile(uintptr(fd), name)
+	defer unix.Unlinkat(dir, name, 0)
 	_, err = io.WriteString(tmp, unit)
 	if err = errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
 		return err
 	}
-	if err = os.Link(tmp.Name(), path); errors.Is(err, fs.ErrExist) {
+	if err = unix.Linkat(dir, name, dir, filepath.Base(path), 0); errors.Is(err, fs.ErrExist) {
 		return nil
 	}
 	return err
 }
 
 func openUserFile(path string, flags int) (*os.File, error) {
-	var mode uint64
-	if flags&unix.O_CREAT != 0 {
-		mode = 0600
+	dir, err := openUserDirectory(filepath.Dir(path), flags&unix.O_CREAT != 0)
+	if err != nil {
+		return nil, err
 	}
-	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{Mode: mode, Flags: uint64(flags | unix.O_NONBLOCK | unix.O_CLOEXEC | unix.O_NOFOLLOW), Resolve: unix.RESOLVE_NO_SYMLINKS})
+	defer unix.Close(dir)
+	fd, err := unix.Openat(dir, filepath.Base(path), flags|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, err
@@ -205,32 +207,35 @@ func readUserFile(path string) ([]byte, error) {
 
 // Walk the absolute directory from an open parent. A linked ancestor must
 // never cause even an empty config or shell directory to be made elsewhere.
-func ensureUserDirectory(path string) error {
+func openUserDirectory(path string, create bool) (int, error) {
 	if !filepath.IsAbs(path) {
-		return store.ErrValidation
+		return -1, store.ErrValidation
 	}
 	flags := unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_PATH
 	fd, err := unix.Open("/", flags, 0)
 	if err != nil {
-		return err
+		return -1, err
 	}
-	defer func() { unix.Close(fd) }()
 	for _, part := range strings.Split(filepath.Clean(path), "/") {
 		if part == "" {
 			continue
 		}
 		next, err := unix.Openat(fd, part, flags, 0)
-		if errors.Is(err, fs.ErrNotExist) {
+		if create && errors.Is(err, fs.ErrNotExist) {
 			if err = unix.Mkdirat(fd, part, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
-				return err
+				unix.Close(fd)
+				return -1, err
 			}
 			next, err = unix.Openat(fd, part, flags, 0)
 		}
-		if err != nil {
-			return fmt.Errorf("%w: unsafe user directory", store.ErrValidation)
-		}
 		unix.Close(fd)
+		if errors.Is(err, fs.ErrNotExist) {
+			return -1, err
+		}
+		if err != nil {
+			return -1, fmt.Errorf("%w: unsafe user directory", store.ErrValidation)
+		}
 		fd = next
 	}
-	return nil
+	return fd, nil
 }

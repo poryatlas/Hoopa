@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/poryatlas/hoopa/internal/store"
 )
@@ -217,5 +220,110 @@ func TestSSHHelpAndSupportPrivacy(t *testing.T) {
 	data, _ := json.Marshal(summary)
 	if strings.Contains(string(data), "private-") || summary.Readiness["unknown"] != 1 {
 		t.Fatalf("unexpected report %s", data)
+	}
+}
+
+func TestSSHSetupCancelBlockedInput(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", home)
+	f := us3NewCLI(t, filepath.Join(home, "work"))
+	input, writer := io.Pipe()
+	defer input.Close()
+	defer writer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		result <- setupCommand(Invocation{Paths: f.paths, Stdin: input, Stdout: io.Discard, Stderr: io.Discard, signalContext: ctx}, []string{"--interactive"})
+	}()
+	if _, err := io.WriteString(writer, "external\nno\nbash\n"); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("setup cancellation: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("setup still waiting for input after cancellation")
+	}
+	if entries, err := os.ReadDir(home); err != nil || len(entries) != 0 {
+		t.Fatalf("cancelled setup wrote files %v %v", entries, err)
+	}
+}
+
+func TestSSHDiagnosticsInvalidHome(t *testing.T) {
+	f := us3NewCLI(t, filepath.Join(t.TempDir(), "private-workspace"))
+	us3Write(t, f.home, "not a directory", 0600)
+	for _, cmd := range []string{"diagnostics", "version --verbose"} {
+		for _, suffix := range []string{"", " --json"} {
+			out, diag := f.call(ExitValidation, strings.Fields(cmd+suffix)...)
+			if strings.Contains(out+diag, "private-workspace") || !strings.Contains(out+diag, "cannot resolve workspace") || suffix != "" && !json.Valid([]byte(out)) {
+				t.Fatalf("invalid diagnostics error: %q %q", out, diag)
+			}
+		}
+	}
+}
+
+func TestSSHManualRemovesEmptyStartup(t *testing.T) {
+	f := us3NewCLI(t, filepath.Join(t.TempDir(), "work"))
+	if err := f.paths.InitConfig(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(f.paths.ConfigDir, store.ConfigFile)
+	prior := strings.Replace(us3Read(t, path), "core:\n", "core:\n    startup: ''\n", 1)
+	if !strings.Contains(prior, "startup:") {
+		t.Fatal("missing startup fixture")
+	}
+	us3Write(t, path, prior, 0600)
+	f.call(ExitValidation, "config", "set", "core.startup", "")
+	out, _ := f.call(0, "config", "set", "core.startup", "manual", "--dry-run")
+	if !strings.Contains(out, "changed=true") || us3Read(t, path) != prior {
+		t.Fatal("incorrect startup preview")
+	}
+	f.call(0, "config", "set", "core.startup", "manual")
+	data := us3Read(t, path)
+	out, _ = f.call(0, "config", "set", "core.startup", "manual")
+	if strings.Contains(data, "startup:") || !strings.Contains(out, "changed=false") || us3Read(t, path) != data {
+		t.Fatal("manual must delete an existing empty startup key exactly once")
+	}
+}
+
+func TestSSHUserFileGuards(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested", "config", "rc")
+	if _, err := readUserFile(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("absent: %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) > 0 {
+		t.Fatal("read created directories")
+	}
+	f, err := openUserFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("file is not private")
+	}
+	if err := os.Chmod(path, 0660); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readUserFile(path); !errors.Is(err, store.ErrValidation) {
+		t.Fatal("accepted shared writes")
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openUserFile(path, os.O_RDWR|os.O_APPEND); !errors.Is(err, store.ErrValidation) {
+		t.Fatal("accepted append via hard link")
 	}
 }

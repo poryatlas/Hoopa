@@ -32,6 +32,9 @@ func setConfig(inv Invocation, args []string) error {
 	}
 	key, value := args[0], args[1]
 	invalid := fmt.Errorf("%w: check the value, private configuration and reserved ports", store.ErrValidation)
+	if key == "core.startup" && value == "" {
+		return invalid
+	}
 	var scalar any = value
 	switch configKeys[key] {
 	case "int":
@@ -77,12 +80,14 @@ func setConfig(inv Invocation, args []string) error {
 		return invalid
 	}
 	var parent *yaml.Node
+	var existed bool
 	node := doc.Content[0]
 	for _, part := range strings.Split(key, ".") {
 		if node.Kind != yaml.MappingNode || node.Anchor != "" {
 			return invalid
 		}
-		parent, node = node, configChild(node, part)
+		parent = node
+		node, existed = configChild(parent, part)
 	}
 	if node.Anchor != "" || node.Kind == yaml.AliasNode {
 		return invalid
@@ -94,7 +99,8 @@ func setConfig(inv Invocation, args []string) error {
 	node.LineComment, node.HeadComment, node.FootComment = line, head, foot
 	// Older daemons reject unknown YAML keys. The absence of startup
 	// already means manual, so reverting the opt-in must remove the key.
-	if key == "core.startup" && value == "manual" {
+	removeStartup := key == "core.startup" && value == "manual"
+	if removeStartup {
 		for i := 0; i < len(parent.Content); i += 2 {
 			if parent.Content[i+1] != node {
 				continue
@@ -130,7 +136,7 @@ func setConfig(inv Invocation, args []string) error {
 	if err != nil || validateTailscaleConfigCrossRefs(inv.Paths, lock.Root(), cfg, routes.Routes, pools.Pools, ts) != nil {
 		return invalid
 	}
-	changed := create || !reflect.DeepEqual(old, cfg)
+	changed := create || (removeStartup && existed) || !reflect.DeepEqual(old, cfg)
 	if changed && !*dry {
 		if err := lock.Root().WriteFileAtomic(store.ConfigFile, data, store.PrivateFileMode); err != nil {
 			return err
@@ -146,13 +152,13 @@ func setConfig(inv Invocation, args []string) error {
 	return err
 }
 
-func configChild(mapping *yaml.Node, key string) *yaml.Node {
+func configChild(mapping *yaml.Node, key string) (*yaml.Node, bool) {
 	for i := 0; i < len(mapping.Content); i += 2 {
 		if mapping.Content[i].Value == key {
-			return mapping.Content[i+1]
+			return mapping.Content[i+1], true
 		}
 	}
 	child := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	mapping.Content = append(mapping.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, child)
-	return child
+	return child, false
 }

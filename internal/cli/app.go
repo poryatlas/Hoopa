@@ -106,6 +106,9 @@ func (a App) Run(args []string) int {
 	} else {
 		inv.Paths, err = store.ResolvePaths(globals.home)
 		if err != nil {
+			if rest[0] == "diagnostics" {
+				err = fmt.Errorf("%w: cannot resolve workspace", store.ErrValidation)
+			}
 			return a.report(globals.json, err)
 		}
 	}

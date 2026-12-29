@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -32,7 +33,12 @@ func promptSetup(inv Invocation, opts *setupOptions) error {
 	if inv.Stdin == nil || inv.JSON {
 		return commandUsage("Interactive setup requires text input and output", setupUsage)
 	}
+	ctx := inv.signalContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	scan := bufio.NewScanner(inv.Stdin)
+	scanned := make(chan bool, 1)
 	for _, question := range []struct {
 		prompt string
 		dest   *string
@@ -44,8 +50,14 @@ func promptSetup(inv Invocation, opts *setupOptions) error {
 		{"Install the systemd user unit without starting it (yes/no)", nil, &opts.Service},
 	} {
 		fmt.Fprint(inv.Stderr, question.prompt, " > ")
-		if !scan.Scan() {
-			return errors.New("Setup cancelled before any changes")
+		go func() { scanned <- scan.Scan() }()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case ok := <-scanned:
+			if !ok {
+				return errors.New("Setup cancelled before any changes")
+			}
 		}
 		v := strings.TrimSpace(scan.Text())
 		if question.dest != nil {
@@ -59,7 +71,7 @@ func promptSetup(inv Invocation, opts *setupOptions) error {
 		}
 		*question.choice = v == "yes"
 	}
-	return nil
+	return ctx.Err()
 }
 
 func setupCommand(inv Invocation, args []string) error {
@@ -210,9 +222,6 @@ func setupShell(paths store.Paths, shell string, dry bool) error {
 			return err
 		}
 		_, err = check(data)
-		return err
-	}
-	if err := ensureUserDirectory(filepath.Dir(path)); err != nil {
 		return err
 	}
 	f, err := openUserFile(path, unix.O_RDWR|unix.O_APPEND|unix.O_CREAT)
