@@ -196,6 +196,9 @@ func editPool(inv Invocation, lock *store.ConfigLock, cfg store.Config, routes [
 		verb = "Added"
 	}
 	_, err = fmt.Fprintf(inv.Stdout, "%s pool %q\n", verb, name)
+	if err == nil && add && len(routes) == 0 {
+		_, err = fmt.Fprintf(inv.Stdout, "A pool has no listener. To use it, add a route on a free port, for example hoopa route add gateway --type rule-routed --port 28181 --rule-mode rules --default-target %s\n", name)
+	}
 	return err
 }
 

@@ -77,18 +77,21 @@ func completionCommand(inv Invocation, args []string) error {
 
 var completionVerbs = map[string]string{
 	"completion":            "bash zsh fish",
-	"config":                "init show",
+	"config":                "init show set",
+	"deps":                  "check list install update use rollback prune",
+	"telemetry":             "check backup restore",
+	"rollback":              "list diff previous",
 	"route":                 "add update remove list show default",
 	"route default":         "set clear show",
 	"pool":                  "add update remove list show",
 	"sub":                   "add list show update validate remove",
-	"tailscale":             "show mode coexistence userspace outbound",
+	"tailscale":             "show mode coexistence userspace outbound login logout status logs",
 	"tailscale mode":        "set",
 	"tailscale mode set":    "disabled host userspace",
 	"tailscale coexistence": "set",
 	"tailscale userspace":   "set",
 	"tailscale outbound":    "add update remove list show",
-	"gate":                  "open list status extend close login logout logs",
+	"gate":                  "open list status audit reap extend close login logout logs",
 	"policy":                "whitelist blacklist reject rule ruleset gfwlist override test",
 	"policy whitelist":      "add remove list",
 	"policy blacklist":      "add remove list",
@@ -100,7 +103,7 @@ var completionVerbs = map[string]string{
 	"env":                   "init resolve show on switch off status",
 	"env init":              "bash zsh fish pwsh",
 	"daemon":                "run status stop",
-	"service":               "render",
+	"service":               "render install enable disable start stop restart status uninstall",
 	"service render":        "systemd",
 	"conns":                 "list close close-all",
 	"core":                  "start stop restart status logs geodata",
@@ -109,7 +112,7 @@ var completionVerbs = map[string]string{
 	"quota":                 "list show",
 	"health":                "status check",
 	"events":                "list show",
-	"notify":                "channels test",
+	"notify":                "channels test replay",
 	"breaker":               "list reset",
 }
 
@@ -175,6 +178,8 @@ func completionCandidates(paths store.Paths, args []string, wantFlags bool) []st
 	}
 	command := strings.Join(args, " ")
 	switch command {
+	case "deps install", "deps use", "deps update", "deps rollback", "deps prune":
+		return []string{"mihomo", "tailscale"}
 	case "pick", "nodes", "best", "select", "delay":
 		return completionNames(paths, "group")
 	case "run", "route update", "route show", "route remove", "route default set", "env resolve", "env show", "env on", "env switch":
@@ -214,7 +219,7 @@ var completionFlagPattern = regexp.MustCompile(`--[a-z][a-z-]*`)
 
 func completionFlags(args []string) []string {
 	flags := []string{"--home", "--json", "--help", "--version"}
-	flags = append(flags, completionFlagPattern.FindAllString(helpSynopsis(args), -1)...)
+	flags = append(flags, completionFlagPattern.FindAllString(helpSynopsis(args)+commandDetails(args), -1)...)
 	if len(args) >= 2 && (args[0] == "route" || args[0] == "pool") && (args[1] == "add" || args[1] == "update") {
 		flags = append(flags, "--sub", "--tailscale", "--strategy", "--include", "--exclude", "--node", "--desc", "--empty-policy")
 		if args[0] == "route" {

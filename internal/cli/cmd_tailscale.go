@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	tailscaleUsage            = "hoopa tailscale <show|mode|coexistence|userspace|outbound> [args...]"
+	tailscaleUsage            = "hoopa tailscale <show|mode|coexistence|userspace|outbound|login|logout|status|logs> [args...]"
 	tailscaleModeUsage        = "hoopa tailscale mode set <disabled|host|userspace>"
 	tailscaleCoexistenceUsage = "hoopa tailscale coexistence set [--direct-cidrs true|false] [--direct-ts-net true|false]"
 	tailscaleUserspaceUsage   = "hoopa tailscale userspace set [flags]"
@@ -21,6 +21,8 @@ const (
 
 func tailscaleSynopsis(op, subOp string) string {
 	switch op {
+	case "login", "logout", "status", "logs":
+		return strings.Replace(gateSynopsis(op), "hoopa gate", "hoopa tailscale", 1)
 	case "show":
 		return "hoopa tailscale show"
 	case "mode":

@@ -35,7 +35,7 @@ fi
 cp "$go_license" "$stage/licenses/Go-LICENSE"
 
 for arch in amd64 arm64; do
-    GOARCH=$arch go build -mod=vendor -trimpath -buildvcs=false -ldflags='-s -w' \
+    GOARCH=$arch go build -mod=vendor -trimpath -buildvcs=false -ldflags="-s -w -X github.com/poryatlas/hoopa/internal/buildinfo.Revision=$revision" \
         -o "$stage/hoopa" ./cmd/hoopa
     case "$arch" in
         amd64) machine='x86-64' ;;

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -68,6 +69,10 @@ func TestSSHSetupAndConfig(t *testing.T) {
 	f.call(0, "route", "add", "edge", "--type", "rule-routed", "--rule-mode", "rules", "--default-target", "REJECT", "--port", "28181")
 	f.call(ExitValidation, "config", "set", "core.controller_listen", "127.0.0.1:28181")
 	f.call(0, "config", "set", "core.binary", "/private/custom-tool", "--json")
+	out, diag := f.call(0, "version", "--verbose", "--offline", "--json")
+	if strings.Contains(out+diag, "custom-tool") || strings.Contains(out, base) || !strings.Contains(out, "revision") {
+		t.Fatalf("unsafe diagnostic %s", out)
+	}
 }
 
 func TestSSHSetupShellGuards(t *testing.T) {
@@ -178,5 +183,24 @@ func TestSSHUserDirectories(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
 		t.Fatal("wrote through linked parent")
+	}
+}
+
+func TestSSHHelpAndSupportPrivacy(t *testing.T) {
+	f := us3NewCLI(t, filepath.Join(t.TempDir(), "absent"))
+	for command, flag := range map[string]string{"tailscale userspace set": "--tailscaled-binary", "tailscale outbound add": "--dns-domain", "route add": "--port", "pool update": "--pool", "apply": "--require-ready", "config set": "core.startup", "setup": "--scenario", "gate open": "--ttl", "tailscale login": "--no-wait"} {
+		out, _ := f.call(0, append(strings.Fields(command), "--help")...)
+		if !strings.Contains(out, flag) || !strings.Contains(out, "Example") {
+			t.Fatal(out)
+		}
+	}
+	if _, err := os.Stat(f.home); !os.IsNotExist(err) {
+		t.Fatal("help created home")
+	}
+	var summary supportSummary
+	summary.addStatus([]byte(`{"subscriptions_summary":[{"name":"private-source"}],"tailscale":{"auth_url":"private-login"},"routes":[{"name":"private-name","readiness":{"state":"private-key"}}]}`))
+	data, _ := json.Marshal(summary)
+	if strings.Contains(string(data), "private-") || summary.Readiness["unknown"] != 1 {
+		t.Fatalf("unexpected report %s", data)
 	}
 }
