@@ -41,7 +41,7 @@ Use GNU tar, coreutils and `cmp`. Run the commands in a fresh, private directory
 
 Expect an `OK` checksum and the downloaded CLI version. Using the full path avoids running another copy on `PATH`.
 
-**Restore the previous binary** from the same directory. `cmp` should print nothing and `--version` should show the previous version. This leaves configuration and running services alone. `hoopa rollback` restores a configuration snapshot.
+**Restore the previous binary** from the same directory. `cmp` should print nothing and `--version` should show the previous version. This leaves configuration and running services alone. Bare `hoopa rollback` revalidates the last known good runtime. Use `hoopa rollback diff previous` before `hoopa rollback previous` to undo a successful publication. Neither command edits the configuration on disk.
 
 ```sh
 (
@@ -58,7 +58,22 @@ Expect an `OK` checksum and the downloaded CLI version. Using the full path avoi
 
 For a first install there is no backup. To undo it, check that `~/.local/bin/hoopa` is still a regular file and matches the extracted binary with `cmp hoopa "$HOME/.local/bin/hoopa"`. Remove only the installed file and verify with `test ! -e "$HOME/.local/bin/hoopa"`.
 
-No Go installation is required. Install official Mihomo separately for managed routes and the official Tailscale tools for Tailscale features. Each archive includes the source commit and toolchain in `BUILD-INFO`.
+No Go installation is required. Each archive includes the source commit and toolchain in `BUILD-INFO`. The following commands require a build with these changes. Existing system tools still work. Private installation downloads official packages only on explicit request.
+
+### First use over SSH
+
+```sh
+hoopa version --verbose --offline
+hoopa setup --scenario managed --dry-run
+hoopa deps check --scenario managed --offline
+hoopa setup --scenario managed
+hoopa deps install mihomo --dry-run
+hoopa service install --dry-run
+```
+
+`setup` preserves existing configuration. Use `--interactive` for prompts. Opt into shell integration, downloads or a user unit separately with `--shell bash`, `--install-deps` or `--service`. Previews neither download nor write. For a first trial, run `hoopa daemon run` in a persistent terminal. Starting and enabling the unit are separate actions. Survival after SSH logout depends on the user manager, linger and host policy.
+
+Choose `external`, `managed`, `gate`, `outbound` or `host` for your use case. External-only and Gate-only setups can skip Mihomo. See [installation, migration and acceptance](docs/LINUX-SSH.md), [recovery](docs/RECOVERY.md) and [draft release notes](docs/RELEASE-NOTES.md). Preview `hoopa diagnostics --json` locally before sharing.
 
 ## Build and test on Linux
 
@@ -84,7 +99,7 @@ Tier 1 requires `/bin/bash` and `/bin/zsh` for native shell tests. It also tests
 
 ## First run and shell completion
 
-Put `hoopa` on your PATH. Run `hoopa config init` once to write the default `config.yaml` with mode `0600` in a private `0700` directory. The command prints the path and refuses to replace an existing file (exit 3). It leaves `default_route` unset and starts no services. The default path is `~/.config/hoopa/config/config.yaml` with the usual XDG settings. With `--home <dir>` or `HOOPA_HOME`, use `<dir>/config/config.yaml`.
+Put `hoopa` on your PATH. If you skipped `setup`, run `hoopa config init` once to write the default `config.yaml` with mode `0600` in a private `0700` directory. The command prints the path and refuses to replace an existing file (exit 3). It leaves `default_route` unset and starts no services. The default path is `~/.config/hoopa/config/config.yaml` with the usual XDG settings. With `--home <dir>` or `HOOPA_HOME`, use `<dir>/config/config.yaml`.
 
 `hoopa config show` prints a read-only YAML summary. Use `--json` for the v1 envelope. The summary includes the default route, loopback listeners, profile names and feature settings. It omits paths, URLs, bypass entries and `extra_env` keys and values. With no file, it reports `source: defaults` and creates nothing.
 
@@ -252,26 +267,39 @@ To avoid multi-identity node proliferation on one host, Hoopa models one primary
 - **`mode: userspace`** — runs one Hoopa-managed non-root `tailscaled --tun=userspace-networking` in an isolated `0700` state directory and private Unix socket. One node can serve both time-bounded multi-port Gates and optional Mihomo outbound through Hoopa’s loopback SOCKS5 guard (`hoopa-ts-default`). The guard requires a running node and, when configured, an online exit node that matches the configured IP or name. Mihomo also fails closed when Hoopa cannot bind the configured guard port or loses the listener. Unrelated routes remain available. New connections fail closed when the guard cannot refresh stale status. In Tailnet-only mode it limits connections to known Tailnet IPs, known peer names, and accepted non-default subnet routes. Stopping the Hoopa daemon (`hoopa daemon stop`) tears down active Gates Fail-Closed and stops any Hoopa-managed userspace `tailscaled`.
 - **`extra_mihomo_outbounds`** (optional) — declares secondary Tailnets or Headscale networks compiled into official Mihomo `type: tailscale` proxies (`hoopa-ts-<name>`) with isolated `0700` `state-dir`s outside read-only `mihomo-home` (scoped via controlled `SAFE_PATHS`) and optional portless internal `ts://` MagicDNS (`enhanced-mode: redir-host`). Remote subscriptions are never allowed to supply `type: tailscale` or `*-dir` fields.
 
+**Prepare one userspace node.** In a fresh workspace, provide a matching `tailscale` and `tailscaled` pair, configure the node below and run `hoopa daemon run` in a separate persistent terminal. Only the outbound example requires Mihomo. Login contacts the control server and requires authorization.
+
 ```sh
-# Declarative setup (offline-safe under config lock)
+hoopa deps check --scenario gate --offline
+hoopa tailscale userspace set --hostname devbox-hoopa
 hoopa tailscale mode set userspace
-hoopa tailscale userspace set --hostname devbox-hoopa --outbound true --udp-port 41645
-hoopa pool add tailnet --tailscale default
-hoopa apply
-
-# Interactive authentication & time-bounded private Tailnet Gate
-hoopa gate login
-hoopa gate open web --target http://127.0.0.1:5173 --ttl 2h         # defaults to --proto https --port 443
-hoopa gate open proxy --route overseas-us --port 28080 --ttl 1h     # --proto tcp (configurable port)
-hoopa gate list
-hoopa gate status --netcheck
-hoopa gate extend web --ttl 4h
-hoopa gate close --all
-
-# Diagnostics & Gate audit trail
-hoopa doctor --tailscale
-hoopa events list --scope-kind gate
 ```
+
+**Gate only.** Check private Tailnet policy and permission to share the local service on port 8080 first.
+
+```sh
+hoopa tailscale login
+hoopa gate open demo --target 127.0.0.1:8080 --proto tcp --port 18080 --ttl 10m
+hoopa gate audit
+hoopa gate close demo
+```
+
+**Outbound only.** A pool has no listener. Create a pinned route with its own port, review all pending changes and log in if needed.
+
+```sh
+hoopa deps check --scenario outbound
+hoopa tailscale userspace set --outbound true
+hoopa route add private-net --type pinned --port 28181 --tailscale default
+hoopa apply --dry-run
+hoopa apply --json
+hoopa tailscale login
+hoopa status --require-ready --route private-net
+hoopa doctor --route private-net
+```
+
+**Both.** Run the Gate open, audit and close commands above on the authenticated outbound node. Check outbound again after closing the Gate. Without an Exit Node, test an authorized private destination. Hoopa schedules removal of background Serve mappings. Access can persist past expiry during a crash. After restart, inspect `hoopa gate audit` and retry due removals with `hoopa gate reap`.
+
+Apply's `ok=true` confirms publication. The legacy `available` field retains its meaning. Inspect `data.readiness` or status `data.routes[].readiness` for listener ownership, dependencies, authentication and outbound. Mixed pools can be `partial`. Local `ready` still needs a real destination test. Add `--require-ready` to `apply`, `status` or `doctor` for exit 6 when readiness fails or remains unknown. A failed postcondition preserves the committed snapshot and success envelope. On apply, `--route` scopes only this check. All changes are still published.
 
 `hoopa gate login` displays the authentication URL before waiting. Ctrl+C or a login timeout cleans up the unauthenticated Gate-only process for the current login attempt. In `hoopa gate status --netcheck --json`, unmeasured flags are omitted and probe failures appear in `netcheck_error`. Peer paths distinguish direct, peer relay, DERP, idle, and unknown.
 

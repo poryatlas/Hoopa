@@ -115,7 +115,7 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
   - Recent `DIRECT` dial timeout/reset/EOF domain aggregation in `hoopa core logs --direct-errors` and `hoopa doctor`.
   - Opt-in bidirectional traffic guardrails (`metering.guardrails.enabled: false`, default `action: alert`): local monthly budgets, rolling-window total/upload burst alerts, single-connection large-transfer audits, and opt-in Fail-Closed circuit breaker (`action: reject`, preserving `DIRECT` on multi-target routes, isolating `pinned` routes + closing active connections, recording top domain/process snapshots, with TTL expiry and `hoopa breaker list|reset`).
 
-> **SSH follow-ups** — Ambient proxy inspection in `hoopa env status`, opt-in multi-target `doctor` probes, `config set` and Tailscale coexistence presets remain queued.
+> **SSH follow-ups** — Ambient proxy inspection in `hoopa env status`, opt-in multi-target `doctor` probes and Tailscale coexistence presets remain queued.
 
 ### Exit Criteria
 - Multi-target single-port routes dispatch to named pools, `DIRECT`, and `REJECT` while `pinned` routes keep isolated selectors and strict Fail-Closed semantics.
@@ -145,12 +145,17 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
   - Optional `extra_mihomo_outbounds` compiled into official Mihomo `type: tailscale` proxies (`hoopa-ts-<name>`) with isolated `0700` `state-dir` outside read-only `mihomo-home` (controlled `SAFE_PATHS`), scratch `TmpDir` `mihomo -t` validation, and portless internal `ts://` MagicDNS.
   - Strict child proxy-env isolation (`control_proxy.mode: direct` default), fixed `--udp-port`, explicit anti-loop `control_proxy.mode: route` (control-plane HTTPS & TCP DERP fallback only), `direct` vs `DERP` / `netcheck` diagnostics in `gate status` and `doctor --tailscale`, and `scope_kind: gate` events & notifications.
 
+- **Linux SSH onboarding and migration (Packs 5–10, unreleased)**
+  - Check and manage official dependencies by scenario, including offline installation, selection and rollback. Expose local route readiness, optional strict exits, detailed help, build metadata and redacted diagnostics.
+  - Guide first use with `setup`, `config set` and user units. Add bounded verified history, runtime undo and opt-in cold restoration.
+  - Audit Gate mappings and retry cleanup, report delivery health and deduplicate replay, and check, back up and restore telemetry offline. Follow the [migration](LINUX-SSH.md) and [recovery](RECOVERY.md) guides before release.
+
 > **Scope decisions**: Cross-route AI model catalog/streaming `diff` is intentionally outside Hoopa's network control-plane boundary. Interactive UI clients (`hoopa-ring.nvim`, standalone TUI) are decoupled from v0.3 so the standalone CLI ships clean and battle-tested first.
 
 ### Exit Criteria
 - Updating a route port or upstream in Hoopa propagates automatically to all saved `exec` / `--launch` invocations (built-in and custom `env.profiles`) with zero edits to external configs.
 - `doctor` accurately attributes verified client paths and catches bypass / `NO_PROXY` leaks in invalid-port trials.
-- Userspace Tailscale outbound connects without root and coexists with host Tailnet traffic. Temporary Gates expose declared loopback ports to the private Tailnet and enforce TTL expiry across daemon restarts. Hoopa never enables or supports public Funnel and rejects host ports with Funnel enabled.
+- Userspace Tailscale outbound connects without root and coexists with host Tailnet traffic. Temporary Gates expose declared loopback ports to the private Tailnet and retry overdue removals on daemon restart. A surviving Serve mapping can outlast the TTL during downtime. Hoopa never enables or supports public Funnel and rejects host ports with Funnel enabled.
 - Live Tier 3 dogfooding validates real subscriptions, real notifications, and daily SSH workflows before cutting a public release.
 
 ---

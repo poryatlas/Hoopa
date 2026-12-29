@@ -41,7 +41,7 @@
 
 校验应显示 `OK`，随后输出所下载的 CLI 版本。使用完整路径可避免误运行 `PATH` 中的其他副本。
 
-**恢复旧版可执行文件**时，请在同一下载目录执行以下命令。`cmp` 应无输出，`--version` 应显示旧版本。此操作不改动配置或运行中的服务。`hoopa rollback` 用于恢复配置快照。
+**恢复旧版可执行文件**时，请在同一下载目录执行以下命令。`cmp` 应无输出，`--version` 应显示旧版本。此操作不改动配置或运行中的服务。裸命令 `hoopa rollback` 重新验证最近一次可用的运行快照。要撤销成功发布的变更，先执行 `hoopa rollback diff previous`，确认后再执行 `hoopa rollback previous`。两种恢复方式均保留磁盘声明。
 
 ```sh
 (
@@ -58,7 +58,22 @@
 
 首次安装没有备份。要撤销安装，先确认 `~/.local/bin/hoopa` 仍是普通文件，并用 `cmp hoopa "$HOME/.local/bin/hoopa"` 核对它与解压所得的文件一致。只删除安装的这份文件，再用 `test ! -e "$HOME/.local/bin/hoopa"` 确认已移除。
 
-使用预编译包无需安装 Go。托管路由需另外安装官方 Mihomo，Tailscale 功能需另外安装官方 Tailscale 工具。压缩包内的 `BUILD-INFO` 记录了源代码提交和编译工具链。
+预编译包无需 Go，`BUILD-INFO` 记录了源代码提交和工具链。以下命令适用于包含本轮改动的构建。可以继续使用系统工具。私有安装仅在显式请求时下载官方包。
+
+### 首次通过 SSH 使用
+
+```sh
+hoopa version --verbose --offline
+hoopa setup --scenario managed --dry-run
+hoopa deps check --scenario managed --offline
+hoopa setup --scenario managed
+hoopa deps install mihomo --dry-run
+hoopa service install --dry-run
+```
+
+`setup` 保留现有配置。`--interactive` 可交互选择，`--shell bash`、`--install-deps` 和 `--service` 分别授权写入 Shell 集成、安装依赖和安装用户单元。预览不下载或写入。首次使用可先在持久终端中运行 `hoopa daemon run`。用户单元需要单独启动和启用，SSH 退出后能否保活取决于用户管理器、linger 和主机策略。
+
+按需选择 `external`、`managed`、`gate`、`outbound` 或 `host`。仅外部代理或仅 Gate 均无需 Mihomo。参考[安装、迁移和验收](docs/LINUX-SSH.zh-CN.md)、[故障恢复](docs/RECOVERY.zh-CN.md)和[待发行说明](docs/RELEASE-NOTES.zh-CN.md)。分享诊断信息前先在本机预览 `hoopa diagnostics --json`。
 
 ## 在 Linux 上构建与测试
 
@@ -84,7 +99,7 @@ Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试。如果在 `
 
 ## 首次配置与 Shell 补全
 
-将 `hoopa` 加入 PATH。首次运行 `hoopa config init` 会在权限为 `0700` 的私有目录中创建权限为 `0600` 的默认 `config.yaml`，并打印路径。已有文件不会被覆盖（退出码 3）。初始化保留空的 `default_route`，不启动服务。使用默认 XDG 设置时，路径为 `~/.config/hoopa/config/config.yaml`。指定 `--home <dir>` 或 `HOOPA_HOME` 后，路径为 `<dir>/config/config.yaml`。
+将 `hoopa` 加入 PATH。若未执行 `setup`，首次运行 `hoopa config init` 会在权限为 `0700` 的私有目录中创建权限为 `0600` 的默认 `config.yaml`，并打印路径。已有文件不会被覆盖（退出码 3）。初始化保留空的 `default_route`，不启动服务。使用默认 XDG 设置时，路径为 `~/.config/hoopa/config/config.yaml`。指定 `--home <dir>` 或 `HOOPA_HOME` 后，路径为 `<dir>/config/config.yaml`。
 
 `hoopa config show` 以只读方式输出 YAML 摘要，加 `--json` 可获取 v1 格式的响应。摘要包含默认路由、回环监听地址、Profile 名称和功能开关，省略文件路径、URL、绕过代理的地址以及 `extra_env` 键名和取值。文件缺失时显示 `source: defaults`，不会创建文件。
 
@@ -235,26 +250,39 @@ Tailscale 集成**默认关闭，按需启用**。`config/tailscale.yaml` 不存
 - **`mode: userspace`（免 root 用户态单节点）**：由 Hoopa 守护进程在独立 `0700` 状态目录和私有 Unix Socket 下编排官方 `tailscaled --tun=userspace-networking`，同一节点可同时承担限时多端口入站 Gate 与经 Hoopa 回环 SOCKS5 守卫提供可选出站代理（`hoopa-ts-default`）。守卫要求节点处于运行状态。配置出口节点时，实际出口节点必须在线，且与配置的 IP 或名称一致。Hoopa 无法绑定配置的守卫端口或失去监听时，Mihomo 对该出站执行 Fail-Closed，其他路由仍可用。状态过期且无法刷新时，守卫拒绝新连接。仅 Tailnet 模式只允许访问已知 Tailnet 地址、已知对等节点名称和已接受的非默认子网路由。执行 `hoopa daemon stop` 时，先 Fail-Closed 回收所有入站映射，并完整停止 Hoopa 托管的 `userspace` `tailscaled` 进程。
 - **`extra_mihomo_outbounds`（可选多 Tailnet 出站）**：将次级 Tailnet / 自建 Headscale 声明编译为官方 Mihomo 原生 `type: tailscale` 节点（`hoopa-ts-<name>`），使用只读 `mihomo-home` 之外的独立 `0700` `state-dir`（通过受控 `SAFE_PATHS` 授权）及可选无端口内部 `ts://` MagicDNS（`enhanced-mode: redir-host`）。严禁不受信任的外部订阅注入 `type: tailscale` 或任意 `*-dir` 路径字段。
 
+**准备一个用户态节点。** 在新工作区中安装或提供同版本的 `tailscale` 和 `tailscaled`，运行以下配置命令，再在另一个持久终端运行 `hoopa daemon run`。只有需要出站时才需要 Mihomo。登录会联系控制服务器，请在获得授权后操作。
+
 ```sh
-# 声明式配置（配置锁保护，支持离线编辑）
+hoopa deps check --scenario gate --offline
+hoopa tailscale userspace set --hostname devbox-hoopa
 hoopa tailscale mode set userspace
-hoopa tailscale userspace set --hostname devbox-hoopa --outbound true --udp-port 41645
-hoopa pool add tailnet --tailscale default
-hoopa apply
-
-# 交互认证与限时私网 Gate
-hoopa gate login
-hoopa gate open web --target http://127.0.0.1:5173 --ttl 2h         # 默认 --proto https --port 443
-hoopa gate open proxy --route overseas-us --port 28080 --ttl 1h     # 暴露路由走 --proto tcp（端口可配）
-hoopa gate list
-hoopa gate status --netcheck
-hoopa gate extend web --ttl 4h
-hoopa gate close --all
-
-# 连通性诊断与 Gate 审计事件
-hoopa doctor --tailscale
-hoopa events list --scope-kind gate
 ```
+
+**仅 Gate。** 先确认私有 Tailnet 的访问策略，并确认本地 8080 服务可以共享。
+
+```sh
+hoopa tailscale login
+hoopa gate open demo --target 127.0.0.1:8080 --proto tcp --port 18080 --ttl 10m
+hoopa gate audit
+hoopa gate close demo
+```
+
+**仅出站。** 出口池本身没有监听端口。创建实际的 pinned 路由入口，检查全部待发布变更，按需登录。
+
+```sh
+hoopa deps check --scenario outbound
+hoopa tailscale userspace set --outbound true
+hoopa route add private-net --type pinned --port 28181 --tailscale default
+hoopa apply --dry-run
+hoopa apply --json
+hoopa tailscale login
+hoopa status --require-ready --route private-net
+hoopa doctor --route private-net
+```
+
+**两者共用。** 在已登录的出站节点上执行上面的 `gate open`、`audit` 和 `close`，关闭入口后再次核对出站。未配置 Exit Node 时，仅测试获准访问的私网目标。Hoopa 负责定时撤销后台 Serve 映射。异常停机期间，映射可能在到期后继续生效。重启后检查 `hoopa gate audit`，用 `hoopa gate reap` 重试待清理项。
+
+`apply` 的 `ok=true` 表示发布成功，`available` 保留原路由语义。检查 `data.readiness` 或状态中的 `data.routes[].readiness`，区分监听、依赖、认证和出站。混合池可能为 `partial`。本机 `ready` 仍需要真实目标验证。给 `apply`、`status` 或 `doctor` 加上 `--require-ready`，未就绪或无法确认时返回 6。发布后的检查失败会保留已提交的快照和成功响应。`apply --route` 只限定检查范围，仍然发布全部变更。
 
 `hoopa gate login` 会先显示认证 URL，再等待登录。按 Ctrl+C 或登录超时会清理当前登录尝试中尚未认证的仅 Gate 进程。`hoopa gate status --netcheck --json` 会省略未测量的字段，并通过 `netcheck_error` 报告探测失败。对等节点路径区分直连、对等中继、DERP、空闲和未知。
 
