@@ -449,6 +449,8 @@ func (s *Server) handler() http.Handler {
 	api.HandleFunc("/v1/notify/replay", s.handleNotifyReplay)
 	api.HandleFunc("GET /v1/history", s.handleHistory)
 	api.HandleFunc("POST /v1/history/restore", s.handleRestoreHistory)
+	api.HandleFunc("GET /v1/gate/audit", s.handleGateAudit)
+	api.HandleFunc("POST /v1/gate/reap", s.handleGateAudit)
 	protected := s.authorize(api)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/v1/") {

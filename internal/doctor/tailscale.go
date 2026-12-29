@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	GateCleanupOverdue   = "gate_cleanup_overdue"
 	GateStateUnavailable = "gate_state_unavailable"
 	GateCleanupFailed    = "gate_cleanup_failed"
 )
@@ -41,6 +42,9 @@ func GateCleanupCheck(advisories []string, leases []tailscale.LeaseView) *Check 
 		if store.ValidateGatePresetName(lease.Name) == nil {
 			retries = append(retries, "hoopa gate close "+lease.Name)
 		}
+	}
+	if !pending && slices.Contains(advisories, GateCleanupOverdue) {
+		return Ptr(Result("fail", GateCleanupOverdue, "A lease expired without confirmed removal. Run hoopa gate audit and hoopa gate reap."))
 	}
 	if !pending {
 		return nil
@@ -231,6 +235,9 @@ func EvaluateTailscale(ctx context.Context, paths store.Paths, opts TailscaleOpt
 	}
 	for _, name := range slices.Sorted(maps.Keys(state.Leases)) {
 		report.AddLease(state.Leases[name], now, nil)
+		if !state.Leases[name].ExpiresAt.After(now) {
+			adv = mergeAdvisories(adv, []string{GateCleanupOverdue})
+		}
 	}
 	if tailscale.GateCleanupPending(state) {
 		adv = mergeAdvisories(adv, []string{GateCleanupFailed})

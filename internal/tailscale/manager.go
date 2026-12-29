@@ -568,7 +568,21 @@ func removeLease(ctx context.Context, runner Runner, mode string, lease store.Ga
 		}
 		lease.Path = path
 	}
-	return runner.ServeRemove(ctx, lease)
+	if err := runner.ServeRemove(ctx, lease); err != nil {
+		return err
+	}
+	// Serve is persistent. Do not discard host ownership until the exact
+	// mapping has disappeared. A failed read leaves cleanup retryable.
+	if mode == "host" {
+		config, err := runner.ServeStatusJSON(ctx)
+		if err != nil {
+			return err
+		}
+		if _, present, _ := inspectServeLease(config, lease); present {
+			return errors.New("Serve removal could not be confirmed")
+		}
+	}
+	return nil
 }
 
 func hostServeOwnsLease(config *RawServeConfig, lease store.GateLease) (string, bool) {
@@ -1151,6 +1165,8 @@ func (m *Manager) resetUserspaceLeasesLocked(ctx context.Context, runner Runner,
 }
 
 type OpenResult struct {
+	Scope         string    `json:"scope"`
+	Revocation    string    `json:"revocation"`
 	Mode          string    `json:"mode"`
 	ProviderState string    `json:"provider_state"`
 	AuthURL       *string   `json:"auth_url"`
@@ -1429,6 +1445,7 @@ func (m *Manager) Open(ctx context.Context, req OpenRequest) (_ OpenResult, resu
 	view := leaseToView(lease, nodeHost, now, pubRoutes)
 	events = append(events, opened)
 	return OpenResult{
+		Scope: "private_tailnet", Revocation: "daemon_scheduled",
 		Mode:          mode,
 		ProviderState: "running",
 		AuthURL:       nil,
@@ -3524,6 +3541,9 @@ func (m *Manager) Status(ctx context.Context, withNetcheck bool, timeout time.Du
 		report.markOwnershipUnavailable()
 		return report, nil
 	}
+	if overdue(current, m.now()) > 0 {
+		report.Advisories = appendUniqueAdvisory(report.Advisories, "gate_cleanup_overdue")
+	}
 	if GateCleanupPending(*current) {
 		report.Advisories = appendUniqueAdvisory(report.Advisories, "gate_cleanup_failed")
 	}
@@ -3624,6 +3644,10 @@ func (m *Manager) StatusSummary(ctx context.Context) map[string]any {
 		"outbound_active": outbound, "active_gate_leases": leaseCount, "earliest_gate_expiry": earliest,
 	}
 	var advisories []string
+	if n := overdue(st, now); n > 0 {
+		report["overdue_gate_leases"] = n
+		advisories = append(advisories, "gate_cleanup_overdue")
+	}
 	if cleanupPending {
 		advisories = append(advisories, "gate_cleanup_failed")
 	}

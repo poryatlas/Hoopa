@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	gateUsage       = "hoopa gate <open|list|status|extend|close|login|logout|logs> [args...]"
+	gateUsage       = "hoopa gate <open|list|status|audit|reap|extend|close|login|logout|logs> [args...]"
 	gateOpenUsage   = "hoopa gate open <name> (--target <addr> | --route <route> | --preset <preset>) [--proto https|http|tcp] [--port <1..65535>] [--path </prefix>] [--ttl <dur>]"
 	gateListUsage   = "hoopa gate list [--offline]"
 	gateStatusUsage = "hoopa gate status [--netcheck | --offline] [--timeout <1s..60s>]"
@@ -36,6 +36,8 @@ const (
 
 func gateSynopsis(op string) string {
 	switch op {
+	case "audit", "reap":
+		return "hoopa gate " + op
 	case "open":
 		return gateOpenUsage
 	case "list":
@@ -63,6 +65,11 @@ func (a App) gateCommand(inv Invocation, args []string) error {
 	}
 	op, rest := args[0], args[1:]
 	switch op {
+	case "audit", "reap":
+		if len(rest) > 0 {
+			return commandUsage("No arguments expected", gateSynopsis(op))
+		}
+		return a.gateAudit(inv, op)
 	case "open":
 		return a.gateOpenCommand(inv, rest)
 	case "list":
@@ -142,7 +149,7 @@ func (a App) gateOpenCommand(inv Invocation, args []string) error {
 	if err := json.Unmarshal(data, &res); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(inv.Stdout, "Opened gate %q (%s -> %s, expires %s)\n",
+	_, err = fmt.Fprintf(inv.Stdout, "Opened gate %q (%s -> %s, expires %s)\nPrivate Tailnet only. Hoopa schedules removal. Background Serve may persist during a daemon outage. Verify with hoopa gate audit.\n",
 		res.Lease.Name, gateLeaseAddress(res.Lease, nil), res.Lease.Target, res.Lease.ExpiresAt.Format(time.RFC3339))
 	return err
 }
@@ -671,4 +678,35 @@ func printDERPLatencies(out io.Writer, c *tailscale.ConnectivitySummary) {
 	for _, region := range slices.Sorted(maps.Keys(c.DERPLatenciesMS)) {
 		fmt.Fprintf(out, "    DERP region %s: %g ms\n", opsCell(region), c.DERPLatenciesMS[region])
 	}
+}
+
+func (a App) gateAudit(inv Invocation, op string) error {
+	client, err := a.openControlClient(inv.Paths)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := inv.v2CommandContext(15 * time.Second)
+	defer cancel()
+	method := http.MethodGet
+	var body any
+	if op == "reap" {
+		method = http.MethodPost
+		body = struct{}{}
+	}
+	data, err := client.call(ctx, method, "/v1/gate/"+op, body)
+	if err != nil {
+		return err
+	}
+	if inv.JSON {
+		return inv.writeTailscaleJSON(data)
+	}
+	var report tailscale.Audit
+	if err := json.Unmarshal(data, &report); err != nil {
+		return err
+	}
+	fmt.Fprintf(inv.Stdout, "Serve %s verified=%t cleanup_pending=%t at %s\n", report.Mode, report.Verified, report.CleanupPending, report.ObservedAt.Format(time.RFC3339))
+	for _, m := range report.Mappings {
+		fmt.Fprintf(inv.Stdout, "  %s %s due=%t\n", store.RedactIdentifier(m.Name), m.State, m.Due)
+	}
+	return nil
 }
