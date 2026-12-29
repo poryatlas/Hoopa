@@ -121,7 +121,7 @@ func (s *Server) handleNotifyReplay(w http.ResponseWriter, r *http.Request) {
 		if s.telemetry == nil {
 			return nil, store.ControlError("internal_error", "Telemetry store is unavailable", nil)
 		}
-		result, err := notify.ReplayOpen(ctx, s.telemetry.WriterDB(), cfg, req.Apply, time.Now().UTC())
+		result, err := notify.ReplayOpen(ctx, s.telemetry.WriterDB(), cfg, req.Apply, time.Now)
 		if err != nil {
 			return nil, store.ControlError("internal_error", "Cannot prepare notification replay", nil)
 		}

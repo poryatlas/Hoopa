@@ -1,8 +1,11 @@
 package notify
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,7 +47,7 @@ func TestReplayOpenHealthDedupAndRepair(t *testing.T) {
 	config("schema_version: v1\nchannels: []\n")
 	health("disabled")
 	ch := fixtureChannel(t, "https://webhook.invalid/test", "webhook")
-	config(fmt.Sprintf(`schema_version: v1
+	valid := fmt.Sprintf(`schema_version: v1
 channels:
  - name: ops
    instance_id: "%s"
@@ -54,7 +57,20 @@ channels:
 rules:
  - name: test
    channels: [ops]
-`, ch.InstanceID, ch.URLFile))
+`, ch.InstanceID, ch.URLFile)
+	// The same enabled channels must be usable for both live status and replay,
+	// including those not currently referenced by a routing rule.
+	config(strings.Replace(valid, "rules:", fmt.Sprintf(` - name: spare
+   instance_id: "%s"
+   type: webhook
+   enabled: true
+   url_file: %q
+rules:`, strings.Repeat("2", 32), ch.URLFile+".missing"), 1))
+	health("config_error")
+	if h := QueryHealth(ctx, paths, db, false); h.State != "unknown" {
+		t.Fatalf("offline health followed a channel reference: %+v", h)
+	}
+	config(valid)
 	health("ready")
 	cfg, err := LoadNotifyConfigResilient(root)
 	if err != nil {
@@ -76,7 +92,7 @@ rules:
 	})
 	replay := func(apply bool, n int) {
 		t.Helper()
-		result, err := ReplayOpen(ctx, db, cfg, apply, now)
+		result, err := ReplayOpen(ctx, db, cfg, apply, func() time.Time { return now })
 		if err != nil || len(result.Deliveries) != n || result.Applied != apply || n > 0 && result.Deliveries[0].EventID != latest.EventID {
 			t.Fatalf("replay = %+v, %v", result, err)
 		}
@@ -132,7 +148,7 @@ func TestReplayOpenConcurrentQueueLimit(t *testing.T) {
 	done := make(chan outcome, 2)
 	for range 2 {
 		go func() {
-			result, err := ReplayOpen(t.Context(), s.WriterDB(), cfg, true, now)
+			result, err := ReplayOpen(t.Context(), s.WriterDB(), cfg, true, func() time.Time { return now })
 			done <- outcome{result, err}
 		}()
 	}
@@ -146,5 +162,63 @@ func TestReplayOpenConcurrentQueueLimit(t *testing.T) {
 	}
 	if total != ch.MaxPendingDeliveries {
 		t.Fatalf("duplicate or lost deliveries: %d", total)
+	}
+}
+
+func TestReplayOpenRechecksExpiryAfterWriterWait(t *testing.T) {
+	s, _ := openNotifyTestStore(t)
+	db := s.WriterDB()
+	ch := fixtureChannel(t, "https://webhook.invalid/test", "webhook")
+	cfg := PreparedNotifyConfig{Config: NotifyConfig{
+		Channels: []ChannelConfig{ch}, Rules: []RuleConfig{{Channels: []string{ch.Name}}},
+	}, targets: map[string]FrozenTarget{ch.InstanceID: freezeNotifyTarget(t, ch)}}
+	before := time.Date(2026, 4, 30, 23, 59, 59, 0, time.UTC)
+	var active RecordResult
+	notifyTx(t, s, func(tx *sql.Tx) {
+		record := func(key, typ, kind, name string, ttl time.Duration) RecordResult {
+			in := observation(key, typ, SeverityWarning, before)
+			in.ScopeKind, in.ScopeName = kind, name
+			in.Context = map[string]any{"expires_at": before.Add(ttl), "month": before.Format("2006-01")}
+			result, _ := recordNotifyObservation(t, tx, in)
+			return result
+		}
+		record("gate_expiring:lease", "gate_expiring", "gate", "lease", time.Second)
+		record("gate_expiring:renewed:rearmed", "gate_expiring", "gate", "renewed", time.Hour)
+		record("budget", "local_budget_warning", "route", "main", time.Hour)
+		active = record("circuit_breaker:route:rearmed", "circuit_breaker", "route", "rearmed", time.Hour)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	waits := db.Stats().WaitCount
+	var advanced atomic.Bool
+	var result ReplayResult
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		result, err = ReplayOpen(ctx, db, cfg, true, func() time.Time {
+			if advanced.Load() {
+				return before.Add(time.Second)
+			}
+			return before
+		})
+		done <- err
+	}()
+	for db.Stats().WaitCount == waits && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	advanced.Store(true)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Deliveries) != 1 || result.Deliveries[0].EventID != active.EventID {
+		t.Fatalf("expected only the active breaker on route rearmed, got %+v", result)
 	}
 }

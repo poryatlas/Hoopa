@@ -25,13 +25,15 @@ type ReplayResult struct {
 // ReplayOpen matches the latest transition of each still-open incident against
 // current recipients. Recheck inside the single writer transaction on every
 // apply, even after preview. Never resend ambiguous or already queued attempts.
-func ReplayOpen(ctx context.Context, db *sql.DB, cfg PreparedNotifyConfig, apply bool, now time.Time) (ReplayResult, error) {
+func ReplayOpen(ctx context.Context, db *sql.DB, cfg PreparedNotifyConfig, apply bool, clock func() time.Time) (ReplayResult, error) {
 	result := ReplayResult{Applied: apply, Deliveries: []ReplayItem{}}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return ReplayResult{}, err
 	}
 	defer tx.Rollback()
+	// Waiting for the writer may cross a lease expiry or a UTC month boundary.
+	now := clock().UTC()
 	rows, err := tx.QueryContext(ctx, `
         SELECT e.event_id, e.transition, e.event_type, e.severity, i.scope_kind, i.scope_name,
                i.affected_routes_json, COALESCE(json_extract(e.context_json, '$.subscription'),'')
@@ -41,8 +43,9 @@ func ReplayOpen(ctx context.Context, db *sql.DB, cfg PreparedNotifyConfig, apply
          ) AND e.event_type NOT IN ('large_connection','traffic_burst')
            AND (e.event_type NOT IN ('local_budget_warning','local_budget_critical') OR json_extract(e.context_json,'$.month')=?)
            AND (e.event_type NOT IN ('gate_expiring','circuit_breaker') OR
-                (i.incident_key NOT LIKE '%:rearmed' AND julianday(json_extract(e.context_json,'$.expires_at'))>julianday(?)))
-         ORDER BY e.event_seq`, now.UTC().Format("2006-01"), meter.FormatTimestamp(now))
+                julianday(json_extract(e.context_json,'$.expires_at'))>julianday(?))
+           AND NOT (e.event_type='gate_expiring' AND i.incident_key='gate_expiring:' || i.scope_name || ':rearmed')
+         ORDER BY e.event_seq`, now.Format("2006-01"), meter.FormatTimestamp(now))
 	if err != nil {
 		return ReplayResult{}, err
 	}

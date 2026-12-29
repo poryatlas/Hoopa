@@ -79,14 +79,16 @@ func QueryHealth(ctx context.Context, paths store.Paths, db *sql.DB, live bool) 
 	if exists {
 		h.State = "disabled"
 		for _, ch := range cfg.Channels {
-			if !ch.IsEnabled() || !slices.ContainsFunc(cfg.Rules, func(r RuleConfig) bool { return slices.Contains(r.Channels, ch.Name) }) {
+			if !ch.IsEnabled() {
 				continue
 			}
 			if live && ValidateSecretFiles(ch) != nil {
 				h.State = "config_error"
 				break
 			}
-			h.State = "ready"
+			if slices.ContainsFunc(cfg.Rules, func(r RuleConfig) bool { return slices.Contains(r.Channels, ch.Name) }) {
+				h.State = "ready"
+			}
 		}
 	}
 	// Count outstanding deliveries even if a channel has since been removed.
