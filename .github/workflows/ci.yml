@@ -183,6 +183,7 @@ jobs:
         run: |
           sudo -n /usr/bin/unshare --net -- /bin/sh -ec '
             /usr/sbin/ip link set lo up
+            printf "53\n" > /proc/sys/net/ipv4/ip_unprivileged_port_start
             exec /usr/bin/setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" \
               --init-groups --reset-env -- "$@"
           ' sh /usr/bin/env \
@@ -279,6 +280,7 @@ jobs:
           rc=0
           sudo -n /usr/bin/unshare --net -- /bin/sh -ec '
             /usr/sbin/ip link set lo up
+            printf "53\n" > /proc/sys/net/ipv4/ip_unprivileged_port_start
             exec /usr/bin/setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" \
               --init-groups --reset-env -- "$@"
           ' sh /usr/bin/env \
