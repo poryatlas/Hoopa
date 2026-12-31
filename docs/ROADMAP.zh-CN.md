@@ -15,7 +15,7 @@
 | **v0.2.1** | 日常主力场景实用增强（订阅兼容、GFWList、路由故障转移与规则模式） | Linux SSH |
 | **v0.2.2** | 单端口多目标分流、命名出口池（DAG）、受控规则集与双向流量风控 | Linux SSH |
 | **v0.3** | 通用扩展配置、分层诊断与用户态 Tailscale | Linux SSH |
-| **v1.0** | Linux SSH 稳定性与 Mihomo 迁移 | Linux SSH |
+| **v1.0** | Hoopa Ring 按需插件、严格安全管控、深度诊断与 Linux/macOS 双平台对等交付 | Linux (`amd64`/`arm64`) 与 macOS (`arm64`/`amd64`) |
 | **Future** | 可选平台、前端与生态集成 | 按需评估 |
 
 ---
@@ -150,7 +150,7 @@
   - 通过 `setup`、`config set` 和用户服务管理引导首次使用。增加有界的已验证发布历史、运行态撤销和可选冷启动恢复。
   - 核对 Gate 映射和重试清理，报告投递健康并去重补发，离线检查、备份和恢复计量数据。按[迁移指南](LINUX-SSH.zh-CN.md)和[恢复指南](RECOVERY.zh-CN.md)完成发布前验收。
 
-> **范围取舍说明**：跨路由 AI 模型列表与流式 `diff` 属于应用层业务验证，已移出 Hoopa 代理控制面范畴；交互式前端（`hoopa-ring.nvim`、独立 TUI）从 v0.3 解耦，优先确保独立 CLI 简洁可靠、率先投入日常使用。
+> **范围取舍说明**：跨路由 AI 模型列表与流式 `diff` 属于应用层业务验证，已移出 Hoopa 代理控制面范畴；交互式前端（`hoopa.nvim`、独立 TUI）从 v0.3 解耦，优先确保独立 CLI 简洁可靠、率先投入日常使用。
 
 ### 版本验收标准
 - 修改 Hoopa 路由表端口或上游绑定后，所有已保存的 `exec` / `--launch` 启动定义（内置及自定义 `env.profiles`）自动生效，无需修改外部配置。
@@ -160,33 +160,40 @@
 
 ---
 
-## v1.0 — Linux SSH 稳定性与 Mihomo 迁移
+## v1.0 — Hoopa Ring 按需插件、严格安全管控、深度诊断与 Linux/macOS 双平台对等交付
 
-让使用现有 Mihomo 配置的 Linux SSH 用户能够平滑切换到 Hoopa，并能随时回退。
+交付 Linux（`amd64`、`arm64`）与 macOS（`arm64`、`amd64`）双平台原生支持，并以按需安装的独立伴生插件 `hoopa-ring`（`hoopa ring`）取代 v0.3 的外部 `tailscaled` 进程编排。
 
 ### 核心交付
-- 从原生 Mihomo 配置和旧管理脚本导入订阅、本地白名单与黑名单、GFWList 设置及偏好。
-- 迁移期间支持新旧工具使用独立端口并行运行，提供一键回退方案。
+- **按需 `hoopa-ring` 伴生插件与动态路由**：
+  - 保持主程序 `hoopa` 轻量化、零 Tailnet 依赖（主模块依赖闭包中 `0` 个 `tailscale.com` 包）；通过 `hoopa deps install hoopa-ring` 按需安装匹配版本，经私有双向 HMAC UDS IPC 通信。
+  - 统一 `hoopa ring` CLI、`config/ring.yaml` v2 与本地回环鉴权 `/v2/ring/*` Control API，支持规则分流自动命中（`ring: auto` + `ring_domains`）、选择器切换（`hoopa select <route> ring`）及独立 `pinned`（`target: ring`）路由，Ring 状态切换零重载 Mihomo，出站严格走 netstack 纯 Peer TCP Fail-Closed。
+- **三开关安全管控、限时 Gate 与可选私有 Peer Relay**：
+  - 默认全关的三独立能力开关（`outbound`、`inbound`、`relay`），支持持久化 `lockdown`/`unlock`、五级生命周期优先级、带时区/DST 的周期性定时窗、静默自动停机抑制以及双时钟休眠/唤醒安全保护。
+  - 限时本地回环 TCP 入站 Gate（`hoopa ring open|list|extend|close|audit`），具备三层 `WhoIs` 来源白名单交集、修订号 CAS 校验与保留代理/控制端口禁止暴露，并支持带三证撤权与强制预睡眠闸门的可选私有 Peer Relay。
+- **持续诊断、SQLite v1→v2 隔离计量与 v0.3 安全迁移互锁**：
+  - 六态路径判定、15 类确定性根因归因、L0–L6 + Relay 分层 `hoopa ring doctor`、有界多帧 `/v2/ring/watch`、脱敏告警以及与订阅计费严格隔离的 `ring` / `ring_peer` 事件作用域。
+  - 强制旧版 Serve 清理互锁（`hoopa ring migrate --dry-run` / `--apply`，需过渡版封存清理回执且严禁 `--force` 绕过），门禁通过后彻底退役旧版 `hoopa tailscale` / `hoopa gate` 与外部 `tailscaled` 编排。
+- **Linux 与 macOS 双架构原生对等与工作站迁移**：
+  - 支持 `linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`，涵盖官方 Mihomo 校验（`debug/elf` 与 thin `debug/macho`）、零 CGO `libproc`/`kqueue`/APFS 安全原语、前台 `hoopa daemon run`、macOS 受控重启与 LKG 回滚，以及既有 Linux SSH Mihomo 配置并行过渡与回退方案。
 
 ### 版本验收标准
-- 在 Linux SSH 环境验证 `env`、`run`、多路由选路、计量、健康告警、`doctor` 和用户态 Tailscale。
-- 停用旧脚本后，完成订阅刷新、更新失败后的回滚恢复和日常多路由使用验证，并确认可以恢复原有环境。
+- 双模块 Go `1.27.4` 离线门禁（`scripts/offline-gate.sh`）、SC-001 体积与启动基准（`scripts/bench-footprint.sh`）、隔离多进程 Tier 2 与原生主机 Tier 3 在声称支持的 Linux（`amd64`/`arm64`）与 macOS（`arm64`/`amd64`）目标上验证通过（未实测平台明确标为未验证/预览）。
+- 授权开启的 Tier 4 真实 Tailnet 验收（含三节点 Peer Relay）与离线/隔离层级分列报告。
 
 ---
 
 ## Future — 按需扩展
 
-### macOS 与 Windows 原生支持
+### Windows 原生支持
 
-根据用户在本机运行 Hoopa 的实际需求，分别评估这两个平台。两者均未排期，也不作为 v1.0 的验收条件。早期功能规格中的平台排期以本路线图为准。
-
-声明支持某个平台前，需在对应系统上验证权限、进程执行、本地控制通道、路由和 Tailscale。各平台要求见 [PRD](PRD.zh-CN.md#跨平台分级支持矩阵)。
+根据后续实际需求独立评估 Windows 原生支持，当前未排期也不纳入 v1.0 验收范围。声明支持前，需在 Windows 真机上独立验证权限、进程执行、本地控制通道、路由与 Ring 隔离。各平台要求见 [PRD](PRD.zh-CN.md#跨平台分级支持矩阵)。
 
 ### 前端与生态集成
 
 可选客户端复用现有本地 Control API，路由决策由 Hoopa 统一处理。
 
-- **Neovim 路由控制插件（`hoopa-ring.nvim`）**：位于 `clients/nvim/`（兼容 `lazy.nvim` `subdir`）的薄可选 Lua 客户端，分屏查看路由、分组/节点（可取消测速）、活跃连接、套餐用量、Tailscale Gate 与日志，支持模糊搜索与寄存器拷贝。
+- **Neovim 路由控制插件（`hoopa.nvim`）**：位于 `clients/nvim/`（兼容 `lazy.nvim` `subdir`）的薄可选 Lua 客户端，分屏查看路由、分组/节点（可取消测速）、活跃连接、套餐用量、Ring 状态/Gate 与日志，支持模糊搜索与寄存器拷贝。
 - **独立轻量 Go TUI**：面向无 Neovim 纯 SSH 机器的键盘优先多窗格控制端（不劫持终端选区复制、窄屏单列与 ASCII 降级）。
 - **轻量 Web 控制台**：以嵌入式静态页面形式复用本地 Control API，通过 SSH 端口转发或临时 Tailscale Gate 访问。
 - **更多通知集成**：按需扩展本机系统桌面通知与更多 Webhook 模板。

@@ -482,3 +482,12 @@ func (r *Root) WriteJSONAtomic(name string, value any) error {
 	}
 	return r.WriteFileAtomic(name, data, PrivateFileMode)
 }
+
+// ProcessPlatform interprets records predating the discriminator as Linux,
+// regardless of the host reading them. Unknown platforms remain unknown.
+func ProcessPlatform(name string) string {
+	if name == "" {
+		return "linux"
+	}
+	return name
+}

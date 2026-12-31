@@ -490,11 +490,6 @@ func (s *Server) tripCircuitBreaker(ctx context.Context, scopeKind, scopeName, r
 	closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	_, _ = s.closeMatchingConnections(closeCtx, filter)
 	cancel()
-	if scopeKind == "route" && s.gate != nil {
-		revokeCtx, revokeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer revokeCancel()
-		_ = s.gate.RevokeRouteLeases(revokeCtx, scopeName, "circuit_breaker")
-	}
 	return nil
 }
 

@@ -1,0 +1,25 @@
+schema_version: v1
+mode: userspace
+userspace:
+  outbound:
+    enabled: true
+    listen: 0.0.0.0:10855
+    exit_node: lab-exit
+    accept_routes: true
+  network:
+    control_proxy:
+      mode: route
+      route: daily
+extra_mihomo_outbounds:
+  - name: alternate
+gate:
+  presets:
+    web:
+      target: http://127.0.0.1:8080
+      proto: http
+      path: /lab
+      port: 8081
+    via-route:
+      route: daily
+      proto: tcp
+      port: 8082

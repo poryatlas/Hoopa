@@ -17,7 +17,6 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/store"
-	"golang.org/x/sys/unix"
 )
 
 type PeerVerifyFunc func(context.Context, net.Conn, platform.ProcessIdentity) error
@@ -69,11 +68,11 @@ func NewClient(listen, secret string, expected platform.ProcessIdentity, opts Cl
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				fd, err := platform.OpenVerifiedPidfd(expected)
+				fd, err := platform.OpenProcessHandle(expected)
 				if err != nil {
 					return nil, fmt.Errorf("verify Mihomo process before dialing: %w", err)
 				}
-				defer unix.Close(fd)
+				defer fd.Close()
 			}
 			conn, err := dialer.DialContext(ctx, network, addr)
 			if err != nil {

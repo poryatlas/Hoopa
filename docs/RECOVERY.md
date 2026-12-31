@@ -1,51 +1,103 @@
-# Recovery on Linux over SSH
+# Recovery on Linux SSH & macOS
 
-English · [简体中文](RECOVERY.zh-CN.md) · [Back to README](../README.md)
+English · [简体中文](RECOVERY.zh-CN.md) · [Back to README](../README.md) · [Setup & Migration](LINUX-SSH.md)
 
-Use the same Unix account and Hoopa workspace throughout. If you normally pass `--home`, keep passing it. Keep an independent SSH session and your previous proxy setup available until the affected route works again.
+Use the same Unix account and Hoopa workspace throughout. If you normally pass `--home` or `HOOPA_HOME`, keep using the exact same path. Keep an independent SSH session (on Linux) and your previous proxy setup available until the affected route works again.
 
 | Symptom | Start here |
 | --- | --- |
-| A Gate may still expose a service | Check Serve before changing the daemon or its binaries. |
-| The daemon fails at startup | Read the error code. For a database error, leave it stopped and check telemetry. |
-| The daemon runs but the proxy is down | Compare `hoopa core status`, `hoopa deps check` and `hoopa status`. |
-| A successful publication changed the wrong port | Compare runtime history before restoring a snapshot. |
-| Alerts stopped arriving | Check notification health and preview eligible deliveries. |
+| Need immediate Ring cutoff or active Gate/Relay teardown | Run `hoopa ring lockdown` first, then inspect `hoopa ring status --json` and `hoopa ring audit --json`. |
+| Ring refuses traffic after sleep/wake or clock jump (`clock_untrusted`) | Verify OS clock sync, inspect `hoopa ring status --json`, and reauthorize explicitly. |
+| Revocation or disable returned `revocation_unconfirmed` | Verify forced plugin exit and zero surviving listeners/UDP bindings before proceeding. |
+| Ring startup blocks on unexpected Relay preference | Remediate dirty on-disk Relay preference instead of editing state files manually. |
+| `hoopa ring migrate --apply` stopped midway or blocked | Keep daemons stopped, check `hoopa ring migrate --dry-run --json`, and resume cleanly. |
+| Daemon fails at startup with database/schema error | Leave daemon stopped and run `hoopa telemetry check --json` (note SQLite v1→v2 compatibility). |
+| Daemon runs but proxy is down or wrong port published | Compare `hoopa core status`, `hoopa deps check`, and `hoopa rollback list` (note macOS controlled restart). |
+| Alerts stopped arriving | Check `hoopa notify channels` and preview `hoopa notify replay --dry-run --json`. |
 
-With the daemon unavailable, start with local records.
+With the daemon offline, start with read-only local records (these never start `hoopa-ring` or send network probes):
 
 ```sh
 hoopa status --offline
 hoopa deps check --offline
-hoopa gate list --offline
+hoopa deps check hoopa-ring --offline
+hoopa ring status --offline --json
 hoopa breaker list --offline
 ```
 
-Offline observations cannot establish current service availability. With the daemon running, use `hoopa status --require-ready --route private-net`, replacing `private-net` with your managed route. Exit 6 means a local prerequisite is missing or unverified. An earlier `apply --require-ready` can return 6 **after publication**. Check the active snapshot before retrying. A working local listener alone cannot verify a remote destination.
+Offline observations report unverified live fields (such as live `effective` capabilities, `lockdown`, or active Gate counts) as `null`/`unknown` so they never falsely imply everything is stopped or unlocked. With the daemon running, use `hoopa status --require-ready --route <name>` and `hoopa ring status --require-ready --json` (exit `6` means a local prerequisite is missing or unverified).
 
-## Verify Gate removal first
+## Emergency `hoopa ring lockdown` and `unlock`
 
-Hoopa schedules TTL removal of background Serve mappings. If Hoopa crashes while Tailscale keeps serving, access may continue past expiry. Startup retries overdue cleanup. For a hard cutoff, arrange an independent way to stop access before opening the Gate.
-
-```sh
-hoopa gate list
-hoopa gate audit --json
-```
-
-Audit requires the live daemon. It compares recorded leases with local Serve state. Check `verified`, `cleanup_pending` and each mapping's `due` and `state`. A zero active count alone cannot establish removal. Treat `verified=false`, `unknown` or `ambiguous` as unresolved. Check the selected node, private socket or host operator permissions. Preserve the lease records and unrelated host mappings.
-
-To end a valid lease early, use `hoopa gate close preview` and replace `preview` with the actual lease name. For overdue leases, interrupted opens or failed cleanup, retry removal and inspect the result.
+Whenever you suspect unintended Tailnet exposure, unexpected Gate activity, or unauthorized Peer access, trigger persistent lockdown immediately:
 
 ```sh
-hoopa gate reap
-hoopa gate audit --json
+hoopa ring lockdown --json
+hoopa ring status --json
+hoopa ring audit --json
 ```
 
-If cleanup still fails, keep the affected service inaccessible by other authorized means. Avoid a global Serve reset. With Tailnet authorization, verify from a second device that the old endpoint is unreachable and unrelated mappings still work. Avoid sharing login URLs or raw Gate output.
+`hoopa ring lockdown` immediately seals new admission, revokes all three capabilities (`outbound`, `inbound`, `relay`), terminates active outbound streams and Gate connections within `<= 2s`, verifies 3-way Relay release (zero sessions, `RelayServerPort == nil`, OS UDP release), reaps `hoopa-ring`, and persists the lock under `state/ring/`. Persistent lockdown overrides daemon restarts, `hoopa apply`, `hoopa rollback`, and recurring schedule windows.
 
-## Repair storage with the daemon stopped
+- **If lockdown returns `lockdown_not_durable` (exit `1`)**: Ring still shuts down immediately, but writing the durable lock marker failed (e.g., disk full or broken `0700`/`0600` permissions on `state/ring/`). Resolve the storage/permission failure and re-run `hoopa ring lockdown` before restarting the daemon or relying on restart persistence.
+- **Unlocking safely**: Run `hoopa ring unlock` only after verifying `hoopa ring audit --json` and resolving the root cause. `unlock` first records durable stopping protection and then clears the lock **without** starting `hoopa-ring`. Ring stays `stopped` until you run an explicit `hoopa ring up ...` or a subsequent eligible schedule window begins.
 
-Graceful shutdown attempts to revoke all Gates and stops managed userspace Tailscale. This can interrupt shared outbound traffic. Plan a maintenance window. For the installed user unit run `hoopa service stop`. For a foreground daemon run `hoopa daemon stop` from another shell. Mihomo normally survives daemon shutdown. To stop it intentionally too, use `hoopa core stop` before stopping the service or `hoopa daemon stop --with-core` for a foreground daemon.
+## Recover from `clock_untrusted` and sleep-wake events
+
+Hoopa tracks dual clocks (Linux `CLOCK_BOOTTIME` or macOS `mach_continuous_time` alongside UTC wall time and monotonic elapsed time). If the host sleeps past a session TTL, Gate deadline, or schedule boundary — or experiences a backward jump or wall-clock divergence over `2s` — Ring immediately enters Fail-Closed deny (`clock_untrusted`, exit `6`), refuses first-packet forwarding on wake, and keeps expired Gates closed.
+
+1. Confirm host time synchronization (e.g., `timedatectl status` on Linux or `sntp` / System Settings clock sync on macOS).
+2. Inspect daemon and Ring state:
+   ```sh
+   hoopa ring status --json
+   hoopa ring list --json
+   hoopa ring audit --json
+   ```
+3. Confirm `phase`, `stop_reason`, and that expired Gates did not resurrect.
+4. Once system time is stable and trusted, re-authorize explicitly (for example, `hoopa ring up --mode outbound-only --for 1h`) and reopen any needed Gate with a fresh bounded TTL.
+
+## Recover from `revocation_unconfirmed` and forced plugin reap
+
+If a capability disable, Gate close, `down`, or `lockdown` loses its IPC ACK or cannot confirm full teardown within the watchdog window, Hoopa returns `revocation_unconfirmed` (exit `1`), force-reaps `hoopa-ring`, and closes the exclusive parent-death pipe. `hoopa-ring` autonomously fails closed and exits within `<= 2s` on parent-death EOF (or `<= 15s` on liveness expiry).
+
+1. Re-verify live state after the forced reap:
+   ```sh
+   hoopa ring status --json
+   hoopa ring audit --json
+   hoopa ring relay status --json
+   ```
+2. Confirm `plugin.state` is `stopped`, active Gate count is `0`, and (if Relay was active) `revocation.sessions_zero`, `revocation.prefs_cleared`, and `revocation.udp_released` are `true`.
+3. If confirmation still fails, escalate to `hoopa ring lockdown` (or stop the daemon during a maintenance window with `hoopa daemon stop`) and independently verify with OS tools that zero `hoopa-ring` processes or Relay UDP bindings remain (`ss -lunp` on Linux; `lsof -nP -iUDP` on macOS).
+
+## Remediate dirty Relay preferences and `relay_suspend_guard_unavailable`
+
+- **Dirty pre-existing Relay preference**: If a persisted `state/ring/node/` identity carries an unexpected on-disk `RelayServerPort` preference not authorized by `config/ring.yaml` (for example after an unclean crash or external state mutation), Hoopa blocks startup Fail-Closed rather than silently binding a host UDP port.
+  1. Inspect `hoopa ring status --json`, `hoopa ring relay status --json`, and `config/ring.yaml`.
+  2. Do **not** hand-edit opaque state files under `state/ring/node/`. Instead, reconcile `config/ring.yaml` to match your intended policy and run `hoopa ring lockdown` followed by clean logout/re-enrollment (`hoopa ring logout` when running, or confirm remote node retirement in your Tailnet admin console and enroll a fresh identity after archiving/removing the tainted `state/ring/node/` directory while the daemon is stopped).
+  3. Confirm `revocation.prefs_cleared: true` and zero unwanted UDP listeners before re-enabling Ring.
+- **`relay_suspend_guard_unavailable` (exit `6`)**: On any Linux or macOS host where pre-sleep 3-way Relay revocation cannot be proven, Hoopa refuses to bind the Relay UDP port. Keep `relay.enabled: false` on that host; `outbound` and `inbound` Gates remain unaffected.
+
+## Recover an interrupted v0.3 migration
+
+`hoopa ring migrate --apply` runs strictly offline (with both old and new daemons and managed cores stopped), writes an intent journal, backs up private files, atomically replaces desired configuration, and writes the completion marker last. If interrupted midway, Hoopa stays safely blocked until the transaction commits cleanly.
+
+1. Keep both old and new daemons stopped (`hoopa daemon stop --with-core`, and on Linux `hoopa service stop` if a legacy unit existed).
+2. Inspect the exact migration status without modifying disk state:
+   ```sh
+   hoopa ring migrate --dry-run [--coexistence-route ROUTE=auto|off]... [--magic-dns-suffix SUFFIX] --json
+   ```
+3. Resolve every reported blocker before retrying (there is **zero `--force` bypass**):
+   - `legacy_serve_present` / `legacy_serve_unverified` / `legacy_cleanup_pending`: Use the transition v0.3 release in a maintenance window to run `hoopa gate close --all --seal-migration`, verify zero Hoopa-owned mappings remain (leaving unrelated host mappings `externally_managed`), stop legacy services, and re-run `--dry-run`.
+   - `ring_suffix_required` or missing coexistence route choice: Pass explicit `--coexistence-route ROUTE=auto|off` for every legacy host-coexistence route and `--magic-dns-suffix <tailnet>.ts.net` whenever any route uses `auto`.
+   - Unsupported legacy options (Exit Node, subnet routing, HTTP/HTTPS/path Serve, extra native `type: tailscale` outbounds): Remove or explicitly rewrite them before retrying.
+4. Once `--dry-run` reports `ready: true`, re-run `hoopa ring migrate --apply` with the exact same `--coexistence-route` and `--magic-dns-suffix` flags. It recovers cleanly from the validated backup, writes `config/ring.yaml` in `stopped` mode, and never copies legacy `tailscaled.state`.
+5. **Downgrading back to v0.3** (only if required): Persist `hoopa ring lockdown`, confirm plugin exit and Relay UDP release, run `hoopa daemon stop --with-core`, isolate v1.0 configs, and restore only an audited disabled legacy backup with a compatible schema-1 telemetry backup (never copy an upgraded v2 `telemetry.db` back to v0.3).
+
+## Repair storage and SQLite v1→v2 telemetry with the daemon stopped
+
+Plan a maintenance window before stopping the daemon. Graceful shutdown (`hoopa service stop` on Linux user units, or `hoopa daemon stop` for a foreground daemon on Linux/macOS) revokes active Ring sessions/Gates/Relay and reaps `hoopa-ring`. Mihomo normally survives daemon shutdown; to stop it intentionally too, run `hoopa core stop` first or pass `hoopa daemon stop --with-core`.
+
+**SQLite v1→v2 upgrade & downgrade compatibility**: On first v1.0 startup against an existing v0.x database, Hoopa creates a verified pre-upgrade backup and transactionally upgrades `telemetry.db` from `TelemetrySchemaVersion = 1` to `2` (expanding scope `CHECK` constraints to accept `ring` and `ring_peer` while preserving IDs, foreign keys, triggers, indexes, sequences, breaker ledger, and read-only historical `gate` queries). Older v0.x schema-1 writers strictly refuse an upgraded v2 database (`unsupported telemetry schema_version 2 (want 1)`), so keep the pre-upgrade v1 backup intact if you ever need an isolated downgrade.
 
 ```sh
 hoopa telemetry check --json
@@ -53,70 +105,76 @@ hoopa telemetry backup --dry-run
 hoopa telemetry backup --json
 ```
 
-Review each result separately. Check can exit 1 while still returning a report. Keep the backup directory name from `data.backup`. Its private files may contain usage and delivery metadata. Never upload the directory or remove the original database, sidecars or `breakers.json` to clear an error.
+Review each result separately (`check` may exit `1` while still returning a structured report). Record the backup directory name from `data.backup` and keep it private (never upload backups or delete original databases, WAL sidecars, or `breakers.json` to clear an error).
 
 | Finding | Action |
 | --- | --- |
-| `telemetry_snapshot_corrupt` or `telemetry_snapshot_unavailable` with `live=ok` | Restart the daemon to publish a fresh `telemetry-ro.db`. Check `hoopa usage --offline --json`. |
-| `telemetry_live_corrupt` or `telemetry_live_unavailable` | For a corrupt or missing `telemetry.db`, preview recovery from the verified read-only image. |
-| `journal_pending`, `unsafe`, `unsupported`, unknown breaker state or no valid source | Keep the daemon stopped. Preserve the files for journal, permission, version or ledger repair. Hoopa refuses unsafe replacement. |
+| `telemetry_snapshot_corrupt` or `telemetry_snapshot_unavailable` with `live=ok` | Restart the daemon to republish a fresh `telemetry-ro.db`, then verify `hoopa usage --offline --json`. |
+| `telemetry_live_corrupt` or `telemetry_live_unavailable` | Preview recovery from the verified read-only image with `hoopa telemetry restore --dry-run --json`. |
+| `journal_pending`, `unsafe`, `unsupported`, unknown breaker state, or no valid source | Keep the daemon stopped and preserve all files for journal, permission, schema-version, or breaker-ledger repair. Hoopa refuses unsafe replacement. |
 
 ```sh
 hoopa telemetry restore --dry-run --json
 ```
 
-For a previous backup, set `backup` to its directory name and append `--from "$backup"` to both restore commands. Recovery uses the published image in that directory. Check `gap_start` and `gap_end`. Only if you accept this possible loss window, run `hoopa telemetry restore --apply --json`. It backs up originals again, preserves independent breaker restrictions and marks restored pending or in-flight deliveries unconfirmed. If interrupted, repeat the check first.
+To restore from an earlier backup, set `backup` to its directory name and append `--from "$backup"` to both `--dry-run` and `--apply`. Check `gap_start` and `gap_end`; only if that possible loss window is acceptable, run `hoopa telemetry restore --apply --json`. Hoopa backs up originals again, validates the backup against the independent breaker ledger (refusing exit `8` if restoring would drop delivery evidence or bypass an active breaker), and marks restored pending deliveries unconfirmed.
 
-Hoopa checks the selected backup and the current readable snapshot against the independent breaker ledger. An active restriction must still be covered or have a later recorded reset. Recovery closes expired and reset incidents without sending a notification. If the backup could lose delivery evidence and allow duplicates, both preview and apply refuse it with exit 8. Try the current snapshot or a newer verified backup. Keep the ledger and original databases intact.
+After `applied=true`, restart the daemon using its normal launch method and verify `hoopa breaker list`, `hoopa usage --window month --json`, and `hoopa events list --scope-kind ring`.
 
-After `applied=true`, restart the daemon using its original launch method. Inspect `hoopa breaker list` and `hoopa usage --window month --json` for restrictions and gaps. Keep the recovery plan in the backup even if no prior metering segment existed.
+## Restore service after SSH logout, reboot, or macOS restart
 
-## Restore service after SSH logout or reboot
+- **Linux (`systemd --user` or foreground)**: Run `hoopa service status` to inspect `manager`, `active`, `enabled`, and `linger`. If `manager=unavailable`, run `hoopa daemon run` in a persistent terminal session. Use `hoopa service start` to start an existing unit and `hoopa service enable` only for future user-manager autostart (Hoopa leaves `linger` unchanged).
+- **macOS (foreground supervision)**: Restart `hoopa daemon run` in your persistent terminal session. Hoopa never installs or starts an automatic LaunchAgent.
 
-Run `hoopa service status` for the installed user unit. Check `manager`, `active`, `enabled` and `linger`. If the user manager is unavailable, run `hoopa daemon run` in a persistent session and check the user bus with the administrator. Start only one daemon per workspace. Enabling a unit starts it with the user manager. Persistence after logout and startup before login depend on host policy and linger. Hoopa leaves linger unchanged.
-
-For an existing Hoopa-managed unit, use `hoopa service start` to run it now and `hoopa service enable` only if you want future automatic starts. Compare `hoopa deps check --json` in the running setup for CLI and daemon PATH differences.
-
-By default a daemon can adopt a surviving managed core. If the core is stopped, inspect `hoopa core status` and use `hoopa core start` for a verified snapshot. To opt into cold recovery on subsequent daemon starts, review and set the policy.
+By default, a restarted daemon adopts a surviving verified managed Mihomo core. If Mihomo is stopped, check `hoopa core status` and run `hoopa core start` for a verified snapshot. To opt into single-attempt cold restoration on future daemon starts (respecting deliberate `hoopa core stop`), set:
 
 ```sh
 hoopa config set core.startup restore --dry-run
 hoopa config set core.startup restore
 ```
 
-A previously healthy, verified runtime is eligible for one launch attempt. An intentional core stop is respected. Review `hoopa status --json` for the startup result, reason and attempt count. Resolve ownership, port, dependency or snapshot conflicts before manual recovery. Use `hoopa config set core.startup manual` to return to manual starts.
+Use `hoopa config set core.startup manual` to return to manual core startup. Persistent `hoopa ring lockdown` and per-window idle suppression survive every daemon restart and reboot.
 
-## Choose which change to undo
+## Choose which change to undo (rollback, legacy snapshot refusal & macOS recovery)
 
-**Runtime configuration.** Failed activation already uses automatic recovery. Bare `hoopa rollback` revalidates the last known good snapshot, which can be the current one. To undo a successful publication, inspect up to ten retained entries with the daemon running.
+**Runtime Mihomo configuration**:
+- Failed live activation already triggers automatic LKG rollback (`exit 7` for verified rollback; `exit 8` if recovery fails and unverified listeners are isolated).
+- **macOS controlled Mihomo restart & LKG recovery**: On macOS, same-PID Mihomo reload is deferred in v1.0, so ordinary core topology changes execute a verified controlled Mihomo restart with automatic LKG rollback if post-checks (controller API + `libproc` listener ownership) fail. Toggling Ring capabilities does **not** restart Mihomo.
+- **Legacy `DIRECT` coexistence snapshot refusal**: Bare `hoopa rollback`, `hoopa rollback previous`, `hoopa rollback --to <id>`, adoption, and cold recovery **strictly refuse** any legacy v0.3 `DIRECT` coexistence snapshot or retired native `type: tailscale` outbound. Rollbacks never broaden Ring grants, resurrect closed/expired Gates, or clear persistent `lockdown`.
+
+To inspect and undo a recent successful publication (up to ten retained verified snapshots):
 
 ```sh
 hoopa rollback list
 hoopa rollback diff previous
+hoopa rollback previous
 ```
 
-Use `hoopa rollback previous` after accepting the restart impact. For a specific entry, set `snapshot` to its listed ID, inspect `hoopa rollback diff "$snapshot"` and run `hoopa rollback --to "$snapshot"`. Verify the active ID and ports. Restore leaves disk declarations unchanged and does not restore Gate leases. Reconcile the declarations and inspect `hoopa apply --dry-run` before publishing again. Keep active breakers in force. A port conflict with a Gate leaves the existing mapping in place. If the core was stopped before a failed history restore, it stays stopped. Check the cause before trying a manual start. Let the current daemon finish any pending recovery before switching back to an older version.
+For a specific retained snapshot ID, inspect `hoopa rollback diff "$snapshot"` before running `hoopa rollback --to "$snapshot"`. Rollback leaves disk declarations unchanged; reconcile `config/` files and run `hoopa apply --dry-run` before publishing again.
 
-**Dependency selection.** If an upgrade caused the failure, inspect the selected and running versions.
+**Dependency selection**:
+If an upstream Mihomo or companion plugin upgrade caused a regression, inspect disk vs. running versions:
 
 ```sh
 hoopa deps list
 hoopa deps check --json
+hoopa deps check hoopa-ring --strict --json
 hoopa deps rollback mihomo --dry-run
 ```
 
-If the previous choice is suitable, run `hoopa deps rollback mihomo`. It may select PATH. Explicit paths still win. Restart a running managed core with `hoopa core restart` during maintenance. For the userspace pair, replace `mihomo` with `tailscale` in the rollback commands, check Gate cleanup and restart the Hoopa daemon in a maintenance window. Leave the system Tailscale service and login identity alone. Recheck dependency versions, route readiness and any authorized destination. For the Hoopa executable itself, follow the binary recovery instructions in the [README](../README.md).
+Run `hoopa deps rollback mihomo` if appropriate and restart Mihomo with `hoopa core restart` in a maintenance window. For `hoopa-ring`, install or upgrade only a release-matched archive verified for your current `hoopa` version (`hoopa deps install hoopa-ring --file ARCHIVE` / `hoopa deps upgrade hoopa-ring` / `hoopa deps prune hoopa-ring`); mismatched CLI/daemon/plugin versions refuse new Ring grants while preserving status queries and revocation. For the `hoopa` executable itself, follow the binary restore procedure in [README](../README.md#install-a-prebuilt-binary).
 
 ## Repair notifications
 
 ```sh
 hoopa notify channels
 hoopa events list --state open
+hoopa events list --scope-kind ring --offline
 hoopa notify replay --dry-run --json
 ```
 
-These steps need a live daemon for channel inspection and replay. Offline, use `hoopa doctor --offline` and `hoopa events list --offline` for local evidence. If status shows `config_error`, fix `config/notify.yaml` and private channel files. Check disabled channels and rules separately. Pending retries may already be scheduled.
+Channel inspection and replay require the live daemon. Offline, inspect `hoopa doctor --offline` and `hoopa events list --offline`. If status reports `config_error`, fix `config/notify.yaml` and its referenced `0600` secret files (note Ring webhook deliveries enforce the strict redacted field allowlist on both initial send and replay).
 
-Preview again after repair. Only with permission to contact the listed recipients, run `hoopa notify replay --apply`. It recomputes current matches, skips confirmed, ambiguous and queued deliveries, and can retry definitive failures. Inspect `deferred` and check delivery results in `hoopa events`. Queuing alone gives no delivery guarantee. `hoopa notify test` also sends a real message.
+Re-run `hoopa notify replay --dry-run --json` after repair, and run `hoopa notify replay --apply` only with permission to contact the listed recipients.
 
-See the [recovery contract](../specs/005-linux-ssh-readiness/contracts/recovery.md) and [dependency contract](../specs/005-linux-ssh-readiness/contracts/deps.md) for automation details.
+See the [recovery contract](../specs/005-linux-ssh-readiness/contracts/recovery.md) and [Ring v6 configuration & migration contract](../specs/006-hoopa-ring-cross-platform/contracts/config-schemas-v6.md).

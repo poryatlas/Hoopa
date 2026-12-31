@@ -15,11 +15,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
 	"github.com/poryatlas/hoopa/internal/route"
-	"github.com/poryatlas/hoopa/internal/store"
 	"golang.org/x/sys/unix"
 )
 
@@ -27,13 +27,6 @@ const (
 	tcpEstablished = "01"
 	tcpListen      = "0A"
 	peerWindow     = 250 * time.Millisecond
-)
-
-var (
-	ErrProcessIdentity = errors.New("process identity does not match")
-	// ErrLiveProcessIdentityMismatch identifies a matching live PID and
-	// start time with a different effective UID or executable.
-	ErrLiveProcessIdentityMismatch = fmt.Errorf("live %w", ErrProcessIdentity)
 )
 
 func PidfdOpen(pid int) (int, error) {
@@ -152,23 +145,10 @@ func processEUID(pid int) (int, error) {
 	return 0, errors.New("missing effective UID in /proc status")
 }
 
-type FileIdentity struct {
-	Dev uint64
-	Ino uint64
-}
-
-// ProcessIdentity is the identity subset of state/core.json.
-type ProcessIdentity struct {
-	route.CoreIdentity
-	UID    int    `json:"uid"`
-	ExeDev uint64 `json:"exe_dev"`
-	ExeIno uint64 `json:"exe_ino"`
-}
-
 // OpenVerifiedPidfd returns a pidfd the caller can retain for signaling and
 // waiting. Identity mismatch and process exit are reported separately.
 func OpenVerifiedPidfd(id ProcessIdentity) (int, error) {
-	if id.UID < 0 || id.ExeIno == 0 {
+	if !id.native() || id.UID < 0 || id.ExeIno == 0 {
 		return -1, ErrProcessIdentity
 	}
 	fd, err := openMatchingPidfd(id.CoreIdentity)
@@ -185,6 +165,9 @@ func OpenVerifiedPidfd(id ProcessIdentity) (int, error) {
 // OpenProcessPidfd verifies boot, start time and effective UID before exec
 // identity is available. Callers must verify the executable before signaling.
 func OpenProcessPidfd(id ProcessIdentity) (int, error) {
+	if !id.native() {
+		return -1, ErrProcessIdentity
+	}
 	fd, err := openMatchingPidfd(id.CoreIdentity)
 	if err != nil {
 		return -1, err
@@ -289,47 +272,6 @@ func TaintAlive(id route.CoreIdentity) (bool, error) {
 	return true, nil
 }
 
-type LocalCoreLiveness struct {
-	State *store.Root
-	ctx   context.Context
-}
-
-var _ route.LocalCoreLiveness = LocalCoreLiveness{}
-
-// WithContext scopes a copy to a single resolution without changing other
-// users of this liveness reader or the route.LocalCoreLiveness interface.
-func (l LocalCoreLiveness) WithContext(ctx context.Context) route.LocalCoreLiveness {
-	l.ctx = ctx
-	return l
-}
-
-// OwnsListener verifies the published PID, executable and exact TCP listener.
-func (l LocalCoreLiveness) OwnsListener(host string, port uint16) (bool, error) {
-	ctx := l.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	id := ProcessIdentity{UID: -1}
-	if err := l.State.ReadJSON("core.json", &id); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	addr, err := store.ParseLoopbackAddr(host)
-	if err != nil {
-		return false, err
-	}
-	return VerifyTCPListenerContext(ctx, id, netip.AddrPortFrom(addr, port))
-}
-
-func VerifyTCPListener(id ProcessIdentity, endpoint netip.AddrPort) (bool, error) {
-	return VerifyTCPListenerContext(context.Background(), id, endpoint)
-}
-
 func VerifyTCPListenerContext(ctx context.Context, id ProcessIdentity, endpoint netip.AddrPort) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -426,14 +368,6 @@ func tcpListenerInTable(ctx context.Context, path string, endpoint netip.AddrPor
 		}
 	}
 	return false, errors.Join(scanner.Err(), ctx.Err())
-}
-
-func loopbackEndpoint(endpoint netip.AddrPort) bool {
-	if endpoint.Port() == 0 {
-		return false
-	}
-	_, err := store.ParseLoopbackAddr(endpoint.Addr().String())
-	return err == nil
 }
 
 // ResolveLoopbackTCPProcess returns the comm of the unique visible owner of
@@ -586,15 +520,6 @@ func VerifyTCPPeer(ctx context.Context, conn net.Conn, id ProcessIdentity) error
 	}
 }
 
-func tcpAddress(addr net.Addr) (netip.AddrPort, bool) {
-	tcp, ok := addr.(*net.TCPAddr)
-	if !ok {
-		return netip.AddrPort{}, false
-	}
-	endpoint := tcp.AddrPort()
-	return netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port()), true
-}
-
 func ownsTCPSocket(ctx context.Context, pid int, local, remote netip.AddrPort, state string) (bool, error) {
 	inodes := make(map[string]struct{})
 	if local.Addr().Is4() {
@@ -713,4 +638,34 @@ func parseTCPEndpoint(text string) (netip.AddrPort, error) {
 	}
 	addr, _ := netip.AddrFromSlice(ip[:n])
 	return netip.AddrPortFrom(addr.Unmap(), uint16(number)), nil
+}
+
+const PathOpenFlag = unix.O_PATH
+
+func ChangeTime(st *syscall.Stat_t) syscall.Timespec { return st.Ctim }
+
+func (h *ProcessHandle) signal(sig unix.Signal) error {
+	if h.id.PID != 0 {
+		if h.id.ExeIno == 0 {
+			return ErrProcessIdentity
+		}
+		if err := verifyExecutable(h.fd, h.id); err != nil {
+			return err
+		}
+	}
+	return PidfdSendSignal(h.fd, sig)
+}
+
+// HandleFromPidfd takes ownership of a pidfd returned atomically by clone.
+func HandleFromPidfd(fd int) *ProcessHandle { return &ProcessHandle{fd: fd, open: fd >= 0} }
+
+func peerCredentials(fd int) (int, int, error) {
+	cred, err := unix.GetsockoptUcred(fd, unix.SOL_SOCKET, unix.SO_PEERCRED)
+	if err != nil {
+		return 0, 0, err
+	}
+	if cred.Pid <= 0 {
+		return 0, 0, ErrProcessIdentity
+	}
+	return int(cred.Pid), int(cred.Uid), nil
 }

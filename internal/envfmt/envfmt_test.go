@@ -307,3 +307,46 @@ for (const { Snippet, NoProxy } of samples) {
 		t.Fatalf("Node.js util.parseEnv: %v\n%s", err, out)
 	}
 }
+
+func TestValidateRingNoProxyWildcardSuffix(t *testing.T) {
+	domains := []string{"build", "db.corp.internal", "*.office.internal"}
+	for _, bypass := range []string{
+		"office.internal",
+		".office.internal",
+		"*.office.internal",
+		"OFFICE.INTERNAL.:443",
+		"app.office.internal",
+		".sub.office.internal",
+		"internal",
+		".internal",
+		"db.corp.internal",
+		"corp.internal",
+		"build",
+		"ts.net",
+		"*.ts.net",
+		"node.lab.ts.net",
+		"100.64.0.1",
+		"fd7a:115c:a1e0::1",
+	} {
+		if err := ValidateRingNoProxy([]string{bypass}, domains, false); !errors.Is(err, store.ErrValidation) {
+			t.Errorf("ValidateRingNoProxy(%q) = %v, want validation error", bypass, err)
+		}
+	}
+	for _, safe := range []string{
+		"localhost,127.0.0.1,::1",
+		"other.internal",
+		"notoffice.internal",
+		"example.com",
+		"192.168.1.0/24",
+	} {
+		if err := ValidateRingNoProxy([]string{safe}, domains, false); err != nil {
+			t.Errorf("ValidateRingNoProxy(%q) rejected safe entry: %v", safe, err)
+		}
+	}
+	if err := ValidateRingNoProxy([]string{"localhost,127.0.0.1,[::1]"}, domains, true); err != nil {
+		t.Errorf("pinned loopback rejected: %v", err)
+	}
+	if err := ValidateRingNoProxy([]string{"other.internal"}, domains, true); !errors.Is(err, store.ErrValidation) {
+		t.Errorf("pinned non-loopback accepted: %v", err)
+	}
+}

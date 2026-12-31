@@ -7,21 +7,29 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/deps/binselect"
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
 func TestSSHSetupAndConfig(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	t.Setenv("HOME", base)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
 	t.Setenv("PATH", t.TempDir())
 	f := us3NewCLI(t, filepath.Join(base, "work"))
-	f.call(0, "setup", "--dry-run", "--shell", "bash", "--scenario", "outbound", "--install-deps", "--service")
+	f.call(0, "setup", "--dry-run", "--shell", "bash", "--scenario", "external")
+	if runtime.GOOS != "linux" {
+		f.call(ExitValidation, "setup", "--dry-run", "--service")
+		if len(binselect.Catalog(runtime.GOARCH)) == 0 {
+			f.call(ExitValidation, "setup", "--dry-run", "--scenario", "managed", "--install-deps")
+		}
+	}
 	f.call(0, "config", "set", "core.log_level", "info", "--dry-run")
 	f.app.Stdin = strings.NewReader("external\nno\nbash\n")
 	f.call(ExitRuntime, "setup", "--interactive")
@@ -96,7 +104,7 @@ func TestSSHSetupAndConfig(t *testing.T) {
 func TestSSHSetupShellGuards(t *testing.T) {
 	for _, shell := range []string{"bash", "fish", "zsh"} {
 		t.Run(shell, func(t *testing.T) {
-			home := t.TempDir()
+			home := canonicalTempDir(t)
 			t.Setenv("HOME", home)
 			t.Setenv("ZDOTDIR", "")
 			t.Setenv("XDG_CONFIG_HOME", home)
@@ -124,89 +132,25 @@ func TestSSHSetupShellGuards(t *testing.T) {
 			if us3Read(t, external) != "unchanged" {
 				t.Fatal("followed link")
 			}
+			if shell == "fish" {
+				target := canonicalTempDir(t)
+				linked := filepath.Join(home, "linked-xdg")
+				if err := os.Symlink(target, linked); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("XDG_CONFIG_HOME", linked)
+				f.call(ExitValidation, "setup", "--shell", "fish")
+				if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+					t.Fatal("wrote through linked XDG_CONFIG_HOME")
+				}
+			}
 		})
-	}
-}
-
-func TestSSHUserUnit(t *testing.T) {
-	base := t.TempDir()
-	bin := t.TempDir()
-	t.Setenv("PATH", bin)
-	t.Setenv("HOME", base)
-	t.Setenv("XDG_CONFIG_HOME", base)
-	f := us3NewCLI(t, filepath.Join(base, "workspace $100%"))
-	f.call(0, "service", "install", "--dry-run")
-	path := filepath.Join(base, "systemd/user/hoopa.service")
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatal("dry run created service")
-	}
-	out, _ := f.call(0, "service", "install", "--json")
-	if !strings.Contains(out, "unavailable") {
-		t.Fatalf("manager not detected %s", out)
-	}
-	f.call(ExitRuntime, "service", "start")
-	unit := us3Read(t, path)
-	if !strings.Contains(unit, "$$100%%") || !strings.Contains(unit, "/usr/sbin") || strings.Contains(unit, bin) {
-		t.Fatal(unit)
-	}
-	us3Write(t, filepath.Join(bin, "systemctl"), `#!/bin/sh
-test "$1" = --user || exit 99
-shift 2
-case "$1" in
-show) if [ "$2" = hoopa.service ]; then echo "$XDG_CONFIG_HOME/systemd/user/hoopa.service"; fi ;;
-is-active) echo inactive;exit 3;;
-is-enabled) echo disabled;exit 1;;
-enable|disable|start|stop|restart|daemon-reload) echo "$1" >> "$HOME/actions";;
-*) exit 2;;
-esac
-`, 0700)
-	us3Write(t, filepath.Join(bin, "loginctl"), "#!/bin/sh\necho no\n", 0700)
-	for _, action := range []string{"install", "enable", "start", "restart", "stop", "disable", "status", "uninstall"} {
-		out, _ := f.call(0, "service", action, "--json")
-		if !strings.Contains(out, `"linger":"no"`) {
-			t.Fatal(out)
-		}
-	}
-	if actions := us3Read(t, filepath.Join(base, "actions")); actions != "daemon-reload\nenable\nstart\nrestart\nstop\ndisable\ndaemon-reload\n" {
-		t.Fatal(actions)
-	}
-	us3Write(t, path, "handwritten", 0600)
-	for _, action := range []string{"install", "start", "uninstall"} {
-		f.call(ExitValidation, "service", action)
-	}
-	if us3Read(t, path) != "handwritten" {
-		t.Fatal("overwrote foreign service")
-	}
-}
-
-func TestSSHUserDirectories(t *testing.T) {
-	home := t.TempDir()
-	dir := filepath.Join(home, "xdg $100%")
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
-	t.Setenv("XDG_CACHE_HOME", "")
-	unit, _, err := renderUserUnit(store.Paths{}, "")
-	if err != nil || !strings.Contains(unit, `Environment="XDG_CONFIG_HOME=`+dir+`%"`) || !strings.Contains(unit, "UnsetEnvironment=HOOPA_HOME") {
-		t.Fatalf("user unit XDG: %v %s", err, unit)
-	}
-	target := t.TempDir()
-	if err := os.Symlink(target, dir); err != nil {
-		t.Fatal(err)
-	}
-	if err := setupShell(store.Paths{}, "fish", false); err == nil {
-		t.Fatal("followed symlink")
-	}
-	if err := installUnit(filepath.Join(dir, "systemd/user/hoopa.service"), unit); err == nil {
-		t.Fatal("followed symlink")
-	}
-	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
-		t.Fatal("wrote through linked parent")
 	}
 }
 
 func TestSSHHelpAndSupportPrivacy(t *testing.T) {
 	f := us3NewCLI(t, filepath.Join(t.TempDir(), "absent"))
-	for command, flag := range map[string]string{"tailscale userspace set": "--tailscaled-binary", "tailscale outbound add": "--dns-domain", "route add": "--port", "pool update": "--pool", "apply": "--require-ready", "config set": "core.startup", "setup": "--scenario", "gate open": "--ttl", "tailscale login": "--no-wait"} {
+	for command, flag := range map[string]string{"ring up": "--mode", "ring doctor": "--peer", "ring open": "--ttl", "route add": "--port", "pool update": "--pool", "apply": "--require-ready", "config set": "core.startup", "setup": "--scenario"} {
 		out, _ := f.call(0, append(strings.Fields(command), "--help")...)
 		if !strings.Contains(out, flag) || !strings.Contains(out, "Example") {
 			t.Fatal(out)
@@ -216,7 +160,7 @@ func TestSSHHelpAndSupportPrivacy(t *testing.T) {
 		t.Fatal("help created home")
 	}
 	var summary supportSummary
-	summary.addStatus([]byte(`{"subscriptions_summary":[{"name":"private-source"}],"tailscale":{"auth_url":"private-login"},"routes":[{"name":"private-name","readiness":{"state":"private-key"}}]}`))
+	summary.addStatus([]byte(`{"subscriptions_summary":[{"name":"private-source"}],"routes":[{"name":"private-name","readiness":{"state":"private-key"}}]}`))
 	data, _ := json.Marshal(summary)
 	if strings.Contains(string(data), "private-") || summary.Readiness["unknown"] != 1 {
 		t.Fatalf("unexpected report %s", data)
@@ -224,7 +168,7 @@ func TestSSHHelpAndSupportPrivacy(t *testing.T) {
 }
 
 func TestSSHSetupCancelBlockedInput(t *testing.T) {
-	home := t.TempDir()
+	home := canonicalTempDir(t)
 	t.Setenv("HOME", home)
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", home)
@@ -293,7 +237,7 @@ func TestSSHManualRemovesEmptyStartup(t *testing.T) {
 }
 
 func TestSSHUserFileGuards(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	path := filepath.Join(dir, "nested", "config", "rc")
 	if _, err := readUserFile(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("absent: %v", err)

@@ -27,7 +27,7 @@ func main() {
 	}
 	app := cli.App{
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Exec: platform.Exec,
-		PeerVerify: platform.VerifyTCPPeer, WaitProcessExit: platform.PollPidfd,
+		PeerVerify: platform.VerifyTCPPeer,
 		TaintAlive: platform.TaintAlive,
 		OpenCoreLiveness: func(state *store.Root) route.LocalCoreLiveness {
 			return platform.LocalCoreLiveness{State: state}

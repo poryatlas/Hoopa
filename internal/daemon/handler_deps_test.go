@@ -16,10 +16,12 @@ func TestDepsCheckHandler(t *testing.T) {
 		want   string
 	}{
 		{"", 200, `"ready":true`},
-		{"?scenario=gate", 200, `"ready":false`},
-		{"?scenario=outbound", 200, `"required":true`},
+		{"?scenario=external", 200, `"ready":true`},
+		{"?scenario=managed", 200, `"ready":false`},
+		{"?scenario=gate", 400, "invalid_request"},
+		{"?scenario=outbound", 400, "invalid_request"},
 		{"?scenario=unknown", 400, "invalid_request"},
-		{"?scenario=gate&scenario=external", 400, "invalid_request"},
+		{"?scenario=managed&scenario=external", 400, "invalid_request"},
 		{"?unexpected=secret", 400, "invalid_request"},
 	} {
 		w := httptest.NewRecorder()

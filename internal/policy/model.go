@@ -333,7 +333,14 @@ func (r *PolicyRule) Normalize() error {
 	r.Type = strings.ToLower(strings.TrimSpace(r.Type))
 	r.Value = strings.TrimSpace(r.Value)
 	r.Target = strings.TrimSpace(r.Target)
+	if r.Target == store.RingProxy {
+		return fmt.Errorf("reserved Ring proxy name cannot be a policy target")
+	}
 	switch strings.ToUpper(r.Target) {
+	case "RING":
+		if r.Target != store.RingTarget {
+			return fmt.Errorf("use the lowercase Ring target ring")
+		}
 	case "DIRECT", "REJECT", "PROXY":
 		r.Target = strings.ToUpper(r.Target)
 	case "PASS", "COMPATIBLE":

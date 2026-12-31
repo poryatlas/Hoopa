@@ -2,9 +2,15 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"log"
+	"maps"
+	"regexp"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/platform"
@@ -337,7 +343,7 @@ func (s *Server) foldProbeWindow(coreID route.CoreIdentity) error {
 	if err != nil {
 		return err
 	}
-	if window.BootID == "" || window.PID <= 0 || window.Starttime == 0 ||
+	if !window.CoreIdentity.Valid() ||
 		window.InFlightSlots < 0 || window.OrphanedSlots < 0 {
 		return errors.New("invalid probe budget window")
 	}
@@ -434,4 +440,508 @@ func (s *Server) SealProbeBudget() error {
 
 func (s *Server) sealProbeBudget() error {
 	return s.SealProbeBudget()
+}
+
+// reserveCoreL6Slot consumes one slot from the daemon's core probe budget for
+// an L6 full-route diagnostic probe against the managed Mihomo core.
+func (s *Server) reserveCoreL6Slot(ctx context.Context) (func(), error) {
+	s.probeBudgetMu.Lock()
+	defer s.probeBudgetMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.budgetSealing || s.budgetSealed || s.probeDispatchStopped() {
+		return nil, daemonStopping()
+	}
+	coreID := s.currentBudgetCoreID
+	if coreID.PID == 0 {
+		return func() {}, nil
+	}
+	window := s.probeWindowLocked(coreID)
+	if window.InFlightSlots+window.OrphanedSlots+1 > maxProbeBudget {
+		return nil, ringBudgetExhausted(time.Second)
+	}
+	if err := s.reserveProbeSlotsLocked(window, 1); err != nil {
+		return nil, err
+	}
+	rev := s.probeWindowRevision
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.probeBudgetMu.Lock()
+			defer s.probeBudgetMu.Unlock()
+			if !s.budgetSealed && s.probeWindowRevision == rev && s.currentBudgetCoreID == coreID && s.probeWindow != nil && s.probeWindow.CoreIdentity == coreID {
+				s.releaseProbeSlotsLocked(1, 0)
+			}
+		})
+	}, nil
+}
+
+// ============================================================================
+// Ring Active Diagnostic Probe Budget Engine (Control API v6)
+// ============================================================================
+
+const (
+	RingProbeTriggerExplicit   = "explicit"
+	RingProbeTriggerBackground = "background"
+
+	ringMaxConcurrentProbes     = 2
+	ringMaxConcurrentPerPeer    = 1
+	ringMaxBackgroundConcurrent = 1
+
+	ringExplicitPeerInterval       = 30 * time.Second
+	ringExplicitStandaloneInterval = 60 * time.Second
+	ringBackgroundPeerInterval     = 120 * time.Second
+	ringBackgroundInstanceWindow   = 60 * time.Second
+	ringBackgroundInstanceMax      = 6
+	ringBackgroundStandaloneInt    = 300 * time.Second
+)
+
+// RingProbeStage identifies the active diagnostic stage consuming Ring budget.
+type RingProbeStage uint8
+
+const (
+	RingProbeStagePing RingProbeStage = 1 << iota
+	RingProbeStageTCP
+	RingProbeStageL6
+	RingProbeStageNetcheck
+)
+
+var (
+	ErrRingProbeDenied  = errors.New("capability_disabled")
+	ErrRingProbeInvalid = errors.New("invalid_request")
+
+	ringDiagnosticRunIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+// BudgetError is returned when Ring active diagnostic concurrency or
+// replenishment budgets are exhausted.
+type BudgetError struct {
+	Code         string `json:"code"`
+	RetryAfterMS uint64 `json:"retry_after_ms"`
+}
+
+func (e *BudgetError) Error() string { return e.Code }
+
+func ringBudgetExhausted(wait time.Duration) *BudgetError {
+	ms := (wait + time.Millisecond - 1) / time.Millisecond
+	if ms < 1 {
+		ms = 1
+	}
+	return &BudgetError{Code: "budget_exhausted", RetryAfterMS: uint64(ms)}
+}
+
+// RingProbeBudgetOptions configures RingProbeBudget.
+type RingProbeBudgetOptions struct {
+	Now           func() time.Time
+	ReserveCoreL6 func(ctx context.Context) (release func(), err error)
+}
+
+// RingProbeRequest describes one active Ring diagnostic admission attempt.
+type RingProbeRequest struct {
+	Trigger             string
+	Stage               RingProbeStage
+	PeerID              string
+	DiagnosticRunID     string
+	ExplicitEligible    bool
+	ActiveProbesEnabled bool
+}
+
+type ringActiveProbe struct {
+	trigger         string
+	stage           RingProbeStage
+	peerID          string
+	diagnosticRunID string
+	cancel          context.CancelFunc
+	done            chan struct{}
+}
+
+type ringDiagnosticRun struct {
+	peerID     string
+	expiresAt  time.Time
+	usedStages RingProbeStage
+	cancelled  bool
+}
+
+// RingProbeLease represents one admitted active Ring diagnostic slot.
+// Call Release once the diagnostic finishes or aborts.
+type RingProbeLease struct {
+	Ctx             context.Context
+	DiagnosticRunID string
+
+	budget      *RingProbeBudget
+	entry       *ringActiveProbe
+	coreRelease func()
+	once        sync.Once
+}
+
+func (l *RingProbeLease) Release() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		l.entry.cancel()
+		if l.coreRelease != nil {
+			l.coreRelease()
+		}
+		b := l.budget
+		b.mu.Lock()
+		delete(b.active, l.entry)
+		close(l.entry.done)
+		b.mu.Unlock()
+	})
+}
+
+// RingProbeBudget enforces daemon-side Ring active probe concurrency ceilings,
+// reserved explicit slot non-starvation, shared diagnostic_run_id L4+L5+L6
+// reservations, and independent explicit vs background replenishment counters.
+type RingProbeBudget struct {
+	mu            sync.Mutex
+	now           func() time.Time
+	reserveCoreL6 func(ctx context.Context) (func(), error)
+
+	active          map[*ringActiveProbe]struct{}
+	explicitWaiters int
+
+	explicitPeerUntil   map[string]time.Time
+	explicitNetcheckEnd time.Time
+	runs                map[string]*ringDiagnosticRun
+
+	backgroundPeerUntil   map[string]time.Time
+	backgroundNetcheckEnd time.Time
+	backgroundWindow      []time.Time
+}
+
+func NewRingProbeBudget(opts RingProbeBudgetOptions) *RingProbeBudget {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	return &RingProbeBudget{
+		now:                 opts.Now,
+		reserveCoreL6:       opts.ReserveCoreL6,
+		active:              make(map[*ringActiveProbe]struct{}),
+		explicitPeerUntil:   make(map[string]time.Time),
+		runs:                make(map[string]*ringDiagnosticRun),
+		backgroundPeerUntil: make(map[string]time.Time),
+	}
+}
+
+// IssueDiagnosticRunID generates a 32-character lowercase hex run identifier.
+func (b *RingProbeBudget) IssueDiagnosticRunID() string {
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	return hex.EncodeToString(raw[:])
+}
+
+func validRingProbeStage(s RingProbeStage) bool {
+	return s == RingProbeStagePing || s == RingProbeStageTCP || s == RingProbeStageL6 || s == RingProbeStageNetcheck
+}
+
+// Acquire admits one active Ring diagnostic probe if authorized and within
+// concurrency and replenishment budgets.
+func (b *RingProbeBudget) Acquire(ctx context.Context, req RingProbeRequest) (*RingProbeLease, error) {
+	if !validRingProbeStage(req.Stage) {
+		return nil, ErrRingProbeInvalid
+	}
+	if req.Trigger != RingProbeTriggerExplicit && req.Trigger != RingProbeTriggerBackground {
+		return nil, ErrRingProbeInvalid
+	}
+	if req.Stage == RingProbeStageNetcheck {
+		if req.PeerID != "" || req.DiagnosticRunID != "" {
+			return nil, ErrRingProbeInvalid
+		}
+	} else if req.PeerID == "" {
+		return nil, ErrRingProbeInvalid
+	}
+	if req.DiagnosticRunID != "" {
+		if req.Trigger != RingProbeTriggerExplicit || !ringDiagnosticRunIDRe.MatchString(req.DiagnosticRunID) {
+			return nil, ErrRingProbeInvalid
+		}
+	}
+	if req.Stage == RingProbeStageL6 && req.Trigger != RingProbeTriggerExplicit {
+		return nil, ErrRingProbeInvalid
+	}
+	if !req.ExplicitEligible {
+		return nil, ErrRingProbeDenied
+	}
+	if req.Trigger == RingProbeTriggerBackground && !req.ActiveProbesEnabled {
+		return nil, ErrRingProbeDenied
+	}
+
+	bg := req.Trigger == RingProbeTriggerBackground
+
+	b.mu.Lock()
+	for {
+		if err := ctx.Err(); err != nil {
+			b.mu.Unlock()
+			return nil, err
+		}
+		now := b.now()
+		b.gcLocked(now)
+
+		// 1. Check replenishment quotas before touching concurrency or preemption.
+		var run *ringDiagnosticRun
+		if bg {
+			var wait time.Duration
+			if len(b.backgroundWindow) >= ringBackgroundInstanceMax {
+				wait = max(wait, b.backgroundWindow[0].Add(ringBackgroundInstanceWindow).Sub(now))
+			}
+			if req.Stage == RingProbeStageNetcheck {
+				if now.Before(b.backgroundNetcheckEnd) {
+					wait = max(wait, b.backgroundNetcheckEnd.Sub(now))
+				}
+			} else if until, ok := b.backgroundPeerUntil[req.PeerID]; ok && now.Before(until) {
+				wait = max(wait, until.Sub(now))
+			}
+			if wait > 0 {
+				b.mu.Unlock()
+				return nil, ringBudgetExhausted(wait)
+			}
+		} else {
+			if req.Stage == RingProbeStageNetcheck {
+				if now.Before(b.explicitNetcheckEnd) {
+					wait := b.explicitNetcheckEnd.Sub(now)
+					b.mu.Unlock()
+					return nil, ringBudgetExhausted(wait)
+				}
+			} else {
+				if req.DiagnosticRunID != "" {
+					if existing, ok := b.runs[req.DiagnosticRunID]; ok {
+						if existing.cancelled || existing.peerID != req.PeerID || !now.Before(existing.expiresAt) || existing.usedStages&req.Stage != 0 {
+							wait := existing.expiresAt.Sub(now)
+							if wait <= 0 {
+								wait = time.Second
+							}
+							b.mu.Unlock()
+							return nil, ringBudgetExhausted(wait)
+						}
+						run = existing
+					}
+				}
+				if run == nil {
+					if until, ok := b.explicitPeerUntil[req.PeerID]; ok && now.Before(until) {
+						wait := until.Sub(now)
+						b.mu.Unlock()
+						return nil, ringBudgetExhausted(wait)
+					}
+				}
+			}
+		}
+
+		// 2. Enforce shared concurrency ceiling (max 2 total, max 1 per peer)
+		//    and reserved explicit slot (max 1 concurrent background).
+		var activeBG int
+		var yieldBG *ringActiveProbe
+		var samePeerBlocked bool
+		for op := range b.active {
+			if op.trigger == RingProbeTriggerBackground {
+				activeBG++
+			}
+			samePeer := req.PeerID != "" && op.peerID == req.PeerID
+			if bg {
+				if samePeer {
+					samePeerBlocked = true
+				}
+			} else {
+				if samePeer {
+					if op.trigger == RingProbeTriggerBackground {
+						yieldBG = op
+					} else {
+						samePeerBlocked = true
+					}
+				} else if op.trigger == RingProbeTriggerBackground && len(b.active) >= ringMaxConcurrentProbes {
+					yieldBG = op
+				}
+			}
+		}
+		if samePeerBlocked {
+			b.mu.Unlock()
+			return nil, ringBudgetExhausted(time.Second)
+		}
+		if yieldBG != nil {
+			yieldBG.cancel()
+			b.explicitWaiters++
+			doneCh := yieldBG.done
+			b.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				b.mu.Lock()
+				b.explicitWaiters--
+				b.mu.Unlock()
+				return nil, ctx.Err()
+			case <-doneCh:
+				b.mu.Lock()
+				b.explicitWaiters--
+				continue
+			}
+		}
+		if bg && (activeBG >= ringMaxBackgroundConcurrent || b.explicitWaiters > 0) {
+			b.mu.Unlock()
+			return nil, ringBudgetExhausted(time.Second)
+		}
+		if len(b.active) >= ringMaxConcurrentProbes {
+			b.mu.Unlock()
+			return nil, ringBudgetExhausted(time.Second)
+		}
+
+		// 3. Reserve concurrency slot optimistically before optional core L6 check.
+		opCtx, opCancel := context.WithCancel(ctx)
+		entry := &ringActiveProbe{
+			trigger:         req.Trigger,
+			stage:           req.Stage,
+			peerID:          req.PeerID,
+			diagnosticRunID: req.DiagnosticRunID,
+			cancel:          opCancel,
+			done:            make(chan struct{}),
+		}
+		b.active[entry] = struct{}{}
+
+		// Record replenishment budget atomically.
+		var rollbackReplenishment func()
+		if bg {
+			b.backgroundWindow = append(b.backgroundWindow, now)
+			if req.Stage == RingProbeStageNetcheck {
+				prev := b.backgroundNetcheckEnd
+				b.backgroundNetcheckEnd = now.Add(ringBackgroundStandaloneInt)
+				rollbackReplenishment = func() {
+					b.backgroundNetcheckEnd = prev
+					if len(b.backgroundWindow) > 0 {
+						b.backgroundWindow = b.backgroundWindow[:len(b.backgroundWindow)-1]
+					}
+				}
+			} else {
+				prev, had := b.backgroundPeerUntil[req.PeerID]
+				b.backgroundPeerUntil[req.PeerID] = now.Add(ringBackgroundPeerInterval)
+				rollbackReplenishment = func() {
+					if had {
+						b.backgroundPeerUntil[req.PeerID] = prev
+					} else {
+						delete(b.backgroundPeerUntil, req.PeerID)
+					}
+					if len(b.backgroundWindow) > 0 {
+						b.backgroundWindow = b.backgroundWindow[:len(b.backgroundWindow)-1]
+					}
+				}
+			}
+		} else {
+			if req.Stage == RingProbeStageNetcheck {
+				prev := b.explicitNetcheckEnd
+				b.explicitNetcheckEnd = now.Add(ringExplicitStandaloneInterval)
+				rollbackReplenishment = func() { b.explicitNetcheckEnd = prev }
+			} else if run != nil {
+				run.usedStages |= req.Stage
+				rollbackReplenishment = func() { run.usedStages &^= req.Stage }
+			} else {
+				prev, had := b.explicitPeerUntil[req.PeerID]
+				until := now.Add(ringExplicitPeerInterval)
+				b.explicitPeerUntil[req.PeerID] = until
+				var createdRun bool
+				if req.DiagnosticRunID != "" {
+					b.runs[req.DiagnosticRunID] = &ringDiagnosticRun{
+						peerID:     req.PeerID,
+						expiresAt:  until,
+						usedStages: req.Stage,
+					}
+					createdRun = true
+				}
+				rollbackReplenishment = func() {
+					if had {
+						b.explicitPeerUntil[req.PeerID] = prev
+					} else {
+						delete(b.explicitPeerUntil, req.PeerID)
+					}
+					if createdRun {
+						delete(b.runs, req.DiagnosticRunID)
+					}
+				}
+			}
+		}
+		coreHook := b.reserveCoreL6
+		b.mu.Unlock()
+
+		var coreRelease func()
+		if req.Stage == RingProbeStageL6 && coreHook != nil {
+			rel, err := coreHook(opCtx)
+			if err != nil {
+				opCancel()
+				b.mu.Lock()
+				if rollbackReplenishment != nil {
+					rollbackReplenishment()
+				}
+				delete(b.active, entry)
+				close(entry.done)
+				b.mu.Unlock()
+				return nil, err
+			}
+			coreRelease = rel
+		}
+
+		return &RingProbeLease{
+			Ctx:             opCtx,
+			DiagnosticRunID: req.DiagnosticRunID,
+			budget:          b,
+			entry:           entry,
+			coreRelease:     coreRelease,
+		}, nil
+	}
+}
+
+func (b *RingProbeBudget) CancelRun(diagnosticRunID string) {
+	if diagnosticRunID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if r, ok := b.runs[diagnosticRunID]; ok {
+		r.cancelled = true
+	}
+	for op := range b.active {
+		if op.diagnosticRunID == diagnosticRunID {
+			op.cancel()
+		}
+	}
+}
+
+func (b *RingProbeBudget) CancelPeer(peerID string) {
+	if peerID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, r := range b.runs {
+		if r.peerID == peerID {
+			r.cancelled = true
+		}
+	}
+	for op := range b.active {
+		if op.peerID == peerID {
+			op.cancel()
+		}
+	}
+}
+
+func (b *RingProbeBudget) CancelAll() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, r := range b.runs {
+		r.cancelled = true
+	}
+	for op := range b.active {
+		op.cancel()
+	}
+}
+
+func (b *RingProbeBudget) gcLocked(now time.Time) {
+	maps.DeleteFunc(b.explicitPeerUntil, func(_ string, until time.Time) bool {
+		return !now.Before(until)
+	})
+	maps.DeleteFunc(b.backgroundPeerUntil, func(_ string, until time.Time) bool {
+		return !now.Before(until)
+	})
+	maps.DeleteFunc(b.runs, func(_ string, r *ringDiagnosticRun) bool {
+		return now.Sub(r.expiresAt) > time.Minute
+	})
+	b.backgroundWindow = slices.DeleteFunc(b.backgroundWindow, func(t time.Time) bool {
+		return now.Sub(t) >= ringBackgroundInstanceWindow
+	})
 }

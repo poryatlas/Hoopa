@@ -181,7 +181,7 @@ func (m Manager) MoveOrderedRule(from, to int) ([]PolicyRule, error) {
 
 func validateRuleTargetAgainstConfig(lock *store.ConfigLock, target string) error {
 	switch target {
-	case "DIRECT", "REJECT", "PROXY":
+	case "DIRECT", "REJECT", "PROXY", store.RingTarget:
 		return nil
 	}
 	pools, err := route.LoadPools(lock)

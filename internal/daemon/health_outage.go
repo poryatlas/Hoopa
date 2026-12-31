@@ -129,7 +129,7 @@ func (s *Server) outageCoreComponent() string {
 }
 
 func outageCoreKey(id route.CoreIdentity) string {
-	return fmt.Sprintf("%s:%d:%d", id.BootID, id.PID, id.Starttime)
+	return fmt.Sprintf("%s:%d:%d", id.BootToken(), id.PID, id.StartToken())
 }
 
 func outageTargetsKey(cfg store.EffectiveHealthOutageConfig) string {

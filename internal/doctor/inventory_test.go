@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -38,7 +39,9 @@ func TestV3DoctorInventory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	home := t.TempDir() + "/home"
+	tmpDir, err := filepath.EvalSymlinks(t.TempDir())
+	must(err)
+	home := filepath.Join(tmpDir, "home")
 	root, err := store.OpenRoot(home, true)
 	must(err)
 	defer root.Close()
@@ -143,7 +146,7 @@ func TestV3DoctorInventory(t *testing.T) {
 	must(dir.WriteFileAtomic("alpha."+digest+".raw.yaml", raw, store.PrivateFileMode))
 	meta := sub.SubscriptionCacheMeta{Name: "alpha", RegistrationID: reg, LastStatus: "refresh_failed", LastAttemptAt: &now, LastValidAt: Ptr(now.Add(-4500 * time.Millisecond)), NodeCount: 1, LastValidSHA256: digest, HasValidCache: true}
 	must(dir.WriteJSONAtomic("alpha.meta.json", meta))
-	id := platform.ProcessIdentity{CoreIdentity: route.CoreIdentity{PID: 42, BootID: "test", Starttime: 1}, UID: os.Geteuid(), ExeIno: 2}
+	id := platform.NativeProcessIdentity(42, os.Geteuid(), "test", 1, 0, 2)
 	must(root.WriteJSONAtomic(core.RuntimeFile, core.CoreRuntimeState{ProcessIdentity: id, ControllerListen: "127.0.0.1:19090"}))
 	m := store.SnapshotRoute{Name: "work", Type: "pinned", ListenHost: "127.0.0.1", ListenPort: 2020, ProxyURL: "http://127.0.0.1:2020", Candidates: []string{"alpha::bob"}, GroupName: "hoopa-route::work"}
 	m.EmptyPolicy = "block"

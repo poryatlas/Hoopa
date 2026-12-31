@@ -52,7 +52,11 @@ func TestV2UnitHealthOutageTargetValidation(t *testing.T) {
 			if tc.allow {
 				cfg.Health.Outage.AllowLoopbackTargets = &tc.allow
 			}
-			root, err := store.OpenRoot(filepath.Join(t.TempDir(), "config"), true)
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := store.OpenRoot(filepath.Join(dir, "config"), true)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -54,6 +54,7 @@ func describeError(err error) store.ErrorInfo {
 	}
 	info := store.ErrorInfo{Message: store.Redact(err.Error()), Details: map[string]any{}}
 	var interrupted *SignalError
+	var ringConfig *store.RingConfigError
 	switch {
 	case errors.As(err, &interrupted):
 		info.Code, info.ExitCode = "interrupted", ExitInterrupted
@@ -76,6 +77,8 @@ func describeError(err error) store.ErrorInfo {
 		info.Code, info.ExitCode = "telemetry_snapshot_unavailable", ExitRuntime
 	case errors.Is(err, meter.ErrTelemetrySnapshotCorrupt):
 		info.Code, info.ExitCode = "telemetry_snapshot_corrupt", ExitRuntime
+	case errors.As(err, &ringConfig):
+		info.Code, info.ExitCode = ringConfig.Code, ExitValidation
 	case errors.Is(err, store.ErrValidation):
 		info.Code, info.ExitCode = "validation_failed", ExitValidation
 	case errors.Is(err, context.Canceled):

@@ -5,11 +5,11 @@ import (
 	"database/sql"
 )
 
-const TelemetrySchemaVersion = 1
+const TelemetrySchemaVersion = 2
 
-// schemaDDL defines all 20 canonical Hoopa v0.2 SQLite tables, constraints,
-// foreign keys, and indexes matching specs/002-metering-health-alerts/data-model.md §§2.1–2.9.
-const schemaDDL = `
+// liveSchemaDDL creates the current telemetry schema. Only incidents and
+// events support Ring scopes. Outage state remains limited to proxy health.
+const liveSchemaDDL = `
 CREATE TABLE IF NOT EXISTS snapshot_meta (
 	id INTEGER PRIMARY KEY CHECK (id = 1),
 	schema_version INTEGER NOT NULL,
@@ -299,7 +299,7 @@ CREATE TABLE IF NOT EXISTS incidents (
 	incident_key TEXT NOT NULL,
 	event_type TEXT NOT NULL,
 	severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
-	scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool', 'core', 'gate')),
+	scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool', 'core', 'gate', 'ring', 'ring_peer')),
 	scope_name TEXT NOT NULL,
 	affected_routes_json TEXT NOT NULL,
 	state TEXT NOT NULL CHECK (state IN ('open', 'resolved', 'superseded', 'completed')),
@@ -328,7 +328,7 @@ CREATE TABLE IF NOT EXISTS events (
 	transition TEXT NOT NULL CHECK (transition IN ('opened', 'escalated', 'recovered', 'superseded', 'completed', 'test')),
 	event_type TEXT NOT NULL,
 	severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
-	scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool', 'core', 'gate')),
+	scope_kind TEXT NOT NULL CHECK (scope_kind IN ('route', 'subscription', 'pool', 'core', 'gate', 'ring', 'ring_peer')),
 	scope_name TEXT NOT NULL,
 	summary TEXT NOT NULL,
 	context_json TEXT NOT NULL,

@@ -5,17 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/ring"
+	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"go.yaml.in/yaml/v3"
-	"golang.org/x/sys/unix"
 )
 
 const activationWait = 5 * time.Second
@@ -51,7 +56,7 @@ func (s *Server) inspectCore(ctx context.Context) (*activation, error) {
 		return work, err
 	}
 	work.executablePath = runtime.ExePath
-	fd, err := core.OpenManagedPidfd(ctx, *runtime)
+	fd, err := core.OpenManagedProcess(ctx, *runtime)
 	if core.IsStaleProcess(err) {
 		return work, nil
 	}
@@ -59,7 +64,7 @@ func (s *Server) inspectCore(ctx context.Context) (*activation, error) {
 	if err != nil {
 		return work, err
 	}
-	unix.Close(fd)
+	fd.Close()
 	return work, nil
 }
 
@@ -94,8 +99,7 @@ func (s *Server) hotCompatible(work *activation, manifest store.RuntimeSnapshot)
 	if work.runtime == nil || work.ambiguousMutation || work.logSinkUnverified || work.runtime.LoadedGeoDataDigests == nil ||
 		work.runtime.ControllerListen != manifest.ControllerListen ||
 		!maps.Equal(work.runtime.LoadedGeoDataDigests, manifest.GeoDataDigests) ||
-		!maps.Equal(work.runtime.LoadedRuleSetDigests, manifest.RuleSetDigests) ||
-		!maps.Equal(work.runtime.LoadedTailscaleOutbounds, core.MihomoNativeTailscaleDigests(manifest.TailscaleOutbounds)) {
+		!maps.Equal(work.runtime.LoadedRuleSetDigests, manifest.RuleSetDigests) {
 		return false, nil
 	}
 	taint, err := s.taintedGroups(work.runtime)
@@ -110,12 +114,16 @@ func (s *Server) recordDispatches(txID string, work *activation) {
 }
 
 func (s *Server) reload(ctx context.Context, txID string, work *activation, snapshotID string, payload []byte) error {
+	return s.reloadSnapshot(ctx, txID, work, snapshotID, payload, true)
+}
+
+func (s *Server) reloadSnapshot(ctx context.Context, txID string, work *activation, snapshotID string, payload []byte, updateRedactions bool) error {
 	client, err := s.controller(work.runtime)
 	if err != nil {
 		return err
 	}
 	defer client.CloseIdleConnections()
-	var endpoint *store.UserspaceSOCKSEndpoint
+	var binding *ring.BridgeBinding
 	if snapshotID != "" {
 		bundle, err := s.managedBundle(snapshotID)
 		if err != nil {
@@ -124,23 +132,17 @@ func (s *Server) reload(ctx context.Context, txID string, work *activation, snap
 		if store.SHA256Hex(payload) != bundle.Manifest.MihomoConfigSHA256 {
 			return store.ErrSnapshotCorrupt
 		}
-		if len(work.runtime.LoadedTailscaleOutbounds) > 0 {
-			if !maps.Equal(work.runtime.LoadedTailscaleOutbounds, core.MihomoNativeTailscaleDigests(bundle.Manifest.TailscaleOutbounds)) {
-				return errors.New("snapshot does not match the live Mihomo Tailscale definitions")
-			}
-			// Matching fingerprints establish that the live log sink received
-			// these exact keys at startup. Update it for the rest of the config.
-			payload, _, err = core.InjectTailscaleAuthKeys(payload, bundle.Manifest.TailscaleOutbounds)
-			if err != nil {
-				return err
+		if updateRedactions {
+			if err := core.UpdateLogRedactions(ctx, s.state, work.runtime, snapshotID); err != nil {
+				work.logSinkUnverified = true
+				return fmt.Errorf("could not confirm Mihomo log redactions: %w", err)
 			}
 		}
-		if err := core.UpdateLogRedactions(ctx, s.state, work.runtime, snapshotID); err != nil {
-			work.logSinkUnverified = true
-			return fmt.Errorf("could not confirm Mihomo log redactions: %w", err)
+		binding, err = s.ringBinding(bundle.YAML)
+		if err != nil {
+			return err
 		}
-		endpoint = s.mihomoSOCKS(bundle.Manifest)
-		payload, err = core.BindUserspaceSOCKS(payload, bundle.Manifest, endpoint)
+		payload, err = compiler.BindRingProxy(payload, binding)
 		if err != nil {
 			return err
 		}
@@ -163,53 +165,28 @@ func (s *Server) reload(ctx context.Context, txID string, work *activation, snap
 		work.ambiguousMutation = true
 	}
 	if err == nil {
-		s.recordSOCKSBinding(endpoint)
+		s.recordRingOwner(work.runtime, binding != nil)
 	}
 	return err
 }
 
-func (s *Server) mihomoSOCKS(manifest store.RuntimeSnapshot) *store.UserspaceSOCKSEndpoint {
-	if s.gate == nil || manifest.UserspaceSOCKSProxyName() == "" {
-		return nil
+func (s *Server) needsRingBinding(manifest store.RuntimeSnapshot) bool {
+	// Startup adoption runs before daemon discovery. A surviving process
+	// cannot keep using the previous daemon's ephemeral binding.
+	if s.discovery.PID == 0 && s.state != nil && manifest.SnapshotID != "" {
+		if config, err := store.ReadSnapshotConfig(s.state, manifest.SnapshotID); err == nil && compiler.HasRingProxy(config) {
+			return true
+		}
 	}
-	return s.gate.MihomoSOCKSEndpoint()
-}
-
-func (s *Server) recordSOCKSBinding(endpoint *store.UserspaceSOCKSEndpoint) {
-	if endpoint == nil || endpoint.Fingerprint == "" {
-		s.coreSOCKSFingerprint.Store(nil)
-		return
-	}
-	fingerprint := endpoint.Fingerprint
-	s.coreSOCKSFingerprint.Store(&fingerprint)
-}
-
-func (s *Server) loadedSOCKSFingerprint() string {
-	if fingerprint := s.coreSOCKSFingerprint.Load(); fingerprint != nil {
-		return *fingerprint
-	}
-	return ""
-}
-
-func (s *Server) needsSOCKSBinding(manifest store.RuntimeSnapshot) bool {
-	if s.gate == nil || manifest.UserspaceSOCKSProxyName() == "" {
-		return false
-	}
-	endpoint := s.mihomoSOCKS(manifest)
-	return endpoint == nil || endpoint.Fingerprint == "" || endpoint.Fingerprint != s.loadedSOCKSFingerprint()
+	return false
 }
 
 func (s *Server) launch(ctx context.Context, tx store.ApplyTransaction, work *activation, binary *os.File, bundle store.SnapshotBundle) error {
-	manifest, err := core.UseCurrentTailscaleAuthKeyDigests(bundle.Manifest)
-	if err != nil {
-		return err
-	}
-	bundle.Manifest = manifest
 	return s.launchCandidate(ctx, tx, work, binary, bundle)
 }
 
 func (s *Server) launchCandidate(ctx context.Context, tx store.ApplyTransaction, work *activation, binary *os.File, bundle store.SnapshotBundle) error {
-	if err := s.clearPIDGuards(); err != nil {
+	if err := s.clearManagedPIDGuards(ctx); err != nil {
 		s.noteUnsynced(err)
 		return err
 	}
@@ -220,8 +197,17 @@ func (s *Server) launchCandidate(ctx context.Context, tx store.ApplyTransaction,
 	if s.opts.beforeLaunch != nil {
 		s.opts.beforeLaunch(ctx)
 	}
-	endpoint := s.mihomoSOCKS(bundle.Manifest)
-	result, err := core.Start(ctx, s.state, tx.TxID, binary, bundle, secret, s.opts.PeerVerify, endpoint)
+	result, err := core.Start(ctx, s.state, tx.TxID, binary, bundle, secret, s.opts.PeerVerify)
+	if result.Child != nil && result.Runtime != nil {
+		s.trackCoreChild(result.Runtime.ProcessIdentity, result.Child, result.Exit)
+	} else if result.Exit != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		select {
+		case <-result.Exit:
+		case <-waitCtx.Done():
+		}
+		cancel()
+	}
 	if result.Started {
 		work.starts++
 		s.recordDispatches(tx.TxID, work)
@@ -236,42 +222,64 @@ func (s *Server) launchCandidate(ctx context.Context, tx store.ApplyTransaction,
 		work.version = result.Version
 	}
 	if err == nil {
-		s.recordSOCKSBinding(endpoint)
+		s.recordRingOwner(nil, false)
+		// Start reads the digest-verified reject snapshot directly from disk.
+		// Complete the initial publication under this same WAL before endpoint
+		// verification or selector replay. On Darwin, core.Start has just
+		// started the log sink with this exact snapshot's redactions, so skip
+		// same-PID sink adoption while keeping controlled restarts for later
+		// topology edits. Ring grant changes never call reload.
+		if compiler.HasRingProxy(bundle.YAML) {
+			return s.reloadSnapshot(ctx, tx.TxID, work, bundle.Manifest.SnapshotID, bundle.YAML, runtime.GOOS != "darwin")
+		}
 	}
 	return err
 }
 
 func (s *Server) stopAndDrain(ctx context.Context, work *activation) error {
-	runtime := work.runtime
-	if runtime == nil {
+	rt := work.runtime
+	if rt == nil {
 		var err error
-		runtime, err = core.ReadRuntime(s.state)
+		rt, err = core.ReadRuntime(s.state)
 		if err != nil {
 			return err
 		}
 	}
-	if runtime != nil {
-		fd, err := core.OpenManagedPidfd(ctx, *runtime)
-		switch {
-		case core.IsStaleProcess(err):
-		case err != nil:
-			return err
-		default:
+	if rt != nil {
+		id := rt.ProcessIdentity
+		id.Platform = store.ProcessPlatform(id.Platform)
+		if child := s.loadCoreChild(id); child != nil {
 			work.ambiguousMutation = true
-			send := s.opts.signalCore
-			if send == nil {
-				send = platform.PidfdSendSignal
-			}
-			err := core.StopVerifiedWithSignal(ctx, fd, send)
-			unix.Close(fd)
-			if err != nil {
+			if err := core.StopManagedChild(ctx, child.handle, child.exited, s.opts.signalCore); err != nil {
 				return err
 			}
+			managedCoreChildren.CompareAndDelete(s, child)
+		} else {
+			fd, err := core.OpenManagedProcess(ctx, *rt)
+			switch {
+			case core.IsStaleProcess(err):
+			case err != nil:
+				return err
+			default:
+				work.ambiguousMutation = true
+				err := core.StopManaged(ctx, fd, s.opts.signalCore)
+				fd.Close()
+				if err != nil {
+					return err
+				}
+			}
 		}
+		s.recordRingOwner(nil, false)
 	}
 	drained, err := s.waitLogSinkDrained(ctx)
 	if err != nil {
 		return err
+	}
+	if rt != nil && runtime.GOOS == "darwin" {
+		if err := s.clearStoppedDarwinPIDGuards(rt.CoreIdentity); err != nil {
+			s.noteUnsynced(err)
+			return err
+		}
 	}
 	work.logSinkDrained = drained
 	work.runtime, work.controllerConfirmed = nil, false
@@ -332,9 +340,9 @@ func (s *Server) verifyEndpoints(ctx context.Context, work *activation, manifest
 	if err := s.confirmController(ctx, work); err != nil {
 		// Sample the process separately. A verified PID with a broken
 		// controller remains eligible for a controlled stop.
-		fd, identityErr := core.OpenManagedPidfd(ctx, *work.runtime)
+		fd, identityErr := core.OpenManagedProcess(ctx, *work.runtime)
 		if identityErr == nil {
-			unix.Close(fd)
+			fd.Close()
 		} else if errors.Is(identityErr, core.ErrIdentityUnverified) {
 			return identityErr
 		}
@@ -428,11 +436,6 @@ func (s *Server) finishSelections(work *activation, selections ManualSelections,
 }
 
 func (s *Server) validateBundle(ctx context.Context, binary *os.File, bundle store.SnapshotBundle) error {
-	manifest, err := core.UseCurrentTailscaleAuthKeyDigests(bundle.Manifest)
-	if err != nil {
-		return err
-	}
-	bundle.Manifest = manifest
 	return s.validateCandidate(ctx, binary, bundle)
 }
 
@@ -444,7 +447,11 @@ func (s *Server) validateCandidate(ctx context.Context, binary *os.File, bundle 
 	defer scratch.Close()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return compiler.Validate(ctx, scratch, binary, bundle, s.opts.ValidateExec)
+	binding, err := s.ringBinding(bundle.YAML)
+	if err != nil {
+		return err
+	}
+	return compiler.ValidatePublication(ctx, scratch, binary, bundle, s.opts.ValidateExec, binding)
 }
 
 func lkgValidationError(err error) error {
@@ -464,7 +471,7 @@ func (s *Server) checkRollbackLaunch(bundle store.SnapshotBundle) error {
 	} else if bundleSecret != secret {
 		return store.ControlError("internal_error", "persistent Mihomo secret does not match snapshot configuration", nil)
 	}
-	if err := core.CheckLaunchPathsForManifest(s.state, bundle.Manifest); err != nil {
+	if err := core.CheckLaunchPaths(s.state); err != nil {
 		return fmt.Errorf("check Mihomo launch paths: %w", err)
 	}
 	return nil
@@ -522,10 +529,6 @@ func (s *Server) effectiveListen() string {
 	return s.opts.Listen
 }
 
-func (s *Server) fenceAutomaticRestore(ctx context.Context, bundle store.SnapshotBundle) (func(), error) {
-	return s.fenceGateBeforeBind(ctx, nil, bundle.Manifest, 0, nil, true)
-}
-
 func (s *Server) restartLKG(ctx context.Context, tx *store.ApplyTransaction, work *activation, target rollbackTarget, requireFullRelease bool) error {
 	bundle := target.bundle
 	bin, identity := target.binary, target.identity
@@ -573,6 +576,9 @@ func (s *Server) restartLKG(ctx context.Context, tx *store.ApplyTransaction, wor
 }
 
 func (s *Server) isolateController(ctx context.Context, tx store.ApplyTransaction, work *activation) error {
+	if runtime.GOOS == "darwin" {
+		return errors.New("same-PID isolation is not supported on Darwin")
+	}
 	if work.runtime == nil || !work.controllerConfirmed || work.ambiguousMutation || work.runtime.LoadedGeoDataDigests == nil {
 		return errors.New("same-PID isolation cannot be verified")
 	}
@@ -607,4 +613,216 @@ func (s *Server) isolateController(ctx context.Context, tx store.ApplyTransactio
 		return errors.New("a reserved data listener remains open")
 	}
 	return nil
+}
+
+// Track the direct managed Mihomo child (notably on Darwin where signaling
+// requires the unreaped child handle returned by core.Start). Entries are
+// cleared once the child exits or when daemon shutdown finishes.
+type managedCoreChild struct {
+	identity platform.ProcessIdentity
+	handle   *platform.ProcessHandle
+	exited   chan struct{}
+	exitMu   sync.Mutex
+	exitErr  error
+}
+
+var managedCoreChildren sync.Map // *Server -> *managedCoreChild
+
+func (s *Server) trackCoreChild(id platform.ProcessIdentity, handle *platform.ProcessHandle, exit <-chan error) *managedCoreChild {
+	id.Platform = store.ProcessPlatform(id.Platform)
+	exited := make(chan struct{})
+	tracked := &managedCoreChild{
+		identity: id,
+		handle:   handle,
+		exited:   exited,
+	}
+	managedCoreChildren.Store(s, tracked)
+	if exit != nil {
+		go func() {
+			err := <-exit
+			tracked.exitMu.Lock()
+			tracked.exitErr = err
+			tracked.exitMu.Unlock()
+			close(exited)
+			managedCoreChildren.CompareAndDelete(s, tracked)
+		}()
+	} else {
+		go func() {
+			_ = handle.Wait(context.Background())
+			close(exited)
+			managedCoreChildren.CompareAndDelete(s, tracked)
+		}()
+	}
+	if stopDone := s.shutdown.stopDone; stopDone != nil {
+		go func() {
+			select {
+			case <-stopDone:
+				managedCoreChildren.CompareAndDelete(s, tracked)
+			case <-exited:
+			}
+		}()
+	}
+	return tracked
+}
+
+func (s *Server) loadCoreChild(id platform.ProcessIdentity) *managedCoreChild {
+	value, ok := managedCoreChildren.Load(s)
+	if !ok {
+		return nil
+	}
+	child := value.(*managedCoreChild)
+	id.Platform = store.ProcessPlatform(id.Platform)
+	if child.identity != id {
+		return nil
+	}
+	return child
+}
+
+func (s *Server) clearStoppedDarwinPIDGuards(stopped route.CoreIdentity) error {
+	s.probeBudgetMu.Lock()
+	defer s.probeBudgetMu.Unlock()
+	guardedCore := s.guardedProbeCoreLocked()
+	if guardedCore.PID == 0 || guardedCore != stopped {
+		return nil
+	}
+	if err := removeFile(s.state, taintFile); err != nil {
+		return err
+	}
+	return s.resetProbeBudgetLocked()
+}
+
+func (s *Server) clearManagedPIDGuards(ctx context.Context) error {
+	if runtime.GOOS != "darwin" {
+		return s.clearPIDGuards()
+	}
+	s.probeBudgetMu.Lock()
+	guardedCore := s.guardedProbeCoreLocked()
+	s.probeBudgetMu.Unlock()
+	if guardedCore.PID != 0 {
+		rt, err := core.ReadRuntime(s.state)
+		if err != nil {
+			return err
+		}
+		if rt != nil && rt.CoreIdentity == guardedCore {
+			id := rt.ProcessIdentity
+			id.Platform = store.ProcessPlatform(id.Platform)
+			if child := s.loadCoreChild(id); child != nil {
+				select {
+				case <-child.exited:
+				default:
+					return errors.New("cannot clear the guards of a live Mihomo process")
+				}
+			} else {
+				fd, err := core.OpenManagedProcess(ctx, *rt)
+				if err == nil {
+					fd.Close()
+					return errors.New("cannot clear the guards of a live Mihomo process")
+				}
+				if !core.IsStaleProcess(err) {
+					return err
+				}
+			}
+			if err := s.clearStoppedDarwinPIDGuards(guardedCore); err != nil {
+				return err
+			}
+		}
+	}
+	return s.clearPIDGuards()
+}
+
+// One binding per daemon lifetime. A freshly adopted core must be republished
+// before a no-op is possible, even if the persisted digest is identical.
+type ringPublication struct {
+	bridge  *ring.Bridge
+	manager atomic.Pointer[ring.Manager]
+	owner   atomic.Pointer[platform.ProcessIdentity]
+}
+
+var ringPublications sync.Map // *Server -> *ringPublication, removed on daemon shutdown
+
+func (s *Server) ringPublished(runtime *core.CoreRuntimeState) bool {
+	value, ok := ringPublications.Load(s)
+	if !ok || runtime == nil {
+		return false
+	}
+	id := value.(*ringPublication).owner.Load()
+	current := runtime.ProcessIdentity
+	current.Platform = store.ProcessPlatform(current.Platform)
+	return id != nil && *id == current
+}
+
+func (s *Server) ringBinding(config []byte) (*ring.BridgeBinding, error) {
+	if !compiler.HasRingProxy(config) {
+		return nil, nil
+	}
+	life := s.shutdown.preflightCtx
+	if life == nil || life.Err() != nil {
+		return nil, nil
+	}
+	if value, ok := ringPublications.Load(s); ok {
+		pub := value.(*ringPublication)
+		pub.manager.Store(s.ring)
+		pub.bridge.SetArrival(func(ctx context.Context, host string, port uint16) (ring.BridgeCorrelation, error) {
+			mgr := pub.manager.Load()
+			if mgr == nil {
+				return ring.BridgeCorrelation{}, nil
+			}
+			return mgr.L6Coordinator().Arrival(ctx, host, port)
+		})
+		binding := pub.bridge.Binding()
+		return &binding, nil
+	}
+	pub := new(ringPublication)
+	pub.manager.Store(s.ring)
+	verify := s.opts.PeerVerify
+	if verify == nil {
+		verify = platform.VerifyTCPPeer
+	}
+	b, err := ring.NewBridge(ring.BridgeOptions{
+		PeerVerify: func(ctx context.Context, c net.Conn) error {
+			id := pub.owner.Load()
+			if id == nil {
+				return ring.ErrStopped
+			}
+			return verify(ctx, c, *id)
+		},
+		Dial: func(ctx context.Context, host string, port uint16, routeRef string) (net.Conn, error) {
+			return pub.manager.Load().DialBridge(ctx, host, port, routeRef)
+		},
+		Arrival: func(ctx context.Context, host string, port uint16) (ring.BridgeCorrelation, error) {
+			mgr := pub.manager.Load()
+			if mgr == nil {
+				return ring.BridgeCorrelation{}, nil
+			}
+			return mgr.L6Coordinator().Arrival(ctx, host, port)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	pub.bridge = b
+	value, loaded := ringPublications.LoadOrStore(s, pub)
+	if loaded {
+		b.Close()
+	} else {
+		context.AfterFunc(life, func() {
+			ringPublications.CompareAndDelete(s, pub)
+			b.Close()
+		})
+	}
+	binding := value.(*ringPublication).bridge.Binding()
+	return &binding, nil
+}
+
+func (s *Server) recordRingOwner(runtime *core.CoreRuntimeState, bound bool) {
+	if value, ok := ringPublications.Load(s); ok {
+		pub := value.(*ringPublication)
+		if !bound || runtime == nil {
+			pub.owner.Store(nil)
+			return
+		}
+		id := runtime.ProcessIdentity
+		id.Platform = store.ProcessPlatform(id.Platform)
+		pub.owner.Store(&id)
+	}
 }

@@ -71,7 +71,7 @@ func (r *Root) writeFileAtomic(name string, data []byte, mode fs.FileMode, repla
 		if err := unix.Renameat(parent.fd(), temp, parent.fd(), leaf); err != nil {
 			return pathError("replace file", name, err)
 		}
-	} else if err := unix.Renameat2(parent.fd(), temp, parent.fd(), leaf, unix.RENAME_NOREPLACE); err != nil {
+	} else if err := RenameExclusive(parent.fd(), temp, parent.fd(), leaf); err != nil {
 		return pathError("create file", name, err)
 	}
 	replaced = true

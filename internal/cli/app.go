@@ -50,10 +50,11 @@ type App struct {
 	LocalCoreLiveness route.LocalCoreLiveness
 	TaintAlive        func(route.CoreIdentity) (bool, error)
 	PeerVerify        PeerVerifyFunc
-	OpenDaemonPidfd   func(platform.ProcessIdentity) (int, error)
-	WaitProcessExit   WaitProcessExitFunc
-	OpenCoreLiveness  func(*store.Root) route.LocalCoreLiveness
-	Exec              func(argv, env []string) error
+	// OpenDaemonPidfd and WaitProcessExit preserve legacy test injection.
+	OpenDaemonPidfd  func(platform.ProcessIdentity) (int, error)
+	WaitProcessExit  WaitProcessExitFunc
+	OpenCoreLiveness func(*store.Root) route.LocalCoreLiveness
+	Exec             func(argv, env []string) error
 
 	validateDryRun core.ValidateExecFunc
 }
@@ -70,9 +71,15 @@ func (a App) Run(args []string) int {
 	if err != nil {
 		return a.report(globals.json, err)
 	}
+	if len(rest) > 0 && (rest[0] == "tailscale" || rest[0] == "gate") {
+		return a.reportRetired(globals.json, retiredMigrationError("hoopa "+rest[0]))
+	}
 	if globals.help || (len(rest) > 0 && rest[0] == "help") {
 		if len(rest) > 0 && rest[0] == "help" {
 			rest = rest[1:]
+		}
+		if len(rest) > 0 && (rest[0] == "tailscale" || rest[0] == "gate") {
+			return a.reportRetired(globals.json, retiredMigrationError("hoopa "+rest[0]))
 		}
 		if len(rest) > 0 && rest[0] != "version" && a.command(rest[0]) == nil {
 			return a.report(globals.json, a.usageError("unexpected argument to help"))
@@ -91,9 +98,6 @@ func (a App) Run(args []string) int {
 	if len(rest) == 0 {
 		return a.report(globals.json, a.usageError("a command is required"))
 	}
-	if rest[0] == "tailscale" && len(rest) > 1 && slices.Contains([]string{"login", "logout", "status", "logs"}, rest[1]) {
-		rest[0] = "gate"
-	}
 	command := a.command(rest[0])
 	if command == nil {
 		return a.report(globals.json, a.usageError("unknown command or flag"))
@@ -106,6 +110,9 @@ func (a App) Run(args []string) int {
 	} else {
 		inv.Paths, err = store.ResolvePaths(globals.home)
 		if err != nil {
+			if rest[0] == "ring" && globals.json {
+				return a.reportRing(err)
+			}
 			if rest[0] == "diagnostics" {
 				err = fmt.Errorf("%w: cannot resolve workspace", store.ErrValidation)
 			}
@@ -113,7 +120,7 @@ func (a App) Run(args []string) int {
 		}
 	}
 	switch rest[0] {
-	case "diagnostics", "setup", "deps", "telemetry", "usage", "quota", "health", "events", "notify", "doctor", "gate":
+	case "ring", "diagnostics", "setup", "deps", "telemetry", "usage", "quota", "health", "events", "notify", "doctor":
 		ctx, stop := WithSignalContext(context.Background())
 		defer stop()
 		inv.signalContext = ctx
@@ -125,15 +132,15 @@ func (a App) Run(args []string) int {
 		if errors.Is(err, context.Canceled) && errors.As(context.Cause(ctx), &interrupted) {
 			err = interrupted
 		}
-		if rest[0] == "gate" && err != nil {
-			return a.report(globals.json, err, tailscaleCLISecrets(inv.Paths)...)
+		if errors.Is(err, errStreamInterrupted) {
+			return ExitInterrupted
+		}
+		if rest[0] == "ring" && globals.json && err != nil {
+			return a.reportRing(err)
 		}
 		return a.report(globals.json, err)
 	default:
 		err := command(inv, rest[1:])
-		if rest[0] == "tailscale" && err != nil {
-			return a.report(globals.json, err, tailscaleCLISecrets(inv.Paths)...)
-		}
 		return a.report(globals.json, err)
 	}
 }
@@ -189,6 +196,8 @@ func (a App) command(name string) Command {
 		return poolCommand
 	case "tailscale":
 		return tailscaleCommand
+	case "ring":
+		return a.ringCommand
 	case "gate":
 		return a.gateCommand
 	case "sub":
@@ -317,6 +326,9 @@ func (a App) printUsage(asJSON bool, command []string) error {
 		usage = "Usage: " + synopsis + commandDetails(command)
 	}
 	if asJSON {
+		if len(command) > 0 && command[0] == "ring" {
+			return writeJSON(a.Stdout, envelope{SchemaVersion: "v2", OK: true, Data: map[string]string{"usage": usage}})
+		}
 		return WriteSuccess(a.Stdout, map[string]string{"usage": usage})
 	}
 	_, err := fmt.Fprintln(a.Stdout, usage)
@@ -354,6 +366,8 @@ func helpSynopsis(command []string) string {
 		return completionUsage
 	case "route":
 		switch op {
+		case "set":
+			return routeSetUsage
 		case "add":
 			return routeAddUsage
 		case "update":
@@ -368,14 +382,8 @@ func helpSynopsis(command []string) string {
 		return routeUsage
 	case "pool":
 		return poolSynopsis(op)
-	case "tailscale":
-		subOp := ""
-		if len(command) > 2 {
-			subOp = command[2]
-		}
-		return tailscaleSynopsis(op, subOp)
-	case "gate":
-		return gateSynopsis(op)
+	case "ring":
+		return ringSynopsis(op)
 	case "sub":
 		return subSynopsis(op)
 	case "policy":
@@ -479,7 +487,7 @@ func helpSynopsis(command []string) string {
 }
 
 func builtinCommands() []string {
-	return []string{"help", "version", "diagnostics", "setup", "deps", "telemetry", "completion", "config", "route", "pool", "tailscale", "gate", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
+	return []string{"help", "version", "diagnostics", "setup", "deps", "telemetry", "completion", "config", "route", "pool", "ring", "sub", "policy", "env", "run", "daemon", "service", "status", "apply", "rollback", "select",
 		"groups", "nodes", "delay", "best", "conns", "pick", "watch", "core", "usage", "quota", "health", "events", "notify", "breaker", "doctor"}
 }
 
@@ -524,6 +532,18 @@ func (a App) report(asJSON bool, err error, sensitive ...string) int {
 		if usage, ok := info.Details["usage"].(string); ok {
 			fmt.Fprintln(a.Stderr, usage)
 		}
+	}
+	return info.ExitCode
+}
+
+func (a App) reportRetired(asJSON bool, err error) int {
+	if asJSON {
+		return a.reportRing(err)
+	}
+	info := describeError(err)
+	fmt.Fprintln(a.Stderr, store.Redact(info.Message))
+	if hint, ok := info.Details["hint"].(string); ok && hint != "" {
+		fmt.Fprintln(a.Stderr, "Hint:", hint)
 	}
 	return info.ExitCode
 }

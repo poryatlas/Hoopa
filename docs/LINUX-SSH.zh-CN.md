@@ -1,21 +1,23 @@
-# 通过 SSH 在 Linux 上安装与迁移
+# 在 Linux SSH 与 macOS 上安装与迁移
 
 [English](LINUX-SSH.md) · 简体中文 · [README](../README.zh-CN.md) · [故障恢复](RECOVERY.zh-CN.md)
 
-先保留旧代理、原配置和第二个 SSH 会话，直到验证可以切回旧方案。使用普通账号、空闲端口和全新工作目录。请按场景选择下方步骤，避免从头到尾连续执行所有示例。
+先保留旧代理、原配置和第二个 SSH 会话，直到验证可以干净切回旧方案。全程使用普通无特权账号（零 root、零 TUN、零 VPN 驱动要求），选用空闲端口和全新工作目录，按你的实际场景选择对应章节。
 
-已有 v1 部署请先备份私有声明。运行 `hoopa version --verbose` 比较 CLI 和 daemon 的构建版本。旧 daemon 可能缺少新增字段，缺失证据按未知处理。不要把运行状态复制到无关工作目录，也不要让两个 daemon 共用同一份状态。
+已有部署请先备份私有声明，并用 `hoopa version --verbose` 核对 CLI 与守护进程版本。切勿将运行态文件（包括旧版 `tailscaled.state`）复制到无关工作目录，也不要让两个守护进程共用同一工作目录。
 
 ## 选择工作目录与工具
 
-按照[二进制安装与备份说明](../README.zh-CN.md)操作，或在本地构建当前分支。保留安装包、配套校验文件和原来的可执行文件。在**目标主机**上运行 `uname -m`。
+按照[二进制安装与备份说明](../README.zh-CN.md#安装预编译包)操作，或使用 Go `1.27.4`（`GOWORK=off`）本地构建。保留压缩包、校验文件与旧版可执行文件。在**目标主机**上运行 `uname -sm` 确认系统与架构。
 
-| 主机 | Hoopa 安装包 | 按需准备的上游离线安装包 |
-| --- | --- | --- |
-| x86_64 | `hoopa-linux-amd64.tar.gz` | `mihomo-linux-amd64-v1.19.36.gz`、`tailscale_1.106.6_amd64.tgz` |
-| aarch64 | `hoopa-linux-arm64.tar.gz` | `mihomo-linux-arm64-v1.19.36.gz`、`tailscale_1.106.6_arm64.tgz` |
+| 目标主机 | Hoopa 压缩包 | 可选官方 Mihomo | 可选 `hoopa-ring` 伴生插件 |
+| --- | --- | --- | --- |
+| Linux `x86_64`（`amd64`） | `hoopa-linux-amd64.tar.gz` | `mihomo-linux-amd64-v1.19.36.gz` | `hoopa-ring-linux-amd64.tar.gz` |
+| Linux `aarch64`（`arm64`） | `hoopa-linux-arm64.tar.gz` | `mihomo-linux-arm64-v1.19.36.gz` | `hoopa-ring-linux-arm64.tar.gz` |
+| macOS Apple Silicon（`darwin/arm64`） | `hoopa-darwin-arm64.tar.gz` | `mihomo-darwin-arm64-v1.19.36.gz` | `hoopa-ring-darwin-arm64.tar.gz` |
+| macOS Intel（`darwin/amd64`） | `hoopa-darwin-amd64.tar.gz` | `mihomo-darwin-amd64-v1.19.36.gz` | `hoopa-ring-darwin-amd64.tar.gz` |
 
-确认 PATH 上的 `hoopa` 是准备试用的版本。各试用终端使用同一个新的私有工作目录，路径须为绝对路径。若使用标准 XDG 目录，省略 export 这行。独立工作目录可以隔离 Hoopa 文件。Shell 启动文件、用户服务名和网络端口仍然共享。
+确认 `PATH` 上的 `hoopa` 是目标版本。在各个试用终端中导出同一个新私有工作目录的绝对路径（若使用 Linux 标准 XDG 目录或 macOS 私有用户目录，可省略 `HOOPA_HOME`）。独立工作目录会隔离 Hoopa 文件，但 Shell 启动文件、Linux 用户服务名和网络端口仍在主机内共享。
 
 ```sh
 export HOOPA_HOME="$HOME/.local/share/hoopa-trial"
@@ -26,35 +28,35 @@ hoopa config show
 hoopa deps check --offline
 ```
 
-`setup` 保留已有配置。可用 `hoopa setup --interactive --dry-run` 预演交互步骤，脚本中则直接指定参数。场景决定检查哪些依赖。路由声明、Tailscale 模式和登录授权仍需单独操作。
+`setup` 保留已有配置。可用 `hoopa setup --interactive --dry-run` 预演交互提示，或在脚本中直接传入参数。
 
-| 场景 | 所需条件 |
+| 使用场景 | 所需准备 |
 | --- | --- |
-| `auto`（默认） | 根据已声明路由和 Tailscale 模式推断。空工作目录没有必需工具。 |
-| `external` | 已有代理。为终端设置代理无需托管核心或 daemon。 |
-| `managed` | 官方 Mihomo。规则依赖 GeoData 时运行 `hoopa core geodata check`。 |
-| `gate` | 同版本官方 Tailscale CLI 与 daemon，用于用户态入口。 |
-| `outbound` | 上述两个程序和 Mihomo，用于用户态出站，可与 Gate 共用。 |
-| `host` | Tailscale CLI 和运行中的宿主机 daemon。管理 Serve 前确认 operator 权限。 |
+| `external` | 已有本地或内网代理。仅为终端注入环境变量无需托管 Mihomo 或守护进程。 |
+| `managed` | 官方未修改 Mihomo `v1.19.36`（`hoopa deps install mihomo`）。规则依赖 GeoData 时运行 `hoopa core geodata check`。 |
+| `hoopa ring`（可选私有 Tailnet） | 通过 `hoopa deps install hoopa-ring` 按需安装同版本伴生插件（纯入站 Gate 或 Peer Relay 无需 Mihomo；需要代理出站路由时同时安装 Mihomo）。 |
 
-先运行 `hoopa deps check --scenario outbound --strict`，将场景换成你的选择。退出码 3 表示必要程序未通过检查，或无法验证运行中 daemon 的报告。按需安装即可。例如先用 `hoopa setup --scenario outbound --install-deps --dry-run` 预览。去掉 `--dry-run` 后允许下载官方程序并在当前工作目录选用。
+先用 `hoopa deps check --scenario managed --strict` 检查官方 Mihomo；若使用 Ring，另行用 `hoopa deps check hoopa-ring --strict` 检查伴生插件。退出码 `3` 表示必需程序未通过完整性、架构或版本校验，或无法验证。按需安装即可。
 
-离线安装时，在联网机器上获取对应的 [Mihomo 版本](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36)和 [Tailscale 稳定版](https://pkgs.tailscale.com/stable/)，原样复制归档。目标为 aarch64 时把 `arch` 改为 `arm64`。
+离线环境传输时，在联网机器获取对应的 [Mihomo `v1.19.36` 归档](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36)与同版本 [Hoopa Release](https://github.com/poryatlas/Hoopa/releases) 下的 `hoopa-ring` 归档，原样复制到目标主机。按实际平台设置 `os`（`linux` 或 `darwin`）和 `arch`（`amd64` 或 `arm64`）：
 
 ```sh
+os=linux
 arch=amd64
 hoopa deps list
-hoopa deps install mihomo --file "mihomo-linux-${arch}-v1.19.36.gz" --dry-run
-hoopa deps install mihomo --file "mihomo-linux-${arch}-v1.19.36.gz"
-hoopa deps install tailscale --file "tailscale_1.106.6_${arch}.tgz"
-hoopa deps check --scenario outbound --offline --strict
+hoopa deps install mihomo --file "mihomo-${os}-${arch}-v1.19.36.gz" --dry-run
+hoopa deps install mihomo --file "mihomo-${os}-${arch}-v1.19.36.gz"
+hoopa deps install hoopa-ring --file "hoopa-ring-${os}-${arch}.tar.gz" --dry-run
+hoopa deps install hoopa-ring --file "hoopa-ring-${os}-${arch}.tar.gz"
+hoopa deps check --scenario managed --offline --strict
+hoopa deps check hoopa-ring --offline --strict
 ```
 
-解析顺序为显式路径、托管选择、PATH。升级可用 `hoopa deps update mihomo --no-select` 先安装，检查 `hoopa deps list` 后再用 `hoopa deps use mihomo --release 1.19.36` 选版。可用版本由 Hoopa 固定。选版在下次启动时生效，重启前核对磁盘和运行版本。用 `hoopa deps rollback mihomo --dry-run` 预览回退，或用 `hoopa deps use mihomo --release path` 回到 PATH。这些命令也支持 `tailscale`。验收前保留旧版。校验、清理和中断处理详见[依赖契约](../specs/005-linux-ssh-readiness/contracts/deps.md)。
+Mihomo 解析顺序为显式路径、托管选择、PATH，支持 `hoopa deps update mihomo --no-select`、`hoopa deps use mihomo --release 1.19.36` 与 `hoopa deps rollback mihomo --dry-run`。对于 `hoopa-ring`，Hoopa 严格要求校验和与版本匹配的受管副本（`hoopa deps install|check|upgrade|prune hoopa-ring`），绝不回退到 `PATH` 上未校验的可执行文件。详见[依赖契约](../specs/005-linux-ssh-readiness/contracts/deps.md)与 [Ring CLI 契约](../specs/006-hoopa-ring-cross-platform/contracts/cli-and-exit-codes-v6.md#migration-dependencies-and-route-edits)。
 
 ## 与旧方案并行运行
 
-若已有本机 HTTP 代理，可直接使用。将示例端口换成实际端口。
+若已有本机 HTTP 代理，可直接使用（将示例端口替换为实际端口）。
 
 ```sh
 hoopa route add previous --type external --url http://127.0.0.1:28080
@@ -62,9 +64,9 @@ hoopa env resolve previous --json
 hoopa run previous -- /bin/true
 ```
 
-最后一条仅检查进程启动。Bash 临时试用可先执行 `eval "$(hoopa env init bash)"`，再执行 `hoopa-env on previous` 和 `hoopa-env off`。希望长期集成时，先备份启动文件，用 `hoopa setup --shell bash --dry-run` 预览，再去掉预览参数重复执行。也支持 Zsh 和 Fish。若命令拒绝修改，先检查已有的 Hoopa 标记区块。
+最后一条仅验证进程启动。Bash 临时试用可先执行 `eval "$(hoopa env init bash)"`，再执行 `hoopa-env on previous` 和 `hoopa-env off`。希望持久化集成时，先备份启动文件，用 `hoopa setup --shell bash --dry-run` 预览后再正式写入（同样支持 Zsh 与 Fish）。
 
-托管路由或 Gate 场景先查看 `hoopa config show` 和 `ss -ltn`。daemon 和 Mihomo 控制器默认使用回环端口 17890 和 19090。路由和用户态出站保护端口也要独立预留，后者默认 10855。需要改端口时，在**启动前**修改磁盘声明。
+启用托管路由或 Ring 前，查看 `hoopa config show` 并检查本机已监听端口（Linux 用 `ss -ltn`，macOS 用 `lsof -nP -iTCP -sTCP:LISTEN`）。守护进程和 Mihomo 控制器默认监听回环端口 `17890` 与 `19090`。请为路由预留独立端口（启用 Peer Relay 时另行预留 `1024-65535` 内的独立 UDP 端口）。如需更改监听地址，请在**启动守护进程前**修改磁盘声明：
 
 ```sh
 hoopa config set daemon.listen 127.0.0.1:27890 --dry-run
@@ -73,7 +75,7 @@ hoopa config set core.controller_listen 127.0.0.1:29090
 hoopa config set --help
 ```
 
-同一工作目录只运行一个 daemon。试用时可在持久终端中运行 `hoopa daemon run`。若该账号没有冲突单元且希望使用用户服务，先在本地查看 `hoopa service render systemd`，再执行以下命令。
+同一工作目录仅运行一个守护进程。试用及 macOS 标准用法均在持久终端（SSH 下的 `tmux`/`screen` 或 macOS 独立终端标签页）中前台运行 `hoopa daemon run`。在 Linux 上，若希望使用 `systemd --user` 且账号无冲突单元，先在本地查看 `hoopa service render systemd` 再安装：
 
 ```sh
 hoopa service install --dry-run
@@ -83,11 +85,19 @@ hoopa service start
 hoopa deps check --json
 ```
 
-`setup --service` 也可以安装单元，安装不会启用或启动服务。若 `manager=unavailable`，采用前台方式并请管理员核对用户总线。比较 CLI 和 daemon 的路径标识，单元有独立的 PATH。建议使用托管程序，也可用 `hoopa config set core.binary "$mihomo_path"` 配置绝对路径。两个 Tailscale 程序的路径参数见 `hoopa tailscale userspace set --help`。需要随用户管理器启动时再执行 `hoopa service enable`。依赖 SSH 退出后保活或登录前启动时，先确认 `linger` 和主机策略。Hoopa 不修改 linger。
+`setup --service` 只安装 Linux 用户单元，不启用也不启动。若 `manager=unavailable`，请改用前台 `hoopa daemon run` 并与管理员核对用户总线。由于单元拥有独立 `PATH`，请核对 CLI 与守护进程的路径标识。仅在需要随用户管理器自动启动时执行 `hoopa service enable`。依赖 SSH 退出后保活或登录前自启前，请确认 `linger` 与主机策略；Hoopa 不修改 `linger`。
+
+### macOS 客户端与宿主机注意事项
+
+- **前台守护进程托管**：在持久终端会话中运行 `hoopa daemon run`。Hoopa 不会自动安装或修改 macOS `LaunchAgent` 配置。
+- **原生二进制校验与零 CGO 安全原语**：Hoopa 校验官方 thin Mach-O 格式的 Mihomo（`mihomo-darwin-arm64-v1.19.36.gz` / `mihomo-darwin-amd64-v1.19.36.gz`），执行 APFS no-follow `0700`/`0600` 权限检查、短路径 `<= 103` 字节 UDS（`LOCAL_PEERCRED` / `LOCAL_PEERPID`），并通过零 CGO `libproc` 与 `kqueue` 校验 TCP/UDP 监听归属。
+- **普通核心受控重启 vs Ring 零重启切换**：v1.0 在 macOS 上延后同 PID Mihomo 热重载——普通核心拓扑修改执行已验证的受控重启并在失败时自动回滚 LKG；而切换 `hoopa ring` 能力（`outbound`、`inbound`、`relay`、`stopped`、`lockdown`）或重启 `hoopa-ring` **绝不重启 Mihomo**，因为 Mihomo 始终绑定在守护进程稳定的本地 TLS 桥接上。
+- **与 macOS Tailscale 桌面端和平共存**：`hoopa-ring` 完全运行于用户态并使用隔离的 `state/ring/node/` 身份，不干预系统 Tailscale 桌面应用或网络扩展。
+- **Peer Relay 预睡眠护栏**：启用 `hoopa ring relay` 要求操作系统具备经证实的预睡眠三证撤权能力。凡无法证明预睡眠护栏的 macOS 或 Linux 主机，启用时都会直接返回 `relay_suspend_guard_unavailable`（退出码 `6`）并拒绝绑定 UDP 端口，避免休眠期间残留转发。
 
 ## 无订阅演练发布与撤销
 
-在隔离试用环境中准备好 Mihomo 和 daemon，选择两个空闲端口，依次发布只拒绝流量的监听。每次发布前检查**全部**待生效变更。本演练不会产生可用出口。
+在隔离试用环境中准备好 Mihomo 和守护进程，选用两个空闲端口演练只拒绝流量的监听。每次发布前先检查**全部**待生效变更。
 
 ```sh
 hoopa route add rehearsal --type rule-routed --port 28191 --rule-mode rules --default-target REJECT
@@ -103,56 +113,139 @@ hoopa env resolve rehearsal --json
 hoopa apply --dry-run
 ```
 
-预期运行端口恢复为 28191，最后一次预览再次提出 28192。下次发布前同步磁盘声明。若不再需要演练路由，用 `hoopa route remove rehearsal` 删除声明，检查下一次预览。单独执行 `rollback` 会重新验证最近好版本，它可能正是当前版本。激活失败仍有独立的恢复流程。将 `snapshot` 设为保留的快照 ID，先看 `hoopa rollback diff "$snapshot"`，再运行 `hoopa rollback --to "$snapshot"`。恢复会核对当前限制和引用，不会恢复过期 Gate 租约或清除熔断。
+预期运行端口回到 `28191`，最后一次预览再次提议 `28192`。再次发布前同步磁盘声明，或用 `hoopa route remove rehearsal` 移除演练路由。裸 `hoopa rollback` 重新验证最近可用快照。所有回滚都会遵守当前安全边界：绝不复活已过期的 Ring Gate、绝不解除持久化 `lockdown`，也绝不加载旧版 v0.3 `DIRECT` 共存快照。
 
-## 接入私网
+## 使用 `hoopa ring` 接入私有 Tailnet
 
-仅在获准使用的测试 Tailnet 上继续。使用新的用户态身份。已有部署先在本地查看 `hoopa tailscale show` 和 `hoopa gate list`，租约存在时避免切换模式。
+仅在获准使用的 Tailnet 上继续，并使用干净的新 `hoopa-ring` 身份。先确认伴生插件已安装并通过校验（`hoopa deps check hoopa-ring --strict`）。
 
-```sh
-hoopa tailscale userspace set --hostname hoopa-trial
-hoopa tailscale mode set userspace
+创建权限为 `0600` 的最小 `$HOOPA_HOME/config/ring.yaml`（`schema_version: v2`，默认三开关全关处于 `stopped`；完整字段见 [Ring v2 配置契约](../specs/006-hoopa-ring-cross-platform/contracts/config-schemas-v6.md#ring-yaml-v2)）：
+
+```yaml
+schema_version: v2
+node:
+  hostname: hoopa-trial
+  identity_mode: persistent
+  magic_dns_suffix: lab-example.ts.net
+outbound:
+  enabled: false
+  aliases:
+    db.corp.internal: n-db
+inbound:
+  enabled: false
+  default_ttl: 2h
+  max_ttl: 12h
+  allow_peers: [n-admin]
+  presets:
+    ssh:
+      target: "127.0.0.1:22"
+      port: 2222
+      ttl: 1h
+relay:
+  enabled: false
+schedule:
+  timezone: UTC
+  max_session: 12h
 ```
 
-**仅 Gate。** 执行 `hoopa tailscale login`（也可用 `hoopa gate login`），按私密提示授权并检查 `hoopa gate status`。登录不会开放 Gate。获准共享正在运行的回环服务后，检查 Tailnet 访问策略、目标、端口和到期时间，再开放一条映射。
+**1. 声明 Ring 路由并发布一次**（此后切换任何 Ring 能力开关均零重载 Mihomo）：
 
 ```sh
-hoopa gate open demo --target 127.0.0.1:8080 --proto tcp --port 18080 --ttl 5m
-hoopa gate audit --json
-```
+# 方式 A：在已有规则分流日常端口上启用自动分流
+hoopa route set daily --ring auto --ring-domain db.corp.internal
 
-在另一台授权设备上验证，再用 `hoopa gate close demo` 关闭并重新核对。Hoopa 负责按时回收后台 Serve 映射。若 Hoopa 异常退出而 Serve 继续运行，过期后仍可能可达。即使活动租约为零，也要检查 `verified` 和 `cleanup_pending`。用 `hoopa gate reap` 重试到期清理。需要硬性截止时，另行安排独立的访问切断措施。
+# 方式 B：创建专属 Fail-Closed 锁定路由（无需任何代理订阅）
+hoopa route add private-net --type pinned --port 28181 --target ring
 
-**仅出站。** 选择用户态模式后，启用出站、声明实际监听并发布。单独创建池没有端口。按需登录。未配置 Exit Node 时，用允许访问的私网目标验证。
-
-```sh
-hoopa tailscale userspace set --outbound true
-hoopa route add private-net --type pinned --port 28181 --tailscale default
 hoopa apply --dry-run
-hoopa apply --json
-hoopa tailscale login
-hoopa tailscale status
-hoopa status --require-ready --route private-net --json
-hoopa doctor --route private-net
+hoopa apply
 ```
 
-**共用。** 先完成出站配置，再用同一身份开放 Gate。关闭 Gate 后验证出站仍可用。不要执行系统级 Tailscale 登录或全局 Serve 重置。
+**2. 首次入网并开启出站（`Reach`）**：
 
-发布时查看 `data.readiness`，查询状态时查看 `data.routes[].readiness`。分别检查监听归属、依赖、认证、出站和可用候选数。混合选择可能为 `partial`，使用前检查 `hoopa groups`。程序缺失或未登录时，本地监听可能可用而出口被阻断。成功发布的结果也可能带有 `gate_reconcile_error`。
+```sh
+hoopa ring up --mode outbound-only --for 1h
+# 首次入网若返回 needs_login（退出码 6），确认你的 Tailnet StableID 完成登录：
+hoopa ring login --confirm-tailnet tn-example
+hoopa ring status --require-ready --json
+hoopa ring peers --json
+```
 
-`hoopa apply --require-ready --route private-net` 仍会发布**全部**待生效变更。发布后可能同时出现退出码 6 和 `ok=true`。重试前先查状态。严格检查要求选中范围为 `ready`。离线和未知证据无法确认当前就绪。即使本地就绪，也需要另行验证目标可达性与客户端实际路径。除非同时指定 `--offline`，`doctor --tailscale` 会请求联网检查。
+通过 `daily`（`ring: auto` 或 `hoopa select daily ring`）或 `private-net`（`pinned`）验证已授权 Peer 访问，再执行零载荷 L6 TCP 端到端诊断（对同一 Peer 的重复主动探测需遵守 `>= 30s` 预算间隔）：
+
+```sh
+hoopa ring ping db --method disco --samples 5 --json
+hoopa ring doctor --peer db.corp.internal --port 22 --route daily --json
+```
+
+**3. 开放限时本地回环 TCP Gate（`Expose`）**：
+入站 Gate 仅接受字面回环目标（`127.0.0.1:<port>` 或 `[::1]:<port>`）、强制有界 TTL（`1m..12h`）及至少一层非空 `WhoIs` 来源白名单（全局、预设、命令行三层严格求交），且严禁暴露 Hoopa Control API、受管 Mihomo 代理/控制器/DNS 或 Relay 端口。
+
+```sh
+hoopa ring inbound enable --for 1h
+hoopa ring open ssh --ttl 30m --json
+# 或临时指定字面回环目标：
+hoopa ring open demo --target 127.0.0.1:8080 --port 18080 --allow-peer n-admin --ttl 15m --json
+hoopa ring list --json
+hoopa ring extend demo --ttl 30m
+hoopa ring audit --json
+hoopa ring close demo
+```
+
+租约到期、手动关闭或守护进程异常退出时，`hoopa-ring` 会在 `<= 2s` 内关闭监听并断开活跃入站流（守护进程心跳失联时插件在 `<= 15s` 内自主 Fail-Closed 退出）。
+
+**4. 按需启用私有 Peer Relay（`Relay`）—— 适用于具备可达 UDP 端口的服务器**：
+在 `config/ring.yaml` 中声明显式 `relay.port`（`1024-65535`）并在 Tailnet 授予 `tailscale.com/cap/relay` Grant 后，可独立启停 Relay（即使在无 Mihomo 的 `relay-only` 模式下）：
+
+```sh
+hoopa ring relay on --for 30m
+hoopa ring relay status --json
+hoopa ring relay off
+```
+
+Hoopa 明确**不支持 Exit Node**；公网出口由代理订阅承担。
+
+**5. 紧急锁定与安全恢复**：
+
+```sh
+hoopa ring lockdown   # 立即撤回全部三项能力、断开流/Gate/Relay、回收插件并持久化锁定
+hoopa ring status --json
+hoopa ring unlock     # 解除锁定并进入持久化停机保护；Ring 保持 stopped，直到显式 up
+```
+
+## 从 v0.3 升级（`tailscale` / `gate` 已退役）
+
+Hoopa v1.0 正式退役 v0.3 外部 `tailscaled` 编排（`hoopa tailscale`、`hoopa gate`、`hoopa doctor --tailscale`、`config/tailscale.yaml`、宿主机 `tailscale serve`、Exit Node、子网路由及附加 Mihomo 原生 `type: tailscale` 出站）。在 v1.0 中，上述 CLI 命令均 Fail-Closed 返回退出码 `3`（`migration_required`），旧版鉴权 HTTP 接口返回 `410 Gone`。
+
+请在维护窗口按以下 4 步升级：
+
+1. **在过渡版 v0.3 封存并清理旧暴露**：
+   在原 v0.3 工作区执行 `hoopa gate close --all --seal-migration`，封存新开 Gate、关闭 Hoopa 拥有的 Serve 映射、复核 Serve 清空状态并写入一次性 `cleanup_receipt`。停用旧版自启（若已装 Linux 单元，先 `hoopa service stop && hoopa service disable`），再执行 `hoopa daemon stop --with-core`。
+2. **安装 v1.0 `hoopa` 与 `hoopa-ring`**：
+   将 `hoopa` 升级至 v1.0（保留 `hoopa.previous` 备回退），并通过 `hoopa deps install hoopa-ring` 安装伴生插件。
+3. **离线预览并应用迁移**：
+   确认新旧守护进程均已停止后运行：
+   ```sh
+   hoopa ring migrate --dry-run --coexistence-route daily=auto --magic-dns-suffix lab-example.ts.net --json
+   hoopa ring migrate --apply   --coexistence-route daily=auto --magic-dns-suffix lab-example.ts.net --json
+   ```
+   对每一条旧宿主机共存路由显式提供 `--coexistence-route ROUTE=auto|off`，只要有任一路由转为 `auto` 即需显式提供 `--magic-dns-suffix <tailnet>.ts.net`（缺失时退出码 `3` 返回 `ring_suffix_required`）。任何活跃或未验证的旧 Serve 暴露均会阻断迁移，且无 `--force` 绕过参数。
+4. **发布配置并完成新身份入网**：
+   启动 v1.0 守护进程（`hoopa daemon run` 或 Linux 上的 `hoopa service start`），执行 `hoopa apply --dry-run` 与 `hoopa apply`，随后运行 `hoopa ring up` 与 `hoopa ring login --confirm-tailnet <tailnet-id>`。历史 `gate` 事件仍可通过 `hoopa events list --scope-kind gate` 只读查看。
+
+若迁移中断或受阻，请参阅[故障恢复](RECOVERY.zh-CN.md#恢复中断的-v03-迁移)。
 
 ## 停用旧方案前的验收
 
-使用源码时，可执行 `go test -mod=vendor -race -run '^TestDeps' ./internal/deps/... ./internal/cli ./internal/daemon` 进行定向离线测试。完整 Tier 1 夹具测试和 Tier 2 隔离官方 Mihomo 检查见[验证指南](../README.zh-CN.md)。
+源码检出环境下，先运行完整双模块 Tier 1 离线门禁（`RING_GOMODCACHE="$RING_GOMODCACHE" scripts/offline-gate.sh`）与 SC-001 体积/启动基准（`BASELINE_HOOPA="$BASELINE_HOOPA" scripts/bench-footprint.sh`），再按 [specs/006-hoopa-ring-cross-platform/quickstart.md](../specs/006-hoopa-ring-cross-platform/quickstart.md) 完成 Tier 2 隔离集成与 Tier 3 Linux/macOS 真机验证。
 
-以下手工验收步骤需要单独授权，使用测试账号和获准目标。Tier 3 结果仅在实际执行后记录，原始数据仅保存在本地。
+以下 Tier 4 实网步骤需要单独授权、测试账号与获准目标；仅在实际执行后记录结果，原始数据留在本地：
 
-1. **订阅与隔离。** 将获准订阅的 URL 放入权限为 0600 的私有文件，把路径赋给 `url_file`。运行 `hoopa sub add trial --url-file "$url_file"`，再运行 `hoopa route add isolated --type pinned --sub trial --port 28182`。检查 `hoopa apply --dry-run` 后发布，用 `hoopa status --require-ready --route isolated` 检查。执行 `hoopa sub update trial` 并重新预览。在可控的刷新故障下确认保留旧缓存。让测试上游不可用，验证请求失败且未改走 DIRECT 或其他出口。
-2. **真实流量。** 将 `target` 设为获准访问且结果已知的 HTTPS 地址。运行 `hoopa run isolated -- curl -qfsS --noproxy '' --max-time 15 "$target"`，核对出口或服务端路径。在另一终端经 `previous` 保持长连接，只切换 `isolated`，确认长连接不中断。改用 `private-net` 和私网目标重复验证。
-3. **Gate 到期。** 在第二台设备上分别于租约内、到期后访问授权节点的 18080 端口。再验证正常停机。另在一次性实验环境中仅异常中断试用 daemon，跨过 TTL 再启动并核对映射。远端确认入口已撤销，且宿主机其他映射不受影响。核对结果未知时，继续按未解决处理。
-4. **通知与计量。** 查看 `hoopa notify channels`、`hoopa events list --state open` 和 `hoopa usage --window month`。将 `channel` 设为已配置的测试通道。获收件人同意后执行 `hoopa notify test "$channel"`，触发并解除一次测试故障，核实收到通知。修复后用 `hoopa notify replay --dry-run` 预览，仅对获准且符合条件的投递使用 `--apply`，再检查事件记录。停止 daemon 后演练 `hoopa telemetry check` 和 `hoopa telemetry backup`。仅用一次性损坏副本进行[恢复演练](RECOVERY.zh-CN.md)，确认已标注缺口且熔断限制未变。
-5. **退出与重启。** 在获准测试的主机上先用 `hoopa config set core.startup restore --dry-run` 预览，再执行 `hoopa config set core.startup restore`。确认发布健康，退出 SSH 后重连，再进行真实重启。检查 `hoopa service status`、`hoopa core status` 和 `hoopa status --json`。曾验证健康的核心进程丢失后，启动时至多尝试恢复一次。执行 `hoopa core stop` 后重复测试，确认核心保持停止。降级前用新版 CLI 执行 `hoopa config set core.startup manual`，移除旧版无法识别的可选字段。
-6. **切换与退回。** 先迁移一个会话。停用旧脚本前测试 `hoopa-env off`，并验证旧方案能独立重启。撤出 Hoopa 时，关闭并核对 Gate，执行 `hoopa core stop` 主动停核，再用 `hoopa daemon stop` 停止前台 daemon。若使用试用用户单元，依次执行 `hoopa service stop`、`hoopa service disable` 和 `hoopa service uninstall`。计量、刷新、告警和恢复均验收通过前保留备份。
+1. **订阅与 Fail-Closed 隔离。** 将获准订阅 URL 写入权限 `0600` 的私有文件（`url_file`），执行 `hoopa sub add trial --url-file "$url_file"` 与 `hoopa route add isolated --type pinned --sub trial --port 28182`。核对 `hoopa apply --dry-run` 后发布，并用 `hoopa status --require-ready --route isolated` 确认。可控刷新失败时应保留旧缓存；测试上游不可用时必须拒绝且不回退 `DIRECT` 或其他路由。
+2. **真实流量与 Ring 零重载切换。** 在 `previous` 或 `isolated` 上保持长连接的同时，将 `hoopa ring` 在 `outbound-only`、`bidirectional`、`stopped` 与 `lockdown` 间反复切换，确认长连接零丢帧且 Mihomo PID/重载次数不变。在 `daily`（`ring: auto`）与 `private-net`（`pinned`）上验证授权 Peer 可达、未授权或撤权目标严格拒绝且零宿主机回退。
+3. **Ring Gate 到期与紧急锁定。** 在第二台获授权 Tailnet 设备上测试活跃 Gate 在 TTL 内、过期后、`hoopa ring close` 以及 `hoopa ring lockdown` 下的表现，确认未授权设备被 `WhoIs` 白名单拒绝且禁止暴露 Hoopa/Mihomo 保留端口。
+4. **通知与 SQLite v2 计量。** 检查 `hoopa notify channels`、`hoopa events list --scope-kind ring` 与 `hoopa usage --window month`，确认 Ring 字节未混入 Mihomo 订阅用量。获收件人同意后执行 `hoopa notify test "$channel"` 并核验脱敏字段。停机后演练 `hoopa telemetry check` 与 `hoopa telemetry backup`，仅在一次性损坏副本上按[故障恢复](RECOVERY.zh-CN.md)演练恢复。
+5. **退出与重启（Linux 用户单元）。** 在获准测试的 Linux 主机上先预览 `hoopa config set core.startup restore --dry-run` 再启用，测试 SSH 退出与真实重启，核对 `hoopa service status`、`hoopa core status` 与 `hoopa ring status`，并确认持久化 `hoopa ring lockdown` 与主动 `hoopa core stop` 在重启后均得到严格遵守。
+6. **切换与退回。** 先切换单个终端会话，验证 `hoopa-env off` 并确认旧方案可独立重启后再停用旧脚本。撤出 Hoopa 时，若启用过 Ring 先执行 `hoopa ring lockdown`，再执行 `hoopa daemon stop --with-core`（Linux 用户单元则先 `hoopa core stop`，再依次 `hoopa service stop`、`hoopa service disable`、`hoopa service uninstall`）。
 
-分享证据前先在本地预览 `hoopa diagnostics --json`。只记录版本、场景、预期与实际表现及脱敏错误。省略登录链接、URL、身份、环境变量转储、原始日志和数据库。参见[故障恢复](RECOVERY.zh-CN.md)和[验收矩阵](../specs/005-linux-ssh-readiness/design.md)。
+分享证据前先在本地预览 `hoopa diagnostics --json`。只记录版本、系统/架构、验证层级、预期与实际表现及脱敏错误，严禁包含登录链接、认证密钥、订阅 URL、真实身份、环境变量转储、原始日志和数据库。参见[故障恢复](RECOVERY.zh-CN.md)与 [v1.0 验证指南](../specs/006-hoopa-ring-cross-platform/quickstart.md)。

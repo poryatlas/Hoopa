@@ -1,0 +1,12 @@
+{
+  "schema_version": "v1",
+  "snapshot_id": "0123456789abcdef",
+  "compiler_version": "hoopa-compiler/v1",
+  "tailscale_outbounds": [
+    {
+      "name": "alternate",
+      "kind": "mihomo-native",
+      "proxy_name": "hoopa-ts-alternate"
+    }
+  ]
+}

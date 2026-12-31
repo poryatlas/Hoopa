@@ -132,7 +132,7 @@ func doctorUpgrade(t *testing.T) {
 	config, err := store.OpenRoot(f.paths.ConfigDir, true)
 	opsMust(t, err)
 	cfg := store.DefaultConfig()
-	cfg.Core.Binary = "/bin/true"
+	cfg.Core.Binary = testTrueBinary(t)
 	cfg.Health = &store.HealthConfig{Refresh: &store.HealthRefreshConfig{Enabled: doctor.Ptr(false)}, Outage: &store.HealthOutageConfig{Enabled: doctor.Ptr(false)}}
 	opsMust(t, store.WriteConfig(config, cfg))
 	opsMust(t, config.Close())

@@ -25,12 +25,19 @@ func daemonRun(inv Invocation, args []string) error {
 	}
 	provided := false
 	flags.Visit(func(f *flag.Flag) { provided = provided || f.Name == "listen" })
+	listenAddr := ""
 	if provided {
-		if _, err := store.ParseLoopbackAddrPort(*listen); err != nil {
+		addr, err := store.ParseLoopbackAddrPort(*listen)
+		if err != nil {
 			return err
 		}
+		listenAddr = addr.String()
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	parent := inv.signalContext
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return daemon.Run(ctx, inv.Paths, daemon.Options{Listen: *listen})
+	return daemon.Run(ctx, inv.Paths, daemon.Options{Listen: listenAddr})
 }

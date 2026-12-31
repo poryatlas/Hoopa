@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -198,7 +199,30 @@ func TestV3DoctorSelfCheck(t *testing.T) {
 		if addr.Addr() != netip.MustParseAddr("127.0.0.1") || addr.Port() == 0 || !p.Refused(t.Context()) {
 			t.Fatal("invalid reservation")
 		}
-		if l, err := net.Listen("tcp4", addr.String()); err == nil {
+		if runtime.GOOS == "darwin" {
+			// On Darwin a connected loopback reservation blocks non-SO_REUSEADDR
+			// binds and ephemeral port allocation while returning immediate RST/ECONNREFUSED;
+			// any concurrent SO_REUSEADDR listener is detected fail-closed by Refused().
+			fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, unix.IPPROTO_TCP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bindErr := unix.Bind(fd, &unix.SockaddrInet4{Port: int(addr.Port()), Addr: addr.Addr().As4()})
+			unix.Close(fd)
+			if !errors.Is(bindErr, unix.EADDRINUSE) {
+				t.Fatalf("exclusive bind err = %v, want EADDRINUSE", bindErr)
+			}
+			if l, err := net.Listen("tcp4", addr.String()); err == nil {
+				if p.Refused(t.Context()) {
+					l.Close()
+					t.Fatal("Refused accepted a concurrent SO_REUSEADDR listener")
+				}
+				l.Close()
+				if !p.Refused(t.Context()) {
+					t.Fatal("reservation did not resume ECONNREFUSED after listener closed")
+				}
+			}
+		} else if l, err := net.Listen("tcp4", addr.String()); err == nil {
 			l.Close()
 			t.Fatal("second bind succeeded")
 		}

@@ -74,7 +74,14 @@ func parseEventsQuery(raw string) (notify.EventListOptions, error) {
 		case "severity":
 			opts.Severity = value
 		case "scope_kind":
-			opts.ScopeKind = value
+			switch value {
+			case "route", "subscription", "pool", "core", "gate", "ring", "ring_peer":
+				opts.ScopeKind = value
+			case "all":
+				opts.ScopeKind = ""
+			default:
+				return notify.EventListOptions{}, malformedEventsQuery()
+			}
 		case "scope_name":
 			opts.ScopeName = value
 		case "state":

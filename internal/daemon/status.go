@@ -17,7 +17,6 @@ import (
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"github.com/poryatlas/hoopa/internal/sub"
-	"golang.org/x/sys/unix"
 )
 
 type statusInputs struct {
@@ -124,17 +123,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	verifiedExecutable := false
 	if view.runtime != nil {
-		fd, err := platform.OpenVerifiedPidfd(view.runtime.ProcessIdentity)
+		fd, err := platform.OpenProcessHandle(view.runtime.ProcessIdentity)
 		switch {
 		case err == nil:
-			unix.Close(fd)
+			fd.Close()
 			verifiedExecutable = true
 		case core.IsStaleProcess(err):
 			// Distinguish an exited/recycled PID from a still-live process whose
 			// executable identity cannot be verified (e.g., stuck launcher helper).
 			if errors.Is(err, platform.ErrProcessIdentity) {
-				if pfd, perr := platform.OpenProcessPidfd(view.runtime.ProcessIdentity); perr == nil {
-					unix.Close(pfd)
+				if pfd, perr := platform.OpenProcessObserver(view.runtime.ProcessIdentity); perr == nil {
+					pfd.Close()
 					if view.state.CoreHealth != "degraded" && view.state.CoreHealth != "stopped" {
 						view.state.CoreHealth = "degraded"
 						for i := range view.routes {
@@ -176,13 +175,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	result["core"] = coreInfo
-	if s.gate != nil {
-		if tsSummary := s.gate.StatusSummary(r.Context()); tsSummary != nil {
-			result["tailscale"] = tsSummary
-		}
-	}
-	ts, _ := result["tailscale"].(map[string]any)
-	s.routeReadiness(r.Context(), view, consistent, ts)
+	s.routeReadiness(r.Context(), view, consistent, nil)
 	if h := s.notificationHealth(r.Context()); h.State != "unconfigured" || h.Pending+h.Failed > 0 {
 		result["notify"] = h
 	}

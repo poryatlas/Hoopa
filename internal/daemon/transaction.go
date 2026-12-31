@@ -14,11 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/store"
-	"github.com/poryatlas/hoopa/internal/tailscale"
-	"golang.org/x/sys/unix"
 )
 
 type applyResult struct {
@@ -32,11 +31,9 @@ type applyResult struct {
 	VerifiedListeners  []verifiedListener              `json:"verified_listeners"`
 	SelectionResults   []selectionResult               `json:"selection_results"`
 	FallbackNotices    []store.FallbackNotice          `json:"fallback_notices"`
-	GateReconcileError string                          `json:"gate_reconcile_error,omitempty"`
 
-	record          store.ApplyLastRecord
-	core            coreIdentityView
-	gatePublication *tailscale.ApplyPublication
+	record store.ApplyLastRecord
+	core   coreIdentityView
 }
 
 type verifiedListener struct {
@@ -83,6 +80,17 @@ func manifestEndpoints(manifest store.RuntimeSnapshot) []store.Endpoint {
 		out = append(out, store.Endpoint{Protocol: "tcp", Host: r.ListenHost, Port: r.ListenPort, Role: "route:" + r.Name})
 	}
 	return out
+}
+
+func manifestReservedPorts(manifest store.RuntimeSnapshot) []uint16 {
+	var ports []uint16
+	for _, ep := range manifestEndpoints(manifest) {
+		if ep.Port != 0 {
+			ports = append(ports, ep.Port)
+		}
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports)
 }
 
 func (s *Server) priorEndpoints(runtime *core.CoreRuntimeState) []store.Endpoint {
@@ -241,7 +249,7 @@ func (s *Server) beginTransaction(tx *store.ApplyTransaction) error {
 				if err != nil {
 					return txWriteError(err)
 				}
-				tx.PriorCoreRunning = record != nil && record.BootID == tx.BootID
+				tx.PriorCoreRunning = record != nil && record.BootToken() == tx.BootID
 			}
 		}
 	}
@@ -451,9 +459,9 @@ func (s *Server) clearStoppedCore(tx *store.ApplyTransaction) error {
 		return err
 	}
 	if record != nil {
-		fd, err := platform.OpenProcessPidfd(record.ProcessIdentity)
+		fd, err := platform.OpenProcessObserver(record.ProcessIdentity)
 		if err == nil {
-			unix.Close(fd)
+			fd.Close()
 			return errors.New("cannot clear the record of a live process")
 		}
 		if !core.IsStaleProcess(err) {
@@ -464,7 +472,7 @@ func (s *Server) clearStoppedCore(tx *store.ApplyTransaction) error {
 			// runtime record still identifies the core whose stop was confirmed.
 			// Hand off the stop before removing the runtime record or the WAL.
 			ev := store.PendingStopEvent{
-				TxID: tx.TxID, BootID: record.BootID, PID: record.PID, Starttime: record.Starttime,
+				TxID: tx.TxID, BootID: record.BootToken(), PID: record.PID, Starttime: record.StartToken(),
 				StoppedAt: tx.PendingLastRecord.CompletedAt.UTC().Format(time.RFC3339Nano),
 			}
 			err := s.stateFileIO(store.PendingEventsDir+"/stop-"+tx.TxID+".json", stateWrite, func() error {
@@ -475,6 +483,7 @@ func (s *Server) clearStoppedCore(tx *store.ApplyTransaction) error {
 			}
 		}
 	}
+	s.recordRingOwner(nil, false)
 	if err := s.clearPIDGuards(); err != nil {
 		return err
 	}
@@ -500,14 +509,7 @@ func (s *Server) clearPIDGuards() error {
 	return s.resetProbeBudgetLocked()
 }
 
-func gatePrebindInProgress() error {
-	return store.ControlError("gate_conflict", "Gate listener reservations are being reconciled", nil)
-}
-
 func (s *Server) reconcileOrBlockPendingTx(ctx context.Context, explicitRecovery bool) error {
-	if s.gatePrebind != nil {
-		return gatePrebindInProgress()
-	}
 	if s.pendingStateDirSync {
 		if err := s.syncState(); err != nil {
 			return txDiskError(err, "tx_finalization_failed")
@@ -689,6 +691,11 @@ func (s *Server) managedBundle(id string) (store.SnapshotBundle, error) {
 	bundle, err := store.ReadSnapshot(s.state, id)
 	if err != nil {
 		return bundle, err
+	}
+	// Every retained activation path, including cold restore and WAL replay,
+	// must fence legacy snapshots before exposing any launchable bytes.
+	if err := compiler.ValidateRetainedSnapshot(bundle); err != nil {
+		return store.SnapshotBundle{}, err
 	}
 	if _, err := store.ParseLoopbackAddrPort(bundle.Manifest.ControllerListen); err != nil {
 		return store.SnapshotBundle{}, fmt.Errorf("%w: invalid snapshot controller", store.ErrSnapshotCorrupt)

@@ -28,7 +28,6 @@ import (
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"github.com/poryatlas/hoopa/internal/sub"
-	"golang.org/x/sys/unix"
 )
 
 const us2V2ProviderTotal = 10_000_000
@@ -572,17 +571,7 @@ func us2V2AssertOffline(t *testing.T, f *us1Fixture, live meter.QuotaResponse, l
 	us1Must(t, reader.Close())
 	us1Must(t, os.Chmod(f.paths.StateDir, 0500))
 	defer func() { us1Must(t, os.Chmod(f.paths.StateDir, 0700)) }()
-	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
-	us1Must(t, err)
-	defer unix.Close(fd)
-	const writes = unix.IN_MODIFY | unix.IN_ATTRIB | unix.IN_CLOSE_WRITE | unix.IN_CREATE | unix.IN_DELETE |
-		unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF
-	us1Must(t, filepath.WalkDir(f.home, func(path string, entry fs.DirEntry, err error) error {
-		if err == nil && entry.IsDir() {
-			_, err = unix.InotifyAddWatch(fd, path, writes)
-		}
-		return err
-	}))
+	assertNoMutations := watchHomeNoMutations(t, f.home)
 
 	offline := us2V2Quota(t, f, "--offline")
 	if offline.Source != "offline_snapshot" || offline.DaemonState != "unknown" || offline.CommitSeq == nil ||
@@ -604,9 +593,5 @@ func us2V2AssertOffline(t *testing.T, f *us1Fixture, live meter.QuotaResponse, l
 			t.Fatalf("offline quota projection differs: live=%s offline=%s", us2V2JSON(want), us2V2JSON(row))
 		}
 	}
-	var events [4096]byte
-	n, err := unix.Read(fd, events[:])
-	if !errors.Is(err, unix.EAGAIN) {
-		t.Fatalf("offline quota mutated the filesystem: read %d bytes, err=%v, events=%x", n, err, events[:max(n, 0)])
-	}
+	assertNoMutations("offline quota mutated the filesystem")
 }

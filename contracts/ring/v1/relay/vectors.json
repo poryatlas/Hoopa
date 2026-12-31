@@ -1,0 +1,227 @@
+{
+  "admission": [
+    {
+      "name": "valid",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":41000,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": false,
+      "fresh": true,
+      "guard": true,
+      "generation": 2,
+      "error": ""
+    },
+    {
+      "name": "minimum",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":1024,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": false,
+      "fresh": true,
+      "guard": true,
+      "generation": 2,
+      "error": ""
+    },
+    {
+      "name": "maximum",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":65535,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": false,
+      "fresh": true,
+      "guard": true,
+      "generation": 2,
+      "error": ""
+    },
+    {
+      "name": "missing",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":null,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": false,
+      "fresh": true,
+      "guard": true,
+      "generation": 2,
+      "error": "invalid_request"
+    },
+    {
+      "name": "zero",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":0,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": false,
+      "fresh": true,
+      "guard": true,
+      "generation": 2,
+      "error": "invalid_request"
+    },
+    {
+      "name": "privileged",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":1023,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": false,
+      "fresh": true,
+      "guard": true,
+      "generation": 2,
+      "error": "invalid_request"
+    },
+    {
+      "name": "out_of_range",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":65536,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": false,
+      "fresh": true,
+      "guard": true,
+      "generation": 2,
+      "error": "invalid_request"
+    },
+    {
+      "name": "disabled_by_tailnet",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":41000,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": true,
+      "fresh": true,
+      "guard": true,
+      "generation": 2,
+      "error": "relay_unavailable"
+    },
+    {
+      "name": "missing_grant",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":41000,\"static_endpoints\":[]}",
+      "grant": false,
+      "disabled": false,
+      "fresh": true,
+      "guard": true,
+      "generation": 2,
+      "error": "relay_unavailable"
+    },
+    {
+      "name": "stale_grant",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":41000,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": false,
+      "fresh": false,
+      "guard": true,
+      "generation": 2,
+      "error": "relay_unavailable"
+    },
+    {
+      "name": "no_sleep_barrier",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":41000,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": false,
+      "fresh": true,
+      "guard": false,
+      "generation": 2,
+      "error": "relay_suspend_guard_unavailable"
+    },
+    {
+      "name": "wake_without_reauthorization",
+      "policy": "{\"enabled\":true,\"deadline\":null,\"udp_port\":41000,\"static_endpoints\":[]}",
+      "grant": true,
+      "disabled": false,
+      "fresh": true,
+      "guard": true,
+      "generation": 1,
+      "error": "generation_mismatch"
+    }
+  ],
+  "edits": [
+    {
+      "body": "{\"RelayServerPortSet\":true,\"RelayServerStaticEndpointsSet\":true,\"RelayServerPort\":41000,\"RelayServerStaticEndpoints\":[\"192.0.2.10:41000\"]}",
+      "readback": "{\"RelayServerPort\":41000,\"RelayServerStaticEndpoints\":[\"192.0.2.10:41000\"]}"
+    },
+    {
+      "body": "{\"RelayServerPortSet\":true,\"RelayServerStaticEndpointsSet\":true,\"RelayServerPort\":null,\"RelayServerStaticEndpoints\":[]}",
+      "readback": "{\"RelayServerPort\":null,\"RelayServerStaticEndpoints\":[]}"
+    }
+  ],
+  "receipts": [
+    {
+      "body": "{\"sessions_zero\":true,\"prefs_cleared\":true,\"udp_released\":true}",
+      "force_exit": false,
+      "error": ""
+    },
+    {
+      "body": "{\"sessions_zero\":false,\"prefs_cleared\":true,\"udp_released\":true}",
+      "force_exit": true,
+      "error": "revocation_unconfirmed"
+    },
+    {
+      "body": "{\"sessions_zero\":true,\"prefs_cleared\":false,\"udp_released\":true}",
+      "force_exit": true,
+      "error": "revocation_unconfirmed"
+    },
+    {
+      "body": "{\"sessions_zero\":true,\"prefs_cleared\":true,\"udp_released\":false}",
+      "force_exit": true,
+      "error": "revocation_unconfirmed"
+    },
+    {
+      "body": "{\"sessions_zero\":null,\"prefs_cleared\":true,\"udp_released\":true}",
+      "force_exit": true,
+      "error": "revocation_unconfirmed"
+    },
+    {
+      "body": "{\"sessions_zero\":true,\"prefs_cleared\":null,\"udp_released\":true}",
+      "force_exit": true,
+      "error": "revocation_unconfirmed"
+    },
+    {
+      "body": "{\"sessions_zero\":true,\"prefs_cleared\":true,\"udp_released\":null}",
+      "force_exit": true,
+      "error": "revocation_unconfirmed"
+    }
+  ],
+  "cold_start": [
+    {
+      "prefs": "{}",
+      "allow": true
+    },
+    {
+      "prefs": "{\"RelayServerPort\":0}",
+      "allow": false
+    },
+    {
+      "prefs": "{\"RelayServerPort\":41000}",
+      "allow": false
+    },
+    {
+      "prefs": "{\"RelayServerStaticEndpoints\":[\"192.0.2.10:41000\"]}",
+      "allow": false
+    },
+    {
+      "prefs": "{\"RelayServerPort\":\"bad\"}",
+      "allow": false
+    }
+  ],
+  "samples": [
+    {
+      "a_packets": 10,
+      "a_bytes": 100,
+      "b_packets": 20,
+      "b_bytes": 200,
+      "active_count": null,
+      "directional_deltas": null
+    },
+    {
+      "a_packets": 13,
+      "a_bytes": 150,
+      "b_packets": 22,
+      "b_bytes": 220,
+      "active_count": 1,
+      "directional_deltas": "{\"client_a_to_b_packets_tx_delta\":3,\"client_a_to_b_overlay_bytes_tx_delta\":50,\"client_b_to_a_packets_tx_delta\":2,\"client_b_to_a_overlay_bytes_tx_delta\":20}"
+    },
+    {
+      "a_packets": 13,
+      "a_bytes": 150,
+      "b_packets": 22,
+      "b_bytes": 220,
+      "active_count": 0,
+      "directional_deltas": "{\"client_a_to_b_packets_tx_delta\":0,\"client_a_to_b_overlay_bytes_tx_delta\":0,\"client_b_to_a_packets_tx_delta\":0,\"client_b_to_a_overlay_bytes_tx_delta\":0}"
+    },
+    {
+      "a_packets": 12,
+      "a_bytes": 150,
+      "b_packets": 23,
+      "b_bytes": 230,
+      "active_count": null,
+      "directional_deltas": null
+    }
+  ]
+}

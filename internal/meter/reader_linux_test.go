@@ -304,7 +304,7 @@ func TestV2UnitMeterReaderLargeImageOnlyValidatesMetadataAndSchema(t *testing.T)
 func TestV2UnitMeterReaderRejectsInvalidMetadataAndSchema(t *testing.T) {
 	for _, tc := range []struct{ name, mutation string }{
 		{"missing_metadata", "DELETE FROM snapshot_meta"},
-		{"wrong_version", "UPDATE snapshot_meta SET schema_version = 2"},
+		{"wrong_version", "UPDATE snapshot_meta SET schema_version = 3"},
 		{"missing_required_table", "DROP TABLE usage_daily"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

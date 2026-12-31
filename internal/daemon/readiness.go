@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
-	"github.com/poryatlas/hoopa/internal/deps"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/readiness"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -19,18 +18,6 @@ func (s *Server) routeReadiness(ctx context.Context, view routeViews, consistent
 	e := readiness.Evidence{Source: "live", Pair: "unknown", Listeners: map[string]bool{}}
 	e.Provider, _ = ts["provider_state"].(string)
 	e.Active, _ = ts["outbound_active"].(bool)
-	if len(view.bundle.Manifest.TailscaleOutbounds) > 0 {
-		if lock, err := s.paths.LockConfigReadOnly(ctx); err == nil {
-			cfg, _, err := store.LoadTailscaleConfig(lock.Root())
-			lock.Close()
-			if err == nil {
-				e.Pair = "missing"
-				if deps.UserspaceAvailable(s.paths, cfg) {
-					e.Pair = "present"
-				}
-			}
-		}
-	}
 	if consistent && view.runtime != nil && view.tx == nil && !view.snapshotCorrupt && view.state.CoreHealth == "healthy" {
 		for _, r := range view.routes {
 			if r.Status != "available" || r.Type == "external" {
@@ -44,12 +31,6 @@ func (s *Server) routeReadiness(ctx context.Context, view routeViews, consistent
 			e.Listeners[r.Name] = err == nil && owned
 		}
 		e.Selected = verifiedSelections(view.groups)
-		if e.Active && view.bundle.Manifest.UserspaceSOCKSProxyName() != "" {
-			// A healthy public guard does not prove that the loaded core
-			// uses the current private bridge. The epoch check below also
-			// covers changes to the loaded fingerprint during activation.
-			e.Active = s.gate != nil && !s.needsSOCKSBinding(view.bundle.Manifest)
-		}
 	}
 	// The controller, provider and listener checks run outside runtimeMu.
 	// Discard the combined observations if a publication or selection raced them.
@@ -136,11 +117,7 @@ func (s *Server) publicationReadiness(ctx context.Context, result applyResult) m
 	if view.runtime != nil && view.tx == nil {
 		s.readLiveSelections(ctx, &view, "")
 	}
-	var ts map[string]any
-	if s.gate != nil {
-		ts = s.gate.StatusSummary(ctx)
-	}
-	rows := s.routeReadiness(ctx, view, true, ts)
+	rows := s.routeReadiness(ctx, view, true, nil)
 	after, err := store.ReadRuntimeState(s.state, s.paths.ConfigDir)
 	if err != nil || after.Generation != result.Generation || after.ActiveSnapshotID != result.SnapshotID {
 		return nil

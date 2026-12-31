@@ -2,7 +2,7 @@
 
 [English](CONTRIBUTING.md) · 简体中文 · [返回 README](README.zh-CN.md)
 
-感谢参与 Hoopa 的开发与共建！本文档约定项目的分支策略、提交规范、防误提交护栏与评审标准，确保 `main` 分支始终干净、可复现、不被临时修改或危险操作破坏。
+感谢参与 Hoopa 的开发与共建！本文档约定项目的分支策略、提交规范、防误提交护栏、Go `1.27.4` 双模块隔离规则与四层诚实验证标准，确保 `main` 分支始终干净、可复现、不被临时修改或危险操作破坏。
 
 ---
 
@@ -29,7 +29,7 @@ git config core.hooksPath .githooks
 
 - **`main` 永远保持干净、可构建、可发布**。禁止直接在 `main` 上开发功能、做探索性实验或直接改写提交历史。
 - **按任务拉取短生命周期分支**（并行开发或 AI Agent 协作时优先使用独立 `git worktree`）：
-  - `feat/<topic>` — 新产品功能（如 `feat/v0.1-route-compiler`）
+  - `feat/<topic>` — 新产品功能（如 `feat/v1.0-ring-diagnostics`）
   - `fix/<topic>` — 缺陷修复（如 `fix/env-off-restore`）
   - `docs/<topic>` — 文档更新（如 `docs/prd-roadmap`）
   - `refactor/<topic>` — 不改变行为的内部重构
@@ -40,7 +40,7 @@ git config core.hooksPath .githooks
   - 严禁对 `main` 执行强推（`git push --force`）。
 - **GitHub 远端仓库保护规则建议（`main`）**：
   - 要求合并前必须经过 Pull Request；
-  - 要求 CI 状态检查全部通过（后续接入 `go vet`、`go test -race`、linter 与文档链接检查）；
+  - 要求 CI 状态检查全部通过（`go vet`、`go test -race`、双模块离线检查与文档链接/锚点检查）；
   - 禁止强推与删除 `main` 分支。
 
 ---
@@ -73,12 +73,12 @@ git config core.hooksPath .githooks
 
 ## 四、临时产物与敏感信息红线
 
-Hoopa 涉及代理配置、订阅链接与告警通知，**仓库洁净度同时也是安全底线**：
+Hoopa 涉及代理配置、订阅链接、私有 Tailnet 身份与告警通知，**仓库洁净度同时也是安全底线**：
 
 - **临时验证工具绝不入库**：
   - 一次性探测脚本、环境摸底原型、临时调试文件应放在仓库外（或已忽略的本地暂存目录），**严禁提交到正式分支或混入正式发布**。
 - **严禁提交任何敏感信息与本机隐私**：
-  - 订阅链接、下载的订阅 YAML、节点明细、钉钉/Webhook 令牌（如 `access_token=`、`SEC...`）、`.env`、私钥、SQLite 流量数据库或本机绝对路径，一律禁止暂存与提交。
+  - 订阅链接、下载的订阅 YAML、节点明细、Tailnet 认证密钥、交互式登录 URL、Ring `state/ring/node/` 文件、钉钉/Webhook 令牌（如 `access_token=`、`SEC...`）、`.env`、私钥、SQLite 流量数据库或本机绝对路径，一律禁止暂存与提交。
 - **每次提交前自检**：
   ```sh
   git status --short
@@ -115,35 +115,47 @@ Hoopa 涉及代理配置、订阅链接与告警通知，**仓库洁净度同时
 | `revert` | 回退历史提交 |
 
 ### 推荐 Scope
-`core`、`compiler`、`routes`、`env`、`meter`、`doctor`、`notify`、`guard`、`nvim`、`docs`、`repo`
+`core`、`compiler`、`routes`、`ring`、`deps`、`platform`、`migration`、`env`、`meter`、`doctor`、`notify`、`guard`、`nvim`、`docs`、`repo`
 
 ### 写作约定
-- 标题简明扼要（建议 ≤ 72 字符，**钩子硬上限 ≤ 100 字符**），冒号后接非空具体动作（如 `feat(env): restore prior variables on session off`）。
+- 标题简明扼要（建议 ≤ 72 字符，**钩子硬上限 ≤ 100 字符**），冒号后接非空具体动作（如 `feat(ring): enforce three-way relay revocation before sleep`）。
 - **原子提交**：一个 commit 只做一件逻辑完整的事，避免把格式调整、文档重写与功能实现混在同一个提交里。
 
 ---
 
-## 六、开发、测试与文档规范
+## 六、开发、双模块隔离与四层诚实验证
 
-- **需求边界对齐**：所有功能变更应对齐 [docs/PRD.zh-CN.md](docs/PRD.zh-CN.md) 与 [docs/ROADMAP.zh-CN.md](docs/ROADMAP.zh-CN.md)，避免静默越界（如魔改 Mihomo 内核或悄悄跨出口回退）。
-- **Go 代码基线**（自 `v0.1` 启动）：
-  - 模块路径统一全小写 `github.com/poryatlas/hoopa`，内部领域包收敛于 `internal/`，不建顶层 `pkg/`；
-  - 使用 `gofmt` / `goimports` 保持格式统一；
-  - 提 PR 前本地通过 `go vet ./...` 与 `go test -race ./...`，依赖和命令见 [v0.2 验证指南](specs/002-metering-health-alerts/quickstart.md)。[CI](.github/workflows/ci.yml) 对每个目标为 `main` 的 PR 运行包含 Bash、Zsh 和 Fish 的 Tier 1 测试。专用任务会校验官方 Mihomo `v1.19.36` 的校验和，将其安装到 `/bin/mihomo`，并运行 Tier 1 和 Tier 2 的完整测试。
-  - 默认测试必须离线可复现，涉及外网或真实 Agent 的测试通过显式开关/tag 隔离。
-- **验证证据诚实标注**：
-  - 按 [PR 模板](.github/PULL_REQUEST_TEMPLATE.md)区分离线单元及夹具测试、外网实测和真实 AI Agent 验证，如实说明验证范围。
+- **需求边界对齐**：所有功能变更应对齐 [docs/PRD.zh-CN.md](docs/PRD.zh-CN.md) 与 [docs/ROADMAP.zh-CN.md](docs/ROADMAP.zh-CN.md)，避免静默越界（如魔改 Mihomo 内核、引入 Exit Node 或宿主机 TUN/VPN、在主程序 `hoopa` 中链接 `tailscale.com` 或悄悄跨出口回退）。可选 Neovim 前端位于 `clients/nvim/`，统一命名为 **`hoopa.nvim`**。
+- **Go `1.27.4` 与双模块隔离规范**：
+  - 两个 Go 模块均固定使用 **`go 1.27.4`**。所有 Go 命令均需保持 **`GOWORK=off`**，且**严禁创建 `go.work` 或 `go.work.sum`**（`scripts/offline-gate.sh` 会直接拒绝）。
+  - **根控制面模块（`github.com/poryatlas/hoopa`）**：内部领域包收敛于 `internal/`（不建顶层 `pkg/`），离线 `-mod=vendor` 构建，且在 `go.mod`、`vendor/modules.txt`、测试代码与产出二进制中必须保持**零 `tailscale.com` 与零 `plugins/hoopa-ring` 引用或替换**。
+  - **可选伴生插件模块（`plugins/hoopa-ring/`，`github.com/poryatlas/hoopa/plugins/hoopa-ring`）**：使用 `GOWORK=off`、`-mod=readonly`、`go mod verify` 与独立预热缓存 `RING_GOMODCACHE` 独立构建，以裁剪发布标签（`ts_omit_*`）链接 `tailscale.com@v1.106.8`。
+  - 跨模块共享 IPC 契约与合成金标位于 `contracts/ring/v1/`，需由两个模块共同校验。
+  - 使用 `gofmt` 保持两个模块格式统一（根模块 `gofmt -l cmd internal` 及 `plugins/hoopa-ring` 内部）。
+
+### 四层诚实验证模型
+
+请按 [v1.0 Hoopa Ring 与跨平台验证指南](specs/006-hoopa-ring-cross-platform/quickstart.md)执行，并在 PR（参考 [PR 模板](.github/PULL_REQUEST_TEMPLATE.md)）中分层如实报告验证证据；未执行的层级必须明确标注**未验证**。
+
+| 层级 | 验证范围与权威命令 |
+| --- | --- |
+| **Tier 1 — 离线单元、契约、金标与迁移门禁** | 运行 `RING_GOMODCACHE="$RING_GOMODCACHE" scripts/offline-gate.sh`（校验 Go `1.27.4`、无 `go.work`、根模块零 `tailscale.com`、`gofmt`、`go vet`、分 OS `scripts/check-test-evidence.py --mode tier1 --os linux\|darwin` 根模块 `-race` 测试、插件默认与发布标签 `-race` 测试及四目标 `CGO_ENABLED=0` 交叉编译与 `go version -m` 校验），并运行 `BASELINE_HOOPA=/path/to/pre-006-hoopa scripts/bench-footprint.sh` 核验 SC-001 体积/冷启动/RSS 预算。[CI](.github/workflows/ci.yml) 同时在每次目标为 `main` 的 PR 上执行 Bash/Zsh/Fish 测试与 Markdown 链接/锚点校验。 |
+| **Tier 2 — 隔离本地多进程集成** | 使用真实 `hoopa`、官方未修改 Mihomo `v1.19.36`、发布标签 `hoopa-ring` 及仅回环的 `plugins/hoopa-ring/cmd/hoopa-ring-lab-control`，零公网访问。使用 `scripts/check-test-evidence.py --mode tier2 --os linux\|darwin` 与 `--mode tier2-ring` 核验。 |
+| **Tier 3 — Linux 与 macOS 双平台真机主机验收** | 在每个声称支持的目标硬件上原生运行：**Linux（`amd64`、`arm64`）**在 `netns-lo-only` 隔离命名空间下执行（`scripts/check-test-evidence.py --mode tier3-linux`），**macOS（`arm64`、`amd64`）**在 `loopback-control+socket-audit` 隔离下执行（`scripts/check-test-evidence.py --mode tier3-darwin`）。交叉编译与 Rosetta **绝不**等同于原生验证。 |
+| **Tier 4 — 按需授权的外网与真实 Tailnet 验证** | 经明确授权的手动验证，覆盖真实订阅、真实 Tailnet（含三节点 Peer Relay 与真实 NAT/DERP 行为）、真实钉钉/Webhook 或真实 AI Agent。未在真实环境实际执行，绝不宣称通过 Tier 4。 |
+
 - **文档语言与防漂移约定**：
-  - 顶层门面与治理文档（`README`、`docs/PRD`、`docs/ROADMAP`、`CONTRIBUTING`）采用英文主文档 + `.zh-CN.md` 同步维护，并由 CI 自动校验相对链接与锚点；
-  - 后续新增的内部深度工程设计或 ADR（如 `docs/architecture/`、`docs/adr/`）允许采用单一主语言编写，避免高频迭代期产生双语同步负担与内容漂移。
+  - 顶层门面、运维与治理文档（`README`、`docs/PRD`、`docs/ROADMAP`、`docs/LINUX-SSH`、`docs/RECOVERY`、`docs/RELEASE-NOTES`、`CONTRIBUTING`）采用英文主文档 + `.zh-CN.md` 同步维护，并由 CI 自动校验相对链接与标题锚点；
+  - 内部深度工程规格或 ADR（如 `specs/`、`docs/architecture/`、`docs/adr/`）允许采用单一主语言编写，避免高频迭代期产生双语同步负担与漂移。
 - **安全上报**：
-  - 遵循 [SECURITY.md](SECURITY.md)，严禁在公开 Issue 或 PR 中粘贴真实订阅链接、节点凭据或 Webhook 令牌。
+  - 遵循 [SECURITY.md](SECURITY.md)，严禁在公开 Issue 或 PR 中粘贴真实订阅链接、Tailnet 认证密钥、节点凭据或 Webhook 令牌。
 
-### Linux 发布构建
+### 双平台构建与发布校验
 
-在 Linux amd64 或 arm64 工作树中运行 `scripts/package-linux.sh`。构建需要 Go、Python 3、Git、GNU tar、gzip、coreutils 和 `file`。脚本从 `HEAD` 提取已提交的源码和仓库内的依赖，向 `dist/` 写入两个静态二进制压缩包和 `SHA256SUMS`。第一个可选参数指定输出目录，第二个参数可检查候选标签与 `hoopa --version` 是否一致，检查过程不会创建标签。
-
-推送到 `main`、提交涉及打包的 PR 或手动运行 [Linux binaries 工作流](.github/workflows/linux-binaries.yml) 都可生成预览包。打标签前请确认目标提交的 CI 结果、完成[路线图](docs/ROADMAP.zh-CN.md)中的实网验收并更新 CLI 版本。在已合入 `main` 的提交上推送与版本一致的 `vX.Y.Z` 标签后，工作流会创建附带两个压缩包和校验文件的**发布草稿**。维护者审核草稿与验证记录后再手动发布。
+- **四目标编译与元数据核验（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`）**：`scripts/offline-gate.sh` 使用 `CGO_ENABLED=0` 为全部四个 v1.0 目标交叉构建 `hoopa`（根模块 `-mod=vendor`，通过 `go version -m` 校验零 `tailscale.com` 元数据）与 `hoopa-ring`（插件模块 `-mod=readonly` + 发布裁剪标签，校验包含 `tailscale.com v1.106.8`）。
+- **四目标发布归档（`scripts/package-release.sh`）**：准备 Go `1.27.4`、Python 3、Git、GNU/BSD tar、gzip、coreutils/`shasum` 与 `file`，运行 `RING_GOMODCACHE="$RING_GOMODCACHE" scripts/package-release.sh dist [vX.Y.Z]` 从 `HEAD` 已提交源码打包 `linux/amd64`、`linux/arm64`、`darwin/arm64` 与 `darwin/amd64`。脚本会**先**以 14 个 `ts_omit_*` 发布裁剪标签构建并打包全部四个 `hoopa-ring` 伴生插件（排除测试辅助 `hoopa-ring-lab-control`），再通过 `-ldflags` 将已校验的归档与可执行文件 SHA-256 摘要注入主程序 `hoopa`、核验 `hoopa` 零 `tailscale.com` 依赖，并输出全部 8 个 `.tar.gz` 压缩包与 `SHA256SUMS` 至 `dist/`。[Release binaries 工作流](.github/workflows/linux-binaries.yml) 调用 `scripts/package-release.sh` 在 `main` 推送时产出预览包、在四平台原生 Runner 上完成安装冒烟校验，并在匹配的 `vX.Y.Z` 标签上生成发布草稿。
+- **v0.3 迁移过渡包**：`scripts/package-transition.sh` 用于构建带有 `hoopa gate close --all --seal-migration` 的受控过渡版本，供 v0.3 → v1.0 迁移演练与封存使用；由于 v1.0 已移除 `internal/tailscale/` 并退役 `hoopa gate`，复现该过渡封存二进制时必须在**退役前提交**（`internal/tailscale/` 移除之前）上运行 `scripts/package-transition.sh`。
+- **诚实发布声明**：为任意 OS/架构晋级正式发布标签前，必须在该目标真机上完成 Tier 1–3 验证（未实测目标显式标注为预览/未验证），并将 Tier 4 实网结果单独报告。
 
 ---
 

@@ -520,7 +520,7 @@ func TestUnitSubExplicitFetchPaths(t *testing.T) {
 	mustSub(t, state.WriteJSONAtomic(store.ApplyTxFile, store.ApplyTransaction{TxID: "fixture", AffectedRoutes: []string{"managed"}}))
 	assertUnavailable("managed", "apply_in_progress")
 	mustSub(t, state.RemoveFile(store.ApplyTxFile))
-	identity := route.CoreIdentity{BootID: "fixture", PID: 42, Starttime: 82}
+	identity := route.NativeCoreIdentity(42, "fixture", 82)
 	mustSub(t, state.WriteJSONAtomic("core.json", identity))
 	mustSub(t, state.WriteJSONAtomic(route.SelectorTaintFile, route.SelectorTaint{
 		CoreIdentity: identity, TaintedGroups: []string{"hoopa-route::managed"},

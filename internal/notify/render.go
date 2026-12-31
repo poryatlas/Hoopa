@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,6 +39,14 @@ type RenderEvent struct {
 
 // RenderPayload renders the channel's frozen preset and the supplied event as JSON.
 func RenderPayload(target FrozenTarget, ev RenderEvent) ([]byte, error) {
+	// Every delivery attempt, including a frozen retry or manual replay, passes
+	// this boundary. Never interpolate Ring data into an arbitrary template.
+	if isRingScope(ev.ScopeKind) || RingScope(ev.EventType) != "" {
+		if target.ChannelType != "webhook" && target.ChannelType != "dingtalk" {
+			return nil, notifyValidation("unsupported_channel_type")
+		}
+		return renderRingPayload(ev)
+	}
 	if ev.AffectedRoutes == nil {
 		ev.AffectedRoutes = []string{}
 	}
@@ -176,4 +185,93 @@ func SignDingTalkURL(baseURL, secret string, now time.Time) (signedURL string, t
 	query.Set("sign", sign)
 	u.RawQuery = query.Encode()
 	return u.String(), timestampMS, sign, nil
+}
+
+// RingEvidence contains the only optional observation fields allowed to cross
+// the journal, query and delivery boundaries. Pointers preserve measured zeros.
+type RingEvidence struct {
+	Region         *uint16  `json:"region,omitempty"`
+	PreviousPath   string   `json:"previous_path,omitempty"`
+	Path           string   `json:"path,omitempty"`
+	RTTMillis      *float64 `json:"rtt_ms,omitempty"`
+	DeltaMillis    *float64 `json:"delta_ms,omitempty"`
+	DurationMillis *uint64  `json:"duration_ms,omitempty"`
+	Coverage       string   `json:"coverage,omitempty"`
+}
+
+func ringPath(path string) string {
+	switch path {
+	case "direct", "peer_relay", "derp", "derp_likely", "idle", "unknown":
+		return path
+	}
+	return ""
+}
+
+// Sanitized discards free-form values even under otherwise permitted keys.
+func (e RingEvidence) Sanitized() RingEvidence {
+	e.PreviousPath, e.Path = ringPath(e.PreviousPath), ringPath(e.Path)
+	switch e.Coverage {
+	case "complete", "partial", "unknown":
+	default:
+		e.Coverage = ""
+	}
+	if e.RTTMillis != nil && *e.RTTMillis < 0 {
+		e.RTTMillis = nil
+	}
+	return e
+}
+
+func ringEvidence(raw string) RingEvidence {
+	var evidence RingEvidence
+	if json.Unmarshal([]byte(raw), &evidence) != nil {
+		return RingEvidence{}
+	}
+	return evidence.Sanitized()
+}
+
+const ringAction = "hoopa ring doctor"
+
+var (
+	ringEventID = regexp.MustCompile(`^evt_[0-9a-f]{16}$`)
+	ringAlias   = regexp.MustCompile(`^ring-[0-9a-f]{24}$`)
+)
+
+// ValidRingAlias recognizes workspace-local journal aliases.
+func ValidRingAlias(name string) bool { return ringAlias.MatchString(name) }
+
+func safeRingAlias(name string) string {
+	if ValidRingAlias(name) {
+		return name
+	}
+	return "ring-unknown"
+}
+
+func renderRingPayload(ev RenderEvent) ([]byte, error) {
+	at, err := meter.ParseTimestamp(ev.CreatedAt)
+	if err != nil || !ringEventID.MatchString(ev.EventID) || SeverityRank(ev.Severity) == 0 ||
+		!isRingScope(ev.ScopeKind) || RingScope(ev.EventType) != ev.ScopeKind {
+		return nil, notifyValidation("invalid_ring_event")
+	}
+	switch ev.Transition {
+	case TransitionOpened, TransitionEscalated, TransitionRecovered, TransitionSuperseded, TransitionCompleted:
+	default:
+		return nil, notifyValidation("invalid_ring_transition")
+	}
+	return json.Marshal(struct {
+		Schema     string `json:"schema"`
+		EventID    string `json:"event_id"`
+		OccurredAt string `json:"occurred_at"`
+		Transition string `json:"transition"`
+		Severity   string `json:"severity"`
+		ScopeKind  string `json:"scope_kind"`
+		ScopeAlias string `json:"scope_alias"`
+		Code       string `json:"code"`
+		Action     string `json:"action"`
+		RingEvidence
+	}{
+		Schema: store.SchemaVersion, EventID: ev.EventID, OccurredAt: meter.FormatWireTimestamp(at),
+		Transition: ev.Transition, Severity: ev.Severity, ScopeKind: ev.ScopeKind,
+		ScopeAlias: safeRingAlias(ev.ScopeName), Code: ev.EventType, Action: ringAction,
+		RingEvidence: ringEvidence(string(ev.Context)),
+	})
 }

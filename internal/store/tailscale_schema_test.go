@@ -11,7 +11,7 @@ import (
 )
 
 func TestV4TailscaleStoreManagedFilesRequireOwnerOnlyMode(t *testing.T) {
-	root, err := OpenRoot(filepath.Join(t.TempDir(), "managed"), true)
+	root, err := OpenRoot(filepath.Join(canonicalTempDir(t), "managed"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestV4TailscaleStoreRedactValue(t *testing.T) {
 }
 
 func TestV4TailscaleStoreConfigValidation(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	root, err := OpenRoot(filepath.Join(dir, "config"), true)
 	if err != nil {
 		t.Fatal(err)
@@ -258,7 +258,7 @@ extra_mihomo_outbounds:
 }
 
 func TestV4TailscaleStoreAuthKeyFileHygiene(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	good := filepath.Join(dir, "auth.key")
 	if err := os.WriteFile(good, []byte("tskey-auth-k1234567890-abcdef0123456789\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -324,7 +324,7 @@ func TestV4TailscaleStoreRedaction(t *testing.T) {
 }
 
 func TestV4TailscaleStoreGateStateRoundTrip(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	stateRoot, err := OpenRoot(filepath.Join(dir, "state"), true)
 	if err != nil {
 		t.Fatal(err)

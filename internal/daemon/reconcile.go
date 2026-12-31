@@ -9,14 +9,27 @@ import (
 	"slices"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/ring"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
-	"golang.org/x/sys/unix"
 )
 
 const logSinkStateReadFailed = "log_sink_state_read_failed"
+
+// The daemon must remain available for diagnosis, cleanup and unrelated routes.
+func (s *Server) checkLegacyExposure(ctx context.Context) error {
+	summary, err := (ring.FilesystemInterlock{}).Check(ctx, s.paths)
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return store.ControlError("validation_failed", "Verify legacy Serve cleanup before publishing Ring", map[string]any{"reason": err.Error(), "legacy_exposure": summary, "starts": 0, "reloads": 0})
+}
 
 func (s *Server) startup(ctx context.Context) (string, error) {
 	s.BeginEpochChange()
@@ -109,6 +122,14 @@ func (s *Server) bindConfig(ctx context.Context) (string, error) {
 	s.publishMemory(current)
 	if cfg.Core.Startup == "restore" {
 		s.startupReport = planStartup(current)
+		// The restore manager is installed after startup. Suppress a Ring cold
+		// start here even when its safety store could not be opened.
+		if id := s.startupReport.snapshotID; id != "" {
+			if bundle, err := s.managedBundle(id); err == nil && compiler.HasRingProxy(bundle.YAML) && s.checkLegacyExposure(ctx) != nil {
+				s.startupReport.snapshotID = ""
+				s.startupReport.Reason = "legacy_serve_unverified"
+			}
+		}
 	}
 	return address.String(), nil
 }
@@ -375,6 +396,9 @@ func (s *Server) rollbackOrIsolate(ctx context.Context, tx store.ApplyTransactio
 	}
 	lkg := target.bundle
 	if lkg.Manifest.SnapshotID != "" {
+		if compiler.HasRingProxy(lkg.YAML) && s.checkLegacyExposure(ctx) != nil {
+			return s.isolateOrStop(ctx, tx, work, recovered, "core_stopped", "legacy_serve_unverified", false)
+		}
 		if tx.RetainedRestore {
 			entry := store.SnapshotHistoryEntry{SnapshotID: tx.PreviousLKGID, ProvenanceID: tx.PreviousLKGProvenanceID, UserspaceOutbound: s.current.UserspaceOutbound}
 			lock, err := s.paths.LockConfigContext(ctx, false)
@@ -385,13 +409,6 @@ func (s *Server) rollbackOrIsolate(ctx context.Context, tx store.ApplyTransactio
 			if err != nil {
 				return s.isolateOrStop(ctx, tx, work, recovered, "core_stopped", "restore_references_changed", false)
 			}
-		}
-		if prechecked == nil {
-			release, err := s.fenceAutomaticRestore(ctx, lkg)
-			if err != nil {
-				return s.isolateOrStop(ctx, tx, work, recovered, "core_stopped", "gate_restore_conflict", false)
-			}
-			defer release()
 		}
 		// Automatic rollback and WAL replay bypass beginRollback. A breaker
 		// may also have tripped since the original activation was prepared.
@@ -610,7 +627,7 @@ func (s *Server) adoptCore(ctx context.Context, runtime *core.CoreRuntimeState) 
 	if runtime == nil {
 		return s.passiveUpdate(unavailableState(s.current, "stopped", "core_stopped"))
 	}
-	fd, err := platform.OpenVerifiedPidfd(runtime.ProcessIdentity)
+	fd, err := platform.OpenProcessHandle(runtime.ProcessIdentity)
 	if core.IsStaleProcess(err) {
 		if err := s.clearStoppedCore(nil); err != nil {
 			return err
@@ -620,7 +637,7 @@ func (s *Server) adoptCore(ctx context.Context, runtime *core.CoreRuntimeState) 
 	if err != nil {
 		return err
 	}
-	unix.Close(fd)
+	fd.Close()
 
 	work := &activation{runtime: runtime, executablePath: runtime.ExePath}
 	if err := s.confirmController(ctx, work); err != nil {
@@ -642,6 +659,9 @@ func (s *Server) adoptCore(ctx context.Context, runtime *core.CoreRuntimeState) 
 	bundle, err := s.managedBundle(s.current.ActiveSnapshotID)
 	if err != nil {
 		return s.passiveUpdate(unavailableState(s.current, "degraded", "snapshot_corrupt"))
+	}
+	if compiler.HasRingProxy(bundle.YAML) && s.checkLegacyExposure(ctx) != nil {
+		return s.passiveUpdate(unavailableState(s.current, "degraded", "legacy_serve_unverified"))
 	}
 	return s.adoptRoutes(ctx, work, bundle)
 }
@@ -717,8 +737,8 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 		now := time.Now().UTC()
 		next.VerifiedAt = &now
 	}
-	refreshSOCKS := s.needsSOCKSBinding(bundle.Manifest)
-	if len(divergedUntaintedRoutes) == 0 && !refreshSOCKS {
+	refreshRing := s.needsRingBinding(bundle.Manifest)
+	if len(divergedUntaintedRoutes) == 0 && !refreshRing {
 		if err := s.finishSelections(work, selections, routes, bundle.Manifest.Pools); err != nil {
 			return err
 		}
@@ -727,12 +747,7 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 
 	mode := "metadata_only"
 	replay := divergedUntaintedRoutes
-	if refreshSOCKS {
-		release, err := s.fenceGateBeforeBind(ctx, nil, bundle.Manifest, 0, nil, false)
-		if err != nil {
-			return err
-		}
-		defer release()
+	if refreshRing {
 		mode = "reload"
 		replay = replayableNames(routes, bundle.Manifest.Pools)
 	}
@@ -760,7 +775,7 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 		return s.passiveUpdate(next)
 	}
 	defer s.advanceEpoch()
-	if refreshSOCKS {
+	if refreshRing {
 		err = s.reload(ctx, tx.TxID, work, bundle.Manifest.SnapshotID, bundle.YAML)
 	}
 	if err == nil {

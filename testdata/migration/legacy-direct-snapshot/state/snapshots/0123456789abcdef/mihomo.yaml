@@ -1,0 +1,7 @@
+proxies:
+  - name: hoopa-ts-alternate
+    type: tailscale
+sub-rules:
+  hoopa-subrule::daily:
+    - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+    - DOMAIN-SUFFIX,ts.net,DIRECT

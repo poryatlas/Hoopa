@@ -129,6 +129,31 @@ func maxSeverity(a, b string) string {
 	return a
 }
 
+// Ring observations must be safe before they enter SQLite, even when the
+// caller supplies untyped context or free-form diagnostic text.
+func sanitizeRingObservation(in *ObservationInput) error {
+	if !isRingScope(in.ScopeKind) && RingScope(in.EventType) == "" {
+		return nil
+	}
+	if !isRingScope(in.ScopeKind) || RingScope(in.EventType) != in.ScopeKind {
+		return notifyValidation("invalid_ring_scope")
+	}
+	in.ScopeName = safeRingAlias(in.ScopeName)
+	in.AffectedRoutes = nil
+	in.Summary = in.EventType
+	in.DiagnosticCommand, in.DoctorCommand = ringAction, ringAction
+	in.Context = safeRingContext(in.Context)
+	return nil
+}
+
+func safeRingContext(v any) RingEvidence {
+	raw, err := encodeContextJSON(v)
+	if err != nil {
+		return RingEvidence{}
+	}
+	return ringEvidence(raw)
+}
+
 // RecordObservationTx records a stateful incident observation inside tx.
 //
 // It checks the logical-incident-scoped replay ledger incident_observations(incident_key, source_key)
@@ -138,6 +163,9 @@ func maxSeverity(a, b string) string {
 // inflate occurrence_count, mutate timestamps/severity, or open a phantom occurrence.
 // Call EnqueueDeliveriesTx with the result before committing tx.
 func RecordObservationTx(ctx context.Context, tx *sql.Tx, in ObservationInput) (RecordResult, error) {
+	if err := sanitizeRingObservation(&in); err != nil {
+		return RecordResult{}, err
+	}
 	if in.IncidentKey == "" || in.SourceKey == "" || in.EventType == "" || in.ScopeKind == "" || in.ScopeName == "" {
 		return RecordResult{}, errors.New("incident observation requires incident_key, source_key, event_type, scope_kind, and scope_name")
 	}
@@ -347,6 +375,13 @@ func ResolveIncidentTx(ctx context.Context, tx *sql.Tx, in ResolveInput) (Record
 		return RecordResult{}, fmt.Errorf("select open incident to resolve: %w", err)
 	}
 
+	if isRingScope(scopeKind) {
+		if RingScope(eventType) != scopeKind {
+			return RecordResult{}, notifyValidation("invalid_ring_scope")
+		}
+		scopeName, in.Summary, in.Context = safeRingAlias(scopeName), eventType, safeRingContext(in.Context)
+		in.DiagnosticCommand, in.DoctorCommand = ringAction, ringAction
+	}
 	ts := meter.FormatTimestamp(in.ResolvedAt)
 	ctxJSON, err := encodeContextJSON(in.Context)
 	if err != nil {
@@ -443,6 +478,13 @@ func SupersedeIncidentTx(ctx context.Context, tx *sql.Tx, in SupersedeInput) (Re
 		return RecordResult{}, fmt.Errorf("select open incident to supersede: %w", err)
 	}
 
+	if isRingScope(scopeKind) {
+		if RingScope(eventType) != scopeKind {
+			return RecordResult{}, notifyValidation("invalid_ring_scope")
+		}
+		scopeName, in.Summary, in.Context = safeRingAlias(scopeName), eventType, safeRingContext(in.Context)
+		in.DiagnosticCommand, in.DoctorCommand = ringAction, ringAction
+	}
 	ts := meter.FormatTimestamp(in.ObservedAt)
 	ctxJSON, err := encodeContextJSON(in.Context)
 	if err != nil {
@@ -515,6 +557,9 @@ func SupersedeIncidentTx(ctx context.Context, tx *sql.Tx, in SupersedeInput) (Re
 // automatic_rollback) idempotently by source_key via ON CONFLICT(source_key) DO NOTHING.
 // Call EnqueueDeliveriesTx with the result before committing tx.
 func RecordCompletedEventTx(ctx context.Context, tx *sql.Tx, in ObservationInput) (RecordResult, error) {
+	if err := sanitizeRingObservation(&in); err != nil {
+		return RecordResult{}, err
+	}
 	if in.IncidentKey == "" || in.SourceKey == "" || in.EventType == "" || in.ScopeKind == "" || in.ScopeName == "" {
 		return RecordResult{}, errors.New("completed event requires incident_key, source_key, event_type, scope_kind, and scope_name")
 	}
@@ -671,6 +716,9 @@ func RecordTestEventTx(ctx context.Context, tx *sql.Tx, in TestEventInput) (Reco
 		in.SourceKey = id
 	}
 	scopeKind := in.ScopeKind
+	if isRingScope(scopeKind) {
+		return RecordResult{}, notifyValidation("invalid_ring_scope")
+	}
 	if scopeKind == "" {
 		scopeKind = "core"
 	}

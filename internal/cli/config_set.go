@@ -124,16 +124,8 @@ func setConfig(inv Invocation, args []string) error {
 	if err != nil {
 		return invalid
 	}
-	ts, _, err := store.LoadTailscaleConfig(lock.Root())
-	if err != nil {
-		return invalid
-	}
 	subs, err := declaredSubscriptions(lock.Root(), routes.Routes)
-	if err != nil || route.ValidateRoutesWithTailscale(routes.Routes, cfg, "", subs, ts) != nil {
-		return invalid
-	}
-	pools, err := route.LoadPools(lock)
-	if err != nil || validateTailscaleConfigCrossRefs(inv.Paths, lock.Root(), cfg, routes.Routes, pools.Pools, ts) != nil {
+	if err != nil || route.ValidateRoutes(routes.Routes, cfg, "", subs) != nil {
 		return invalid
 	}
 	changed := create || (removeStartup && existed) || !reflect.DeepEqual(old, cfg)

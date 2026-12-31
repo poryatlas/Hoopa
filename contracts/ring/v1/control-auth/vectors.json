@@ -1,0 +1,225 @@
+{
+  "nowMS": 1700000000000,
+  "policy": {
+    "deadline": {
+      "ttl_ms": 43200000,
+      "not_after_unix_ms": 1700043200000,
+      "issued_at_unix_ms": 1700000000000
+    },
+    "outbound": {
+      "enabled": true,
+      "deadline": null,
+      "policy_mode": "allowlist",
+      "allowed_peers": [
+        "z",
+        "a&b",
+        "z"
+      ],
+      "aliases": {
+        "Host.": "z"
+      }
+    },
+    "inbound": {
+      "enabled": false,
+      "deadline": null,
+      "global_source_filter": {
+        "state": "omitted",
+        "peers": [],
+        "tags": []
+      },
+      "denied_targets": [
+        443,
+        22,
+        443
+      ],
+      "active_leases": []
+    },
+    "relay": {
+      "enabled": false,
+      "deadline": null,
+      "udp_port": null,
+      "static_endpoints": []
+    },
+    "diagnostics": {
+      "passive": true,
+      "explicit": false,
+      "background": false,
+      "deadline": null
+    }
+  },
+  "canonicalPolicy": "{\"deadline\":{\"issued_at_unix_ms\":1700000000000,\"not_after_unix_ms\":1700043200000,\"ttl_ms\":43200000},\"diagnostics\":{\"background\":false,\"deadline\":null,\"explicit\":false,\"passive\":true},\"inbound\":{\"active_leases\":[],\"deadline\":null,\"denied_targets\":[22,443],\"enabled\":false,\"global_source_filter\":{\"peers\":[],\"state\":\"omitted\",\"tags\":[]}},\"outbound\":{\"aliases\":{\"host\":\"z\"},\"allowed_peers\":[\"a&b\",\"z\"],\"deadline\":null,\"enabled\":true,\"policy_mode\":\"allowlist\"},\"relay\":{\"deadline\":null,\"enabled\":false,\"static_endpoints\":[],\"udp_port\":null}}",
+  "exchanges": [
+    {
+      "method": "POST",
+      "path": "/v1/policy/revoke",
+      "body": "{\"auth_generation\":9007199254740993,\"policy_hash\":\"lKPpGXZsdRXrXzvUXakdEu-PFFeGrNTSXdQI0ZxLlZg\",\"keep\":{\"outbound\":false,\"inbound\":false,\"relay\":false},\"remove_peers\":[],\"remove_lease_ids\":[],\"terminate\":false}",
+      "headers": {
+        "Ring-Instance-ID": "AAECAwQFBgcICQoLDA0ODw",
+        "Ring-Auth-Generation": "9007199254740993",
+        "Ring-Request-ID": "cHFyc3R1dnd4eXp7fH1-fw",
+        "Ring-Seq": "4294967301",
+        "Ring-Policy-Hash": "lKPpGXZsdRXrXzvUXakdEu-PFFeGrNTSXdQI0ZxLlZg",
+        "Ring-Nonce": "gIGCg4SFhoeIiYqLjI2Ojw",
+        "Ring-Issued-At": "1700000000000",
+        "Ring-First-Issued-At": "1700000000000",
+        "Ring-MAC": "byk2VPNykca1hezrmkZzBv3aPJI9h5bEQiIF9KLyCxQ"
+      },
+      "requestHex": "0000001c686f6f70612d72696e672f312f636f6e74726f6c2f7265717565737400000004504f5354000000112f76312f706f6c6963792f7265766f6b6500000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010707172737475767778797a7b7c7d7e7f0000000800000001000000050000002094a3e919766c7515eb5f3bd45da91d12ef8f145786acd4d25dd408d19c4b959800000010808182838485868788898a8b8c8d8e8f000000080000018bcfe56800000000080000018bcfe5680000000020dc4ba700d13b195df2624cc24dc1c6caead9967de9361f8a8bd910a8b2dcd21f",
+      "status": 409,
+      "reply": "{\"protocol\":1,\"request_id\":\"cHFyc3R1dnd4eXp7fH1-fw\",\"instance_id\":\"AAECAwQFBgcICQoLDA0ODw\",\"auth_generation\":9007199254740993,\"ok\":false,\"error\":{\"code\":\"generation_mismatch\",\"retryable\":false,\"message\":\"generation_mismatch\"}}",
+      "responseHeaders": {
+        "Ring-Instance-ID": "AAECAwQFBgcICQoLDA0ODw",
+        "Ring-Auth-Generation": "9007199254740993",
+        "Ring-Request-ID": "cHFyc3R1dnd4eXp7fH1-fw",
+        "Ring-Resp-Seq": "4294967316",
+        "Ring-Echo-Seq": "4294967301",
+        "Ring-Echo-Nonce": "gIGCg4SFhoeIiYqLjI2Ojw",
+        "Ring-Server-MAC": "ZhPscz6MjbNg6BrcpBX7jWNTZ1H_OXAxTbzhRcrvYr8"
+      },
+      "responseHex": "0000001d686f6f70612d72696e672f312f636f6e74726f6c2f726573706f6e7365000000040000019900000004504f5354000000112f76312f706f6c6963792f7265766f6b6500000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010707172737475767778797a7b7c7d7e7f00000008000000010000001400000008000000010000000500000010808182838485868788898a8b8c8d8e8f00000020a7c405d8e4265a39fd254f4b2e3c6420dfe9ce4d1e479e725a3200ca771e7b09"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/watch?after_seq=42&watch_instance_id=AAECAwQFBgcICQoLDA0ODw",
+      "body": "",
+      "headers": {
+        "Ring-Instance-ID": "AAECAwQFBgcICQoLDA0ODw",
+        "Ring-Auth-Generation": "9007199254740993",
+        "Ring-Request-ID": "kJGSk5SVlpeYmZqbnJ2enw",
+        "Ring-Seq": "4294967302",
+        "Ring-Policy-Hash": "",
+        "Ring-Nonce": "oKGio6SlpqeoqaqrrK2urw",
+        "Ring-Issued-At": "1700000000000",
+        "Ring-First-Issued-At": "1700000000000",
+        "Ring-MAC": "XxirfHnTmPZ8-nScCPFF1QT-ol8OQ84jQtqalJ_OpL8"
+      },
+      "requestHex": "0000001c686f6f70612d72696e672f312f636f6e74726f6c2f72657175657374000000034745540000003f2f76312f77617463683f61667465725f7365713d34322677617463685f696e7374616e63655f69643d41414543417751464267634943516f4c4441304f447700000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010909192939495969798999a9b9c9d9e9f0000000800000001000000060000000000000010a0a1a2a3a4a5a6a7a8a9aaabacadaeaf000000080000018bcfe56800000000080000018bcfe5680000000020e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "status": 200,
+      "reply": "",
+      "responseHeaders": {
+        "Ring-Instance-ID": "AAECAwQFBgcICQoLDA0ODw",
+        "Ring-Auth-Generation": "9007199254740993",
+        "Ring-Request-ID": "kJGSk5SVlpeYmZqbnJ2enw",
+        "Ring-Resp-Seq": "4294967317",
+        "Ring-Echo-Seq": "4294967302",
+        "Ring-Echo-Nonce": "oKGio6SlpqeoqaqrrK2urw",
+        "Ring-Server-MAC": "YXsSA4zqcG17W_QlQXBJHrpo_NzRfC53PqaJ9plepLE"
+      },
+      "responseHex": "0000001d686f6f70612d72696e672f312f636f6e74726f6c2f726573706f6e736500000004000000c8000000034745540000003f2f76312f77617463683f61667465725f7365713d34322677617463685f696e7374616e63655f69643d41414543417751464267634943516f4c4441304f447700000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010909192939495969798999a9b9c9d9e9f00000008000000010000001500000008000000010000000600000010a0a1a2a3a4a5a6a7a8a9aaabacadaeaf00000020e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "requestReject": [
+    "body",
+    "path",
+    "query",
+    "direction",
+    "duplicate",
+    "old_seq",
+    "replayed_seq",
+    "replayed_nonce"
+  ],
+  "responseReject": [
+    "body",
+    "path",
+    "query",
+    "status",
+    "direction",
+    "duplicate",
+    "old_seq",
+    "replayed_seq",
+    "echo_seq",
+    "echo_nonce",
+    "missing_mac"
+  ],
+  "attempts": [
+    {
+      "name": "future_limit",
+      "elapsedMS": 0,
+      "issuedMS": 2000,
+      "firstMS": 2000,
+      "error": "",
+      "requestID": "AQEBAQEBAQEBAQEBAQEBAQ",
+      "nonce": "FRUVFRUVFRUVFRUVFRUVFQ",
+      "bodySuffix": "",
+      "mac": "DXktASGP3uNbo83WUvwcSIMW5Bk35vsvC4Xba35oi7Q"
+    },
+    {
+      "name": "future_skew",
+      "elapsedMS": 0,
+      "issuedMS": 2001,
+      "firstMS": 2001,
+      "error": "request_expired",
+      "requestID": "AgICAgICAgICAgICAgICAg",
+      "nonce": "FhYWFhYWFhYWFhYWFhYWFg",
+      "bodySuffix": "",
+      "mac": "5r2CnzUf5nwtoizWuuz6JkAjhkCnTyj6J_zeBZ640T4"
+    },
+    {
+      "name": "last_valid",
+      "elapsedMS": 9999,
+      "issuedMS": 0,
+      "firstMS": 0,
+      "error": "",
+      "requestID": "AwMDAwMDAwMDAwMDAwMDAw",
+      "nonce": "FxcXFxcXFxcXFxcXFxcXFw",
+      "bodySuffix": "",
+      "mac": "MfE7xdPASPk41SUKFIv26T3jr0PM8EavQnIwzevDc_w"
+    },
+    {
+      "name": "stale",
+      "elapsedMS": 10000,
+      "issuedMS": 0,
+      "firstMS": 0,
+      "error": "request_expired",
+      "requestID": "BAQEBAQEBAQEBAQEBAQEBA",
+      "nonce": "GBgYGBgYGBgYGBgYGBgYGA",
+      "bodySuffix": "",
+      "mac": "HsJT2DzGCl_LaiCWpluId0YRIh8FuOdGYF8gHyPGnzU"
+    },
+    {
+      "name": "first_after_attempt",
+      "elapsedMS": 0,
+      "issuedMS": 0,
+      "firstMS": 1,
+      "error": "request_expired",
+      "requestID": "BQUFBQUFBQUFBQUFBQUFBQ",
+      "nonce": "GRkZGRkZGRkZGRkZGRkZGQ",
+      "bodySuffix": "",
+      "mac": "f6hro0dxIlJTfc5LXUpgyKhMY46Xr_NqrjN_PbAsXAM"
+    },
+    {
+      "name": "retry",
+      "elapsedMS": 59999,
+      "issuedMS": 59999,
+      "firstMS": 0,
+      "error": "",
+      "requestID": "cHFyc3R1dnd4eXp7fH1-fw",
+      "nonce": "GhoaGhoaGhoaGhoaGhoaGg",
+      "bodySuffix": "",
+      "mac": "qqF_cEbA9qxZRmpgY7RkNLuxsG-huYVblbEJuvjeFc8"
+    },
+    {
+      "name": "first_cutoff",
+      "elapsedMS": 60000,
+      "issuedMS": 60000,
+      "firstMS": 0,
+      "error": "request_expired",
+      "requestID": "cHFyc3R1dnd4eXp7fH1-fw",
+      "nonce": "GxsbGxsbGxsbGxsbGxsbGw",
+      "bodySuffix": "",
+      "mac": "wnOVnJ59PcT_w35090RnXUO2h_FGZ4Uzl0d2PoqI2Fs"
+    },
+    {
+      "name": "id_collision",
+      "elapsedMS": 1000,
+      "issuedMS": 1000,
+      "firstMS": 0,
+      "error": "request_id_conflict",
+      "requestID": "cHFyc3R1dnd4eXp7fH1-fw",
+      "nonce": "HBwcHBwcHBwcHBwcHBwcHA",
+      "bodySuffix": " ",
+      "mac": "A4dHFSDywwgzAITyJGdQLVcIPIizE8HXlG-suInT5tk"
+    }
+  ],
+  "nonceCapacity": 8192
+}

@@ -10,13 +10,12 @@ import (
 	"os"
 	"os/exec"
 	"path"
-	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/platform"
-	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/sys/unix"
@@ -29,16 +28,14 @@ type LaunchResult struct {
 	Started             bool
 	ControllerConfirmed bool
 	Version             string
+	// Darwin foreground supervision retains a verified signaling handle until
+	// exit. Exit delivers the direct child's status once, including signals.
+	Child *platform.ProcessHandle
+	Exit  <-chan error
 }
 
 // CheckLaunchPaths is the read-only preflight for managed log and home paths.
 func CheckLaunchPaths(state *store.Root) error {
-	return CheckLaunchPathsForManifest(state, store.RuntimeSnapshot{})
-}
-
-// CheckLaunchPathsForManifest also checks the egress directories the snapshot
-// will use. The launch verifies its descriptors again before using them.
-func CheckLaunchPathsForManifest(state *store.Root, manifest store.RuntimeSnapshot) error {
 	logFD, err := state.OpenDirFD(logDir)
 	if err == nil {
 		var st unix.Stat_t
@@ -46,7 +43,7 @@ func CheckLaunchPathsForManifest(state *store.Root, manifest store.RuntimeSnapsh
 			logFD.Close()
 			return statErr
 		}
-		if st.Mode&0o777 != uint32(store.PrivateDirMode) {
+		if uint32(st.Mode)&0o777 != uint32(store.PrivateDirMode) {
 			logFD.Close()
 			return validationFailed("managed log directory must be writable mode 0700")
 		}
@@ -70,81 +67,7 @@ func CheckLaunchPathsForManifest(state *store.Root, manifest store.RuntimeSnapsh
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return checkTailscaleEgressPaths(state, manifest.TailscaleOutbounds)
-}
-
-func checkTailscaleEgressPaths(state *store.Root, outbounds []store.SnapshotTailscaleOutbound) error {
-	if !slices.ContainsFunc(outbounds, func(ob store.SnapshotTailscaleOutbound) bool {
-		return ob.Kind == "mihomo-native"
-	}) {
-		return nil
-	}
-	egressFD, err := state.OpenDirFD("tailscale/egress")
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	egressDir, err := store.RootFromDirFD(egressFD)
-	if err != nil {
-		return err
-	}
-	defer egressDir.Close()
-	for _, ob := range outbounds {
-		if ob.Kind != "mihomo-native" {
-			continue
-		}
-		if err := store.ValidateTailscaleOutboundName(ob.Name); err != nil {
-			return err
-		}
-		subFD, err := egressDir.OpenDirFD(ob.Name)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		subFD.Close()
-	}
 	return nil
-}
-
-func prepareTailscaleEgressDirs(state *store.Root, manifest store.RuntimeSnapshot) (string, error) {
-	var native []store.SnapshotTailscaleOutbound
-	for _, ob := range manifest.TailscaleOutbounds {
-		if ob.Kind == "mihomo-native" {
-			native = append(native, ob)
-		}
-	}
-	if len(native) == 0 {
-		return "", nil
-	}
-	egressRoot, err := state.MkdirAll(path.Join("tailscale", "egress"))
-	if err != nil {
-		return "", err
-	}
-	defer egressRoot.Close()
-	if err := egressRoot.SetDirMode(store.PrivateDirMode); err != nil {
-		return "", err
-	}
-	egressPath := filepath.Join(state.Path(), "tailscale", "egress")
-	for _, ob := range native {
-		wantDir := filepath.Join(egressPath, ob.Name)
-		if ob.StateDir != wantDir {
-			return "", validationFailed("unexpected state-dir for Tailscale outbound " + ob.Name)
-		}
-		sub, err := egressRoot.MkdirAll(ob.Name)
-		if err != nil {
-			return "", err
-		}
-		if err := sub.SetDirMode(store.PrivateDirMode); err != nil {
-			sub.Close()
-			return "", err
-		}
-		sub.Close()
-	}
-	return egressPath, nil
 }
 
 func checkHomeEntries(home *store.Root) ([]string, error) {
@@ -300,15 +223,14 @@ func stageHome(state *store.Root, bundle store.SnapshotBundle) (err error) {
 
 // Start uses the caller's validated executable FD. The daemon must hold its
 // runtime mutex, publish the WAL, and verify any prior process has stopped.
-func Start(ctx context.Context, state *store.Root, runID string, bin *os.File, bundle store.SnapshotBundle, secret string, verify PeerVerifyFunc, endpoint *store.UserspaceSOCKSEndpoint) (LaunchResult, error) {
+func Start(ctx context.Context, state *store.Root, runID string, bin *os.File, bundle store.SnapshotBundle, secret string, verify PeerVerifyFunc) (LaunchResult, error) {
 	if err := ctx.Err(); err != nil {
 		return LaunchResult{}, err
 	}
-	if err := stageHome(state, bundle); err != nil {
+	if err := nativeLaunchCheck(); err != nil {
 		return LaunchResult{}, err
 	}
-	safePaths, err := prepareTailscaleEgressDirs(state, bundle.Manifest)
-	if err != nil {
+	if err := stageHome(state, bundle); err != nil {
 		return LaunchResult{}, err
 	}
 	home, err := state.OpenPinnedSubdirFD(HomeDir)
@@ -340,17 +262,9 @@ func Start(ctx context.Context, state *store.Root, runID string, bin *os.File, b
 	if store.SHA256Hex(yamlBytes) != bundle.Manifest.MihomoConfigSHA256 {
 		return LaunchResult{}, store.ErrSnapshotCorrupt
 	}
-	injected, authKeys, err := InjectTailscaleAuthKeys(yamlBytes, bundle.Manifest.TailscaleOutbounds)
-	if err != nil {
-		return LaunchResult{}, err
-	}
-	injected, err = BindUserspaceSOCKS(injected, bundle.Manifest, endpoint)
-	if err != nil {
-		return LaunchResult{}, err
-	}
 	launchConfigFD := cfg
-	if len(authKeys) > 0 || bundle.Manifest.UserspaceSOCKSProxyName() != "" {
-		launchConfigFD, err = openAnonymousMihomoConfig(injected)
+	if runtime.GOOS == "darwin" {
+		launchConfigFD, err = openAnonymousMihomoConfig(state, yamlBytes)
 		if err != nil {
 			return LaunchResult{}, err
 		}
@@ -362,15 +276,15 @@ func Start(ctx context.Context, state *store.Root, runID string, bin *os.File, b
 	if err != nil {
 		return LaunchResult{}, err
 	}
-	log, err := startLogSink(ctx, state, runID, bundle.Manifest.SnapshotID, append(sensitive, authKeys...))
+	log, err := startLogSink(ctx, state, runID, bundle.Manifest.SnapshotID, sensitive)
 	if err != nil {
 		return LaunchResult{}, err
 	}
 	defer log.Close()
-	return startCore(ctx, state, bin, home, launchConfigFD, log, bundle.Manifest, secret, safePaths, verify)
+	return startCore(ctx, state, bin, home, launchConfigFD, log, bundle.Manifest, secret, verify)
 }
 
-func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.File, manifest store.RuntimeSnapshot, secret, safePaths string, verify PeerVerifyFunc) (LaunchResult, error) {
+func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.File, manifest store.RuntimeSnapshot, secret string, verify PeerVerifyFunc) (LaunchResult, error) {
 	var result LaunchResult
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -395,20 +309,20 @@ func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.F
 	}
 	defer errR.Close()
 	defer errW.Close()
-	launchArgs := []string{"_core-launch", "--live"}
-	if safePaths != "" {
-		launchArgs = append(launchArgs, "--safe-paths="+safePaths)
-	}
-	cmd := exec.Command("/proc/self/exe", launchArgs...)
+	cmd := exec.Command(selfExecutable, "_core-launch", "--live")
 	cmd.Env = BuildMihomoChildEnv(launchHome)
 	cmd.ExtraFiles = []*os.File{home, cfg, bin, goR, errW}
 	cmd.Stdout, cmd.Stderr = log, log
-	pidfd := -1
-	_, err = startDetached(cmd, &pidfd)
+	handle, _, err := startDetached(cmd)
 	if err != nil {
 		return result, err
 	}
-	defer unix.Close(pidfd)
+	defer handle.Close()
+	if runtime.GOOS == "darwin" {
+		exit := make(chan error, 1)
+		result.Exit = exit
+		defer func() { go reapCoreChild(cmd, result.Child, exit) }()
+	}
 	goR.Close()
 	errW.Close()
 	log.Close() // The child now owns the only write side of the log pipe.
@@ -418,7 +332,7 @@ func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.F
 	if err != nil {
 		return result, err
 	}
-	if exited, err := platform.PidfdExited(pidfd); exited || err != nil {
+	if exited, err := handle.Exited(); exited || err != nil {
 		return result, errors.Join(errors.New("Mihomo launcher exited before publication"), err)
 	}
 	digests := maps.Clone(manifest.GeoDataDigests)
@@ -429,18 +343,11 @@ func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.F
 	if len(manifest.RuleSetDigests) > 0 {
 		rsDigests = maps.Clone(manifest.RuleSetDigests)
 	}
-	var tsDigests map[string]string
-	if len(manifest.TailscaleOutbounds) > 0 {
-		tsDigests = MihomoNativeTailscaleDigests(manifest.TailscaleOutbounds)
-	}
 	record := &CoreRuntimeState{
-		ProcessIdentity: platform.ProcessIdentity{
-			CoreIdentity: route.CoreIdentity{BootID: bootID, PID: pid, Starttime: start},
-			UID:          os.Geteuid(), ExeDev: uint64(binary.Dev), ExeIno: binary.Ino,
-		},
-		ExePath: bin.Name(), ControllerListen: manifest.ControllerListen,
+		ProcessIdentity: platform.NativeProcessIdentity(pid, os.Geteuid(), bootID, start, uint64(binary.Dev), binary.Ino),
+		ExePath:         bin.Name(), ControllerListen: manifest.ControllerListen,
 		LoadedGeoDataDigests: digests, LoadedRuleSetDigests: rsDigests,
-		LoadedTailscaleOutbounds: tsDigests, StartedAt: time.Now().UTC(),
+		StartedAt: time.Now().UTC(),
 	}
 	if err := state.WriteJSONAtomic(RuntimeFile, record); err != nil {
 		return result, err
@@ -465,13 +372,35 @@ func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.F
 	if err == nil {
 		result.Started = true
 	}
-	if err := waitExecutable(identityCtx, pidfd, record.ProcessIdentity); err != nil {
+	if err := waitExecutable(identityCtx, handle, record.ProcessIdentity); err != nil {
 		return result, err
+	}
+	if runtime.GOOS == "darwin" {
+		// A path or a kqueue alone is insufficient after the helper execs.
+		child, err := platform.OpenChildProcessHandle(cmd.Process, record.ProcessIdentity)
+		if err != nil {
+			return result, err
+		}
+		result.Child = child
 	}
 	result.Started = true
 	result.Version, err = WaitController(ctx, *record, secret, verify)
 	result.ControllerConfirmed = err == nil
 	return result, err
+}
+
+// On Darwin keep the child unreaped while the handle can signal it. Closing
+// the handle serializes with in-flight signals before Wait releases the PID.
+func reapCoreChild(cmd *exec.Cmd, child *platform.ProcessHandle, exit chan<- error) {
+	if child == nil {
+		// Failed publication or unverified exec. This is still our direct child.
+		_ = cmd.Process.Kill()
+	} else {
+		_ = child.Wait(context.Background())
+		_ = child.Close()
+	}
+	exit <- cmd.Wait()
+	close(exit)
 }
 
 func logSensitiveValues(config []byte, secret string) ([]string, error) {

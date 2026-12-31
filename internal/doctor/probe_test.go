@@ -166,13 +166,15 @@ func TestV3DoctorProbe(t *testing.T) {
 				child.Wait()
 			}
 		}()
+		// Release the parent's references so the child is the sole owner of the
+		// listening socket (Darwin rejects shared fileglobs as ambiguous).
+		fd.Close()
+		l.Close()
 		id := probeIdentity(t, child.Process.Pid)
 		if owned, err := platform.VerifyTCPListener(id, addr.AddrPort()); err != nil || !owned {
 			t.Fatalf("fixture ownership: %t %v", owned, err)
 		}
 		b := Binding{Resolved: route.ResolvedRoute{Route: "work", Type: route.Pinned, ProxyURL: "http://" + addr.String()}, Core: id}
-		fd.Close()
-		l.Close()
 		child.Process.Kill()
 		child.Wait()
 		replacement, err := net.ListenTCP("tcp4", addr)
@@ -221,5 +223,5 @@ func probeIdentity(t *testing.T, pid int) platform.ProcessIdentity {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return platform.ProcessIdentity{CoreIdentity: route.CoreIdentity{BootID: boot, PID: pid, Starttime: start}, UID: os.Geteuid(), ExeDev: dev, ExeIno: ino}
+	return platform.NativeProcessIdentity(pid, os.Geteuid(), boot, start, dev, ino)
 }

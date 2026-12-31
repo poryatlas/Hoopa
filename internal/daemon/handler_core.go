@@ -14,9 +14,7 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/store"
-	"github.com/poryatlas/hoopa/internal/tailscale"
 	"go.yaml.in/yaml/v3"
-	"golang.org/x/sys/unix"
 )
 
 type coreIdentityView struct {
@@ -30,7 +28,8 @@ type coreIdentityView struct {
 func (work *activation) identityView(health string) coreIdentityView {
 	result := coreIdentityView{State: health}
 	if runtime := work.runtime; runtime != nil {
-		result.PID, result.Starttime = &runtime.PID, &runtime.Starttime
+		start := runtime.StartToken()
+		result.PID, result.Starttime = &runtime.PID, &start
 		result.ControllerListen = nullable(runtime.ControllerListen)
 		result.Version = nullable(store.Redact(work.version))
 	}
@@ -110,7 +109,6 @@ type coreStartResult struct {
 	Core              coreIdentityView       `json:"core"`
 	VerifiedListeners []verifiedListener     `json:"verified_listeners"`
 	FallbackNotices   []store.FallbackNotice `json:"fallback_notices"`
-	gatePublication   *tailscale.ApplyPublication
 }
 
 func lifecycleResult(action string, result applyResult) coreStartResult {
@@ -118,7 +116,6 @@ func lifecycleResult(action string, result applyResult) coreStartResult {
 		Action: action, Starts: result.Starts, Reloads: result.Reloads, Generation: result.Generation,
 		SnapshotID: result.SnapshotID, Core: result.core,
 		VerifiedListeners: result.VerifiedListeners, FallbackNotices: result.FallbackNotices,
-		gatePublication: result.gatePublication,
 	}
 }
 
@@ -345,7 +342,7 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 	}
 	defer lock.Close()
 	if work.runtime != nil {
-		fd, err := core.OpenManagedPidfd(ctx, *work.runtime)
+		fd, err := core.OpenManagedProcess(ctx, *work.runtime)
 		switch {
 		case core.IsStaleProcess(err):
 			work.runtime, work.controllerConfirmed = nil, false
@@ -354,7 +351,7 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 		case err != nil:
 			return zero, err
 		default:
-			unix.Close(fd)
+			fd.Close()
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -367,11 +364,6 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 		}
 	}
 	if target.restore != nil {
-		if s.gate != nil {
-			if err := s.gate.CheckRestoreLeases(bundle.Manifest); err != nil {
-				return zero, err
-			}
-		}
 		if err := s.checkRestoreReferences(lock, bundle, *target.restore, &target); err != nil {
 			return zero, err
 		}
@@ -416,11 +408,6 @@ func (s *Server) beginCoreTransaction(ctx context.Context, operation, mode strin
 
 func (s *Server) activateManagedCore(ctx context.Context, operation, mode string, work *activation, target rollbackTarget, retained bool, previous *string) (any, error) {
 	bundle := target.bundle
-	release, err := s.fenceCoreBind(ctx, bundle.Manifest, target.restore != nil)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
 	stage := previous != nil && bundle.Manifest.SnapshotID != *previous
 	tx, err := s.beginCoreTransaction(ctx, operation, mode, work, target, stage)
 	if err != nil {
@@ -467,14 +454,7 @@ func (s *Server) activateManagedCore(ctx context.Context, operation, mode string
 		result, err = s.rollbackOrIsolate(settlement, tx, false, work, err, retained, nil)
 	} else {
 		next := healthyState(s.current, bundle.Manifest, tx.CandidateProvenanceID)
-		if target.restore != nil {
-			next.UserspaceOutbound = target.restore.UserspaceOutbound
-		}
-		priorOutbound := s.current.UserspaceOutbound
 		result, err = s.finishTransaction(tx, next, work, "applied", false, nil)
-		if err == nil && target.restore != nil && s.gate != nil {
-			s.gate.RebindRestoredOutbound(priorOutbound)
-		}
 	}
 	if err != nil {
 		return nil, err

@@ -24,7 +24,6 @@ import (
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"github.com/poryatlas/hoopa/internal/sub"
-	"golang.org/x/sys/unix"
 )
 
 type us3V2Fixture struct {
@@ -502,7 +501,7 @@ func TestV2US3HealthAndOutageMihomoRefreshInventoryAndOffline(t *testing.T) {
 	path := filepath.Join(f.paths.StateDir, meter.TelemetryRODBFile)
 	obstruction, err := os.MkdirTemp(f.paths.StateDir, "blocked-snapshot-")
 	us1Must(t, err)
-	us1Must(t, unix.Renameat2(unix.AT_FDCWD, obstruction, unix.AT_FDCWD, path, unix.RENAME_EXCHANGE))
+	us1Must(t, exchangeTestPaths(obstruction, path))
 	count := f.requests.Load()
 	stale := us3V2DecodeCheck(t, f.cliJSON(0, "health", "check", "--sub", "primary"))
 	us3V2Refreshed(t, stale, "primary", "ok", "")
@@ -511,7 +510,7 @@ func TestV2US3HealthAndOutageMihomoRefreshInventoryAndOffline(t *testing.T) {
 		!after.LastValidAt.After(*before.LastValidAt) || f.requests.Load() != count+1 {
 		t.Fatalf("publication failure hid the committed successful refresh: before=%+v after=%+v reply=%+v", before, after, stale)
 	}
-	us1Must(t, unix.Renameat2(unix.AT_FDCWD, obstruction, unix.AT_FDCWD, path, unix.RENAME_EXCHANGE))
+	us1Must(t, exchangeTestPaths(obstruction, path))
 	us1Must(t, os.Remove(obstruction))
 	// Health GET wakes the publisher while the last committed snapshot is
 	// dirty. Recovery must publish the refresh without a second fetch.
@@ -546,17 +545,7 @@ func us3V2AssertOfflineReadOnly(t *testing.T, f *us3V2Fixture, live meter.Health
 	t.Helper()
 	us1Must(t, os.Chmod(f.paths.StateDir, 0500))
 	defer func() { us1Must(t, os.Chmod(f.paths.StateDir, 0700)) }()
-	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
-	us1Must(t, err)
-	defer unix.Close(fd)
-	const writes = unix.IN_MODIFY | unix.IN_ATTRIB | unix.IN_CLOSE_WRITE | unix.IN_CREATE | unix.IN_DELETE |
-		unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF
-	us1Must(t, filepath.WalkDir(f.home, func(path string, entry os.DirEntry, err error) error {
-		if err == nil && entry.IsDir() {
-			_, err = unix.InotifyAddWatch(fd, path, writes)
-		}
-		return err
-	}))
+	assertNoMutations := watchHomeNoMutations(t, f.home)
 
 	var offline meter.HealthResponse
 	us1Must(t, json.Unmarshal(f.cliJSON(0, "health", "status", "--offline").Data, &offline))
@@ -564,11 +553,7 @@ func us3V2AssertOfflineReadOnly(t *testing.T, f *us3V2Fixture, live meter.Health
 	if rejected.Error == nil || rejected.Error.ExitCode != 2 {
 		t.Fatalf("offline health check did not return a usage error: %+v", rejected)
 	}
-	var events [4096]byte
-	n, err := unix.Read(fd, events[:])
-	if !errors.Is(err, unix.EAGAIN) {
-		t.Fatalf("offline health commands mutated the home: read %d bytes, err=%v, events=%x", n, err, events[:max(n, 0)])
-	}
+	assertNoMutations("offline health commands mutated the home")
 	if offline.Source != "offline_snapshot" || offline.DaemonState != "unknown" ||
 		live.CommitSeq == nil || offline.CommitSeq == nil || *offline.CommitSeq < *live.CommitSeq {
 		t.Fatalf("offline health metadata fell behind live: offline=%+v live=%+v", offline, live)

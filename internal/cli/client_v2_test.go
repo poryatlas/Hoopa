@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -34,17 +35,21 @@ func liveTestDiscovery(t *testing.T, paths store.Paths, listen string) store.Dae
 	if err != nil {
 		t.Fatal(err)
 	}
+	id := platform.NativeProcessIdentity(pid, os.Geteuid(), bootID, start, dev, ino)
 	return store.DaemonDiscovery{
 		SchemaVersion: store.SchemaVersion,
 		APIVersion:    "v1",
 		StateDir:      paths.StateDir,
 		ConfigDir:     paths.ConfigDir,
-		BootID:        bootID,
-		UID:           os.Geteuid(),
-		PID:           pid,
-		Starttime:     start,
-		ExeDev:        dev,
-		ExeIno:        ino,
+		Platform:      id.Platform,
+		BootSession:   id.BootSession,
+		StartTime:     id.StartTime,
+		BootID:        id.BootID,
+		UID:           id.UID,
+		PID:           id.PID,
+		Starttime:     id.Starttime,
+		ExeDev:        id.ExeDev,
+		ExeIno:        id.ExeIno,
 		Listen:        listen,
 		Token:         strings.Repeat("a", 64),
 		StartedAt:     time.Now().UTC(),
@@ -284,7 +289,13 @@ func TestV2UnitCLIDiscoveryProcessIdentity(t *testing.T) {
 		change func(*store.DaemonDiscovery)
 		want   error
 	}{
-		{"reused_pid", func(d *store.DaemonDiscovery) { d.Starttime++ }, ErrDaemonAbsentOrDead},
+		{"reused_pid", func(d *store.DaemonDiscovery) {
+			if runtime.GOOS == "darwin" {
+				d.StartTime++
+			} else {
+				d.Starttime++
+			}
+		}, ErrDaemonAbsentOrDead},
 		{"live_executable_mismatch", func(d *store.DaemonDiscovery) { d.ExeIno++ }, ErrPeerIdentityMismatch},
 		{"live_uid_mismatch", func(d *store.DaemonDiscovery) { d.UID++ }, ErrPeerIdentityMismatch},
 	} {

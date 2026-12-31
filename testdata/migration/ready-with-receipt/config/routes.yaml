@@ -1,0 +1,6 @@
+schema_version: v1
+routes:
+  - name: daily
+    type: rule-routed
+    listen_port: 10801
+    subscriptions: [lab]

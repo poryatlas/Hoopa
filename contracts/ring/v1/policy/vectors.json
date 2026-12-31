@@ -1,0 +1,331 @@
+{
+  "states": [
+    {
+      "name": "omitted",
+      "yaml": "schema_version: v2\noutbound: {}\n",
+      "body": "{\"enabled\":false,\"deadline\":null,\"policy_mode\":\"all_visible\",\"allowed_peers\":[],\"aliases\":{}}"
+    },
+    {
+      "name": "null",
+      "yaml": "schema_version: v2\noutbound: {allowed_peers: null}\n",
+      "body": "{\"enabled\":false,\"deadline\":null,\"policy_mode\":\"all_visible\",\"allowed_peers\":[],\"aliases\":{}}"
+    },
+    {
+      "name": "empty",
+      "yaml": "schema_version: v2\noutbound: {allowed_peers: []}\n",
+      "body": "{\"enabled\":false,\"deadline\":null,\"policy_mode\":\"allowlist\",\"allowed_peers\":[],\"aliases\":{}}"
+    },
+    {
+      "name": "listed",
+      "yaml": "schema_version: v2\noutbound: {allowed_peers: [n-work, n-db]}\n",
+      "body": "{\"enabled\":false,\"deadline\":null,\"policy_mode\":\"allowlist\",\"allowed_peers\":[\"n-db\",\"n-work\"],\"aliases\":{}}"
+    }
+  ],
+  "policy": {
+    "deadline": {
+      "ttl_ms": 60000,
+      "not_after_unix_ms": 1700000060000,
+      "issued_at_unix_ms": 1700000000000
+    },
+    "outbound": {
+      "enabled": true,
+      "deadline": {
+        "ttl_ms": 40000,
+        "not_after_unix_ms": 1700000040000,
+        "issued_at_unix_ms": 1700000000000
+      },
+      "policy_mode": "allowlist",
+      "allowed_peers": [
+        "n-work",
+        "n-db",
+        "n-db"
+      ],
+      "aliases": {
+        "DB.Corp.Internal.": "n-db"
+      }
+    },
+    "inbound": {
+      "enabled": true,
+      "deadline": {
+        "ttl_ms": 30000,
+        "not_after_unix_ms": 1700000030000,
+        "issued_at_unix_ms": 1700000000000
+      },
+      "global_source_filter": {
+        "state": "restricted",
+        "peers": [
+          "n-phone",
+          "n-admin",
+          "n-admin"
+        ],
+        "tags": []
+      },
+      "denied_targets": [
+        443,
+        22,
+        443
+      ],
+      "active_leases": [
+        {
+          "lease_id": "lease-1",
+          "lease_revision": 1,
+          "gate_name": "demo",
+          "listen_port": 18081,
+          "target": "127.0.0.1:18080",
+          "source_filters": [
+            {
+              "state": "restricted",
+              "peers": [
+                "n-phone",
+                "n-admin",
+                "n-admin"
+              ],
+              "tags": []
+            },
+            {
+              "state": "restricted",
+              "peers": [
+                "n-work",
+                "n-admin"
+              ],
+              "tags": []
+            },
+            {
+              "state": "restricted",
+              "peers": [],
+              "tags": [
+                "tag:ops"
+              ]
+            }
+          ],
+          "ttl_ms": 5000,
+          "not_after_unix_ms": 1700000005000
+        }
+      ]
+    },
+    "relay": {
+      "enabled": true,
+      "deadline": {
+        "ttl_ms": 20000,
+        "not_after_unix_ms": 1700000020000,
+        "issued_at_unix_ms": 1700000000000
+      },
+      "udp_port": 41000,
+      "static_endpoints": [
+        "192.0.2.1:41000",
+        "[::ffff:192.0.2.1]:41000"
+      ]
+    },
+    "diagnostics": {
+      "passive": true,
+      "explicit": true,
+      "background": false,
+      "deadline": {
+        "ttl_ms": 10000,
+        "not_after_unix_ms": 1700000010000,
+        "issued_at_unix_ms": 1700000000000
+      }
+    }
+  },
+  "canonicalPolicy": "{\"deadline\":{\"issued_at_unix_ms\":1700000000000,\"not_after_unix_ms\":1700000060000,\"ttl_ms\":60000},\"diagnostics\":{\"background\":false,\"deadline\":{\"issued_at_unix_ms\":1700000000000,\"not_after_unix_ms\":1700000010000,\"ttl_ms\":10000},\"explicit\":true,\"passive\":true},\"inbound\":{\"active_leases\":[{\"gate_name\":\"demo\",\"lease_id\":\"lease-1\",\"lease_revision\":1,\"listen_port\":18081,\"not_after_unix_ms\":1700000005000,\"source_filters\":[{\"peers\":[\"n-admin\",\"n-phone\"],\"state\":\"restricted\",\"tags\":[]},{\"peers\":[\"n-admin\",\"n-work\"],\"state\":\"restricted\",\"tags\":[]},{\"peers\":[],\"state\":\"restricted\",\"tags\":[\"tag:ops\"]}],\"target\":\"127.0.0.1:18080\",\"ttl_ms\":5000}],\"deadline\":{\"issued_at_unix_ms\":1700000000000,\"not_after_unix_ms\":1700000030000,\"ttl_ms\":30000},\"denied_targets\":[22,443],\"enabled\":true,\"global_source_filter\":{\"peers\":[\"n-admin\",\"n-phone\"],\"state\":\"restricted\",\"tags\":[]}},\"outbound\":{\"aliases\":{\"db.corp.internal\":\"n-db\"},\"allowed_peers\":[\"n-db\",\"n-work\"],\"deadline\":{\"issued_at_unix_ms\":1700000000000,\"not_after_unix_ms\":1700000040000,\"ttl_ms\":40000},\"enabled\":true,\"policy_mode\":\"allowlist\"},\"relay\":{\"deadline\":{\"issued_at_unix_ms\":1700000000000,\"not_after_unix_ms\":1700000020000,\"ttl_ms\":20000},\"enabled\":true,\"static_endpoints\":[\"192.0.2.1:41000\"],\"udp_port\":41000}}",
+  "hash": "fH0a1jk7yaqg62Yoc0VGqbP6kdVh9LcC5wrmr8wDV7U",
+  "variants": [
+    {
+      "name": "reordered",
+      "hash": "fH0a1jk7yaqg62Yoc0VGqbP6kdVh9LcC5wrmr8wDV7U"
+    },
+    {
+      "name": "source_filters",
+      "hash": "-Mw4vG0XdZJN6zkuANMU3ToN-uuiz7T9LivokZsdnKQ"
+    },
+    {
+      "name": "outbound.deadline",
+      "hash": "CITWLl1N-2MMtKQi--vTzaujwB369JN-wRiFQ2q2MWc"
+    },
+    {
+      "name": "inbound.deadline",
+      "hash": "JLmLKA6gwLi5mkv2bvDnDtBMsSK3g3LHqw7IdhszUhU"
+    },
+    {
+      "name": "relay.deadline",
+      "hash": "h1js5EVtiFismvy7mWgprSFvZ5WrMuRxEHDzCrCwP1A"
+    }
+  ],
+  "reject": [
+    "all_visible_nonempty",
+    "alias_conflict"
+  ],
+  "aliases": [
+    {
+      "name": "alias",
+      "host": "db.corp.internal",
+      "owner": "n-db",
+      "target": "100.64.0.2:8080"
+    },
+    {
+      "name": "unknown",
+      "host": "unknown.corp.internal",
+      "owner": "n-db",
+      "target": ""
+    },
+    {
+      "name": "suffix",
+      "host": "db.other.ts.net",
+      "owner": "n-db",
+      "target": ""
+    },
+    {
+      "name": "removed",
+      "host": "db.corp.internal",
+      "owner": "",
+      "target": ""
+    },
+    {
+      "name": "reassigned",
+      "host": "db.corp.internal",
+      "owner": "n-work",
+      "target": ""
+    }
+  ],
+  "commits": [
+    "{\"auth_generation\":1,\"policy_hash\":\"fH0a1jk7yaqg62Yoc0VGqbP6kdVh9LcC5wrmr8wDV7U\",\"commit_permit\":{\"id\":\"ISIjJCUmJygpKissLS4vMA\",\"instance_id\":\"AAECAwQFBgcICQoLDA0ODw\",\"auth_generation\":1,\"policy_hash\":\"fH0a1jk7yaqg62Yoc0VGqbP6kdVh9LcC5wrmr8wDV7U\",\"ttl_ms\":500,\"not_after_unix_ms\":1700000000500}}",
+    "{\"auth_generation\":2,\"policy_hash\":\"fH0a1jk7yaqg62Yoc0VGqbP6kdVh9LcC5wrmr8wDV7U\",\"commit_permit\":{\"id\":\"IiMkJSYnKCkqKywtLi8wMQ\",\"instance_id\":\"AAECAwQFBgcICQoLDA0ODw\",\"auth_generation\":2,\"policy_hash\":\"fH0a1jk7yaqg62Yoc0VGqbP6kdVh9LcC5wrmr8wDV7U\",\"ttl_ms\":500,\"not_after_unix_ms\":1700000000500}}"
+  ],
+  "transactions": [
+    {
+      "name": "ordered",
+      "steps": [
+        "revoke",
+        "prepare",
+        "commit",
+        "publish"
+      ],
+      "error": "",
+      "published": 1,
+      "bound": 1
+    },
+    {
+      "name": "prepare_first",
+      "steps": [
+        "prepare"
+      ],
+      "error": "generation_mismatch",
+      "published": 0,
+      "bound": 0
+    },
+    {
+      "name": "commit_before_ready",
+      "steps": [
+        "revoke",
+        "commit"
+      ],
+      "error": "generation_mismatch",
+      "published": 0,
+      "bound": 0
+    },
+    {
+      "name": "publish_before_ack",
+      "steps": [
+        "revoke",
+        "prepare",
+        "publish"
+      ],
+      "error": "generation_mismatch",
+      "published": 0,
+      "bound": 0
+    },
+    {
+      "name": "stale_permit",
+      "steps": [
+        "revoke",
+        "prepare",
+        "expired"
+      ],
+      "error": "commit_permit_invalid",
+      "published": 0,
+      "bound": 0
+    },
+    {
+      "name": "duplicate_commit",
+      "steps": [
+        "revoke",
+        "prepare",
+        "commit",
+        "commit"
+      ],
+      "error": "commit_permit_invalid",
+      "published": 0,
+      "bound": 1
+    },
+    {
+      "name": "preempt_ready",
+      "steps": [
+        "revoke",
+        "prepare",
+        "revoke2",
+        "commit"
+      ],
+      "error": "generation_mismatch",
+      "published": 0,
+      "bound": 0
+    },
+    {
+      "name": "used_permit",
+      "steps": [
+        "revoke",
+        "prepare",
+        "commit",
+        "publish",
+        "keep2",
+        "prepare2",
+        "used"
+      ],
+      "error": "commit_permit_invalid",
+      "published": 0,
+      "bound": 2
+    },
+    {
+      "name": "survivor_rebind",
+      "steps": [
+        "revoke",
+        "prepare",
+        "commit",
+        "publish",
+        "keep2",
+        "prepare2",
+        "commit2",
+        "publish2"
+      ],
+      "error": "",
+      "published": 2,
+      "bound": 2
+    },
+    {
+      "name": "lost_ack",
+      "steps": [
+        "revoke",
+        "prepare",
+        "lost",
+        "revoke2"
+      ],
+      "error": "",
+      "published": 0,
+      "bound": 0
+    },
+    {
+      "name": "failed_activation",
+      "steps": [
+        "revoke",
+        "prepare",
+        "fail"
+      ],
+      "error": "revocation_unconfirmed",
+      "published": 0,
+      "bound": 0
+    }
+  ],
+  "acks": [
+    "{\"auth_generation\":1,\"bindings\":{\"listen_ports\":[18081],\"relay_udp_port\":41000},\"capability_deadlines\":{\"inbound\":{\"ttl_ms\":30000,\"not_after_unix_ms\":1700000030000,\"issued_at_unix_ms\":1700000000000},\"outbound\":{\"ttl_ms\":40000,\"not_after_unix_ms\":1700000040000,\"issued_at_unix_ms\":1700000000000},\"relay\":{\"ttl_ms\":20000,\"not_after_unix_ms\":1700000020000,\"issued_at_unix_ms\":1700000000000}},\"deadline\":{\"ttl_ms\":60000,\"not_after_unix_ms\":1700000060000,\"issued_at_unix_ms\":1700000000000},\"effective\":{\"outbound\":true,\"inbound\":true,\"relay\":true},\"instance_id\":\"AAECAwQFBgcICQoLDA0ODw\",\"policy_hash\":\"fH0a1jk7yaqg62Yoc0VGqbP6kdVh9LcC5wrmr8wDV7U\"}",
+    "{\"auth_generation\":2,\"bindings\":{\"listen_ports\":[18081],\"relay_udp_port\":41000},\"capability_deadlines\":{\"inbound\":{\"ttl_ms\":30000,\"not_after_unix_ms\":1700000030000,\"issued_at_unix_ms\":1700000000000},\"outbound\":{\"ttl_ms\":40000,\"not_after_unix_ms\":1700000040000,\"issued_at_unix_ms\":1700000000000},\"relay\":{\"ttl_ms\":20000,\"not_after_unix_ms\":1700000020000,\"issued_at_unix_ms\":1700000000000}},\"deadline\":{\"ttl_ms\":60000,\"not_after_unix_ms\":1700000060000,\"issued_at_unix_ms\":1700000000000},\"effective\":{\"outbound\":true,\"inbound\":true,\"relay\":true},\"instance_id\":\"AAECAwQFBgcICQoLDA0ODw\",\"policy_hash\":\"fH0a1jk7yaqg62Yoc0VGqbP6kdVh9LcC5wrmr8wDV7U\"}"
+  ]
+}

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -79,10 +80,6 @@ func TestPendingStopStartupReplayBeforeReplacement(t *testing.T) {
 			us1Must(t, listener.Close())
 			cmd := exec.Command("/bin/sleep", "60")
 			us1Must(t, cmd.Start())
-			t.Cleanup(func() {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			})
 			boot, err := platform.BootID()
 			us1Must(t, err)
 			pid := cmd.Process.Pid
@@ -91,11 +88,29 @@ func TestPendingStopStartupReplayBeforeReplacement(t *testing.T) {
 			dev, ino, err := platform.ProcessExeIdentity(pid)
 			us1Must(t, err)
 			record := core.CoreRuntimeState{
-				ProcessIdentity: platform.ProcessIdentity{
-					CoreIdentity: route.CoreIdentity{BootID: boot, PID: pid, Starttime: starttime},
-					UID:          os.Geteuid(), ExeDev: dev, ExeIno: ino,
-				},
+				ProcessIdentity:  platform.NativeProcessIdentity(pid, os.Geteuid(), boot, starttime, dev, ino),
 				ControllerListen: address,
+			}
+			if runtime.GOOS == "darwin" {
+				h, err := platform.OpenChildProcessHandle(cmd.Process, record.ProcessIdentity)
+				us1Must(t, err)
+				exited := make(chan error, 1)
+				go func() {
+					_ = h.Wait(context.Background())
+					_ = h.Close()
+					exited <- cmd.Wait()
+					close(exited)
+				}()
+				old.trackCoreChild(record.ProcessIdentity, h, exited)
+				t.Cleanup(func() {
+					_ = cmd.Process.Kill()
+					<-exited
+				})
+			} else {
+				t.Cleanup(func() {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				})
 			}
 			us1Must(t, old.state.WriteJSONAtomic(core.RuntimeFile, record))
 			db, err := meter.Open(ctx, old.state)
@@ -281,7 +296,7 @@ func TestUnitDaemonFoldLiveProbeWindowWithoutRuntime(t *testing.T) {
 	start, err := platform.ProcessStarttime(pid)
 	us1Must(t, err)
 	window := probeWindow{
-		CoreIdentity:  route.CoreIdentity{BootID: boot, PID: pid, Starttime: start},
+		CoreIdentity:  route.NativeCoreIdentity(pid, boot, start),
 		InFlightSlots: 12, OrphanedSlots: 60,
 	}
 	us1Must(t, s.state.WriteJSONAtomic(probeWindowFile, window))
@@ -431,10 +446,7 @@ func TestUnitDaemonRecoveryKeepsUnverifiedLiveIdentity(t *testing.T) {
 	dev, ino, err := platform.ProcessExeIdentity(cmd.Process.Pid)
 	us1Must(t, err)
 	record := core.CoreRuntimeState{
-		ProcessIdentity: platform.ProcessIdentity{
-			CoreIdentity: route.CoreIdentity{BootID: boot, PID: cmd.Process.Pid, Starttime: start},
-			UID:          os.Geteuid(), ExeDev: dev, ExeIno: ino + 1,
-		},
+		ProcessIdentity:  platform.NativeProcessIdentity(cmd.Process.Pid, os.Geteuid(), boot, start, dev, ino+1),
 		ControllerListen: "127.0.0.1:19090",
 	}
 	us1Must(t, s.state.WriteJSONAtomic(core.RuntimeFile, record))
@@ -500,14 +512,7 @@ func TestUnitDaemonRecoveryKeepsUnverifiedLiveIdentity(t *testing.T) {
 		env.Data.Routes[0].Status != "unavailable" || env.Data.Routes[0].Reason != "identity_unverified" {
 		t.Fatalf("live unverified route status overwritten: %+v", env.Data.Routes)
 	}
-	fd, err := platform.PidfdOpen(cmd.Process.Pid)
-	us1Must(t, err)
-	defer unix.Close(fd)
-	exited, err := platform.PidfdExited(fd)
-	us1Must(t, err)
-	if exited {
-		t.Fatal("unverified process was terminated")
-	}
+	assertDaemonProcessNotExited(t, cmd.Process.Pid)
 }
 
 func TestUnitDaemonApplyFreshnessLeavesStateUnchanged(t *testing.T) {
@@ -516,7 +521,7 @@ func TestUnitDaemonApplyFreshnessLeavesStateUnchanged(t *testing.T) {
 	us1Must(t, err)
 	defer config.Close()
 	cfg := store.DefaultConfig()
-	cfg.Core.Binary = "/bin/true"
+	cfg.Core.Binary = testTrueBinary(t)
 	us1Must(t, store.WriteConfig(config, cfg))
 	initialState, err := s.state.ReadFile(store.RuntimeStateFile)
 	us1Must(t, err)
@@ -780,9 +785,11 @@ func TestUnitDaemonRollbackLiveHealthChecks(t *testing.T) {
 	pid := os.Getpid()
 	start, err := platform.ProcessStarttime(pid)
 	us1Must(t, err)
+	dev, ino, err := platform.ProcessExeIdentity(pid)
+	us1Must(t, err)
 	work := &activation{
 		runtime: &core.CoreRuntimeState{
-			ProcessIdentity:  platform.ProcessIdentity{CoreIdentity: route.CoreIdentity{BootID: boot, PID: pid, Starttime: start}},
+			ProcessIdentity:  platform.NativeProcessIdentity(pid, os.Geteuid(), boot, start, dev, ino),
 			ControllerListen: addr,
 		},
 	}

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +42,9 @@ func us3NewCLI(t *testing.T, home string) *us3CLI {
 	paths, err := store.ResolvePaths(home)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if paths.Root != "" {
+		home = paths.Root
 	}
 	f := &us3CLI{t: t, home: home, paths: paths}
 	f.app = App{Stdout: &f.stdout, Stderr: &f.stderr}
@@ -425,11 +429,11 @@ func TestUS3RouteValidatesSubscriptionDeclaration(t *testing.T) {
 func TestUS3RouteUsesVerifiedDaemonListen(t *testing.T) {
 	f := us3NewCLI(t, filepath.Join(t.TempDir(), "home"))
 	f.declareSubscriptions("feed")
-	runtime, err := store.OpenRoot(f.paths.RuntimeDir, true)
+	rt, err := store.OpenRoot(f.paths.RuntimeDir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer runtime.Close()
+	defer rt.Close()
 	bootID, err := platform.BootID()
 	if err != nil {
 		t.Fatal(err)
@@ -445,10 +449,17 @@ func TestUS3RouteUsesVerifiedDaemonListen(t *testing.T) {
 	const listen = "127.0.0.1:28101"
 	discovery := map[string]any{
 		"schema_version": "v1", "api_version": "v1", "config_dir": f.paths.ConfigDir, "state_dir": f.paths.StateDir,
-		"boot_id": bootID, "pid": os.Getpid(), "starttime": starttime, "listen": listen,
+		"pid": os.Getpid(), "listen": listen,
 		"uid": os.Geteuid(), "exe_dev": dev, "exe_ino": ino, "token": strings.Repeat("a", 64),
 	}
-	us3WriteJSON(t, runtime, store.DaemonDiscoveryFile, discovery)
+	bootField, startField := "boot_id", "starttime"
+	if runtime.GOOS == "darwin" {
+		discovery["platform"] = "darwin"
+		bootField, startField = "boot_session", "start_time"
+	}
+	discovery[bootField] = bootID
+	discovery[startField] = starttime
+	us3WriteJSON(t, rt, store.DaemonDiscoveryFile, discovery)
 	if got, err := EffectiveDaemonListen(f.paths); err != nil || got != listen {
 		t.Fatalf("live process identity did not verify discovery: %q, %v", got, err)
 	}
@@ -459,20 +470,20 @@ func TestUS3RouteUsesVerifiedDaemonListen(t *testing.T) {
 	f.call(ExitOK, "route", "add", "configured", "--type", "pinned", "--port", "17890", "--sub", "feed")
 	f.call(ExitOK, "route", "remove", "configured")
 	discovery["config_dir"] = filepath.Join(f.home, "other-config")
-	us3WriteJSON(t, runtime, store.DaemonDiscoveryFile, discovery)
+	us3WriteJSON(t, rt, store.DaemonDiscoveryFile, discovery)
 	f.call(ExitValidation, "route", "add", "managed", "--type", "pinned", "--port", "28101", "--sub", "feed")
 	discovery["config_dir"] = f.paths.ConfigDir
 	for _, tc := range []struct {
 		field string
 		value any
 	}{
-		{"boot_id", "previous-boot"},
-		{"starttime", starttime + 1},
+		{bootField, "previous-boot"},
+		{startField, starttime + 1},
 		{"pid", 2147483647},
 	} {
 		original := discovery[tc.field]
 		discovery[tc.field] = tc.value
-		us3WriteJSON(t, runtime, store.DaemonDiscoveryFile, discovery)
+		us3WriteJSON(t, rt, store.DaemonDiscoveryFile, discovery)
 		if got, err := EffectiveDaemonListen(f.paths); err != nil || got != "" {
 			t.Errorf("stale daemon %s did not fall back: %q, %v", tc.field, got, err)
 		}
@@ -623,8 +634,8 @@ func TestUnitCLIManagedRunRechecksLiveTaint(t *testing.T) {
 	dryRunMust(t, err)
 	dev, ino, err := platform.ProcessExeIdentity(pid)
 	dryRunMust(t, err)
-	id := route.CoreIdentity{BootID: bootID, PID: pid, Starttime: start}
-	us3WriteJSON(t, root, "core.json", platform.ProcessIdentity{CoreIdentity: id, UID: os.Geteuid(), ExeDev: dev, ExeIno: ino})
+	id := route.NativeCoreIdentity(pid, bootID, start)
+	us3WriteJSON(t, root, "core.json", platform.NativeProcessIdentity(pid, os.Geteuid(), bootID, start, dev, ino))
 	state := store.RuntimeState{ConfigDir: f.paths.ConfigDir, Generation: 7, CoreHealth: "healthy",
 		Routes: map[string]store.ActiveRouteState{
 			"managed": {Type: "pinned", Status: "available", ListenHost: addr.Addr().String(), ListenPort: addr.Port(), ProxyURL: "http://" + addr.String()},
@@ -721,7 +732,7 @@ func TestUS3EnvAndRunManagedGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	core := route.CoreIdentity{BootID: "test-boot", PID: 33, Starttime: 51}
+	core := route.NativeCoreIdentity(33, "test-boot", 51)
 	us3WriteJSON(t, root, "core.json", core)
 	us3WriteJSON(t, root, "selector-taint.json", route.SelectorTaint{CoreIdentity: core, TaintedGroups: []string{"hoopa-route::managed"}})
 	f.app.TaintAlive = func(id route.CoreIdentity) (bool, error) {
@@ -770,7 +781,7 @@ func TestUS3EnvAndRunManagedGuards(t *testing.T) {
 
 func us3BuildHoopa(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	binary := filepath.Join(dir, "hoopa user's ‘’‚‛ bin")
 	cmd := exec.CommandContext(t.Context(), "go", "build", "-mod=vendor", "-o", binary, "./cmd/hoopa")
 	cmd.Dir = "../.."
@@ -814,7 +825,14 @@ func TestUS3EnvAndRunNative(t *testing.T) {
 		var executable string
 		switch shell {
 		case "bash", "zsh":
-			executable = "/bin/" + shell
+			if found, err := exec.LookPath(shell); err == nil {
+				executable, err = filepath.Abs(found)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				executable = "/bin/" + shell
+			}
 		default:
 			found, err := exec.LookPath(shell)
 			if err != nil {
@@ -841,7 +859,7 @@ func TestUS3EnvAndRunNative(t *testing.T) {
 }
 
 func us3RawHelp(t *testing.T, binary string) {
-	cwd := t.TempDir()
+	cwd := canonicalTempDir(t)
 	home := "home with an apostrophe's"
 	for _, mode := range []string{"xdg", "flag", "env"} {
 		t.Run(mode, func(t *testing.T) {
@@ -872,7 +890,7 @@ func us3RawHelp(t *testing.T, binary string) {
 }
 
 func us3NativeShell(t *testing.T, binary, shell, executable, mode string) {
-	cwd := t.TempDir()
+	cwd := canonicalTempDir(t)
 	home := "home with quote's"
 	f := us3NewCLI(t, filepath.Join(cwd, home))
 	a := f.addFixtureRoute(t)

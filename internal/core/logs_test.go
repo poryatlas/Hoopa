@@ -15,7 +15,7 @@ import (
 )
 
 func TestUnitLogReadersCloseDescriptors(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "state")
+	dir := filepath.Join(canonicalTempDir(t), "state")
 	state, err := store.OpenRoot(dir, true)
 	geoTestMust(t, err)
 	defer state.Close()
@@ -28,16 +28,9 @@ func TestUnitLogReadersCloseDescriptors(t *testing.T) {
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	assertNoLogFDs := func() {
 		t.Helper()
-		entries, err := os.ReadDir("/proc/self/fd")
-		geoTestMust(t, err)
-		for _, entry := range entries {
-			target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			geoTestMust(t, err)
+		for fd, target := range openFDPathsForTest(t) {
 			if strings.HasPrefix(target, filepath.Join(dir, logDir)+"/") {
-				t.Fatalf("log cursor leaked FD %s to %s", entry.Name(), target)
+				t.Fatalf("log cursor leaked FD %s to %s", fd, target)
 			}
 		}
 	}
@@ -59,7 +52,7 @@ func TestUnitLogReadersCloseDescriptors(t *testing.T) {
 func TestUnitLogReaderRequiresPrivatePaths(t *testing.T) {
 	for _, testCase := range []string{"directory_mode", "file_mode", "sticky_file", "setgid_file", "setuid_file", "sticky_backup", "hardlink"} {
 		t.Run(testCase, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "state")
+			path := filepath.Join(canonicalTempDir(t), "state")
 			state, err := store.OpenRoot(path, true)
 			geoTestMust(t, err)
 			defer state.Close()
@@ -75,7 +68,11 @@ func TestUnitLogReaderRequiresPrivatePaths(t *testing.T) {
 			case "sticky_file":
 				geoTestMust(t, os.Chmod(filepath.Join(path, logDir, logFile), store.PrivateFileMode|os.ModeSticky))
 			case "setgid_file":
-				geoTestMust(t, os.Chmod(filepath.Join(path, logDir, logFile), store.PrivateFileMode|os.ModeSetgid))
+				// Under Darwin /private/tmp, new files inherit group wheel (gid 0),
+				// which silently drops S_ISGID on chmod unless owned by the caller's GID.
+				p := filepath.Join(path, logDir, logFile)
+				geoTestMust(t, os.Chown(p, -1, os.Getegid()))
+				geoTestMust(t, os.Chmod(p, store.PrivateFileMode|os.ModeSetgid))
 			case "setuid_file":
 				geoTestMust(t, os.Chmod(filepath.Join(path, logDir, logFile), store.PrivateFileMode|os.ModeSetuid))
 			case "sticky_backup":
@@ -93,7 +90,7 @@ func TestUnitLogReaderRequiresPrivatePaths(t *testing.T) {
 
 func TestUnitLogFollowerCopyTruncate(t *testing.T) {
 	for _, active := range []string{"new\n", strings.Repeat("new active bytes ", 10) + "\n"} {
-		state, err := store.OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+		state, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 		geoTestMust(t, err)
 		t.Cleanup(func() { _ = state.Close() })
 		logs, err := state.MkdirAll(logDir)
@@ -130,7 +127,7 @@ func TestUnitLogFollowerCopyTruncate(t *testing.T) {
 	}
 
 	t.Run("poll_between_copy_and_truncate", func(t *testing.T) {
-		state, err := store.OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+		state, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 		geoTestMust(t, err)
 		t.Cleanup(func() { _ = state.Close() })
 		logs, err := state.MkdirAll(logDir)
@@ -168,7 +165,7 @@ func TestUnitLogFollowerCopyTruncate(t *testing.T) {
 	})
 
 	t.Run("overwrite_existing_backup_inode", func(t *testing.T) {
-		state, err := store.OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+		state, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 		geoTestMust(t, err)
 		t.Cleanup(func() { _ = state.Close() })
 		logs, err := state.MkdirAll(logDir)
@@ -202,7 +199,7 @@ func TestUnitLogFollowerCopyTruncate(t *testing.T) {
 	})
 
 	t.Run("overwrite_existing_backup_same_banner", func(t *testing.T) {
-		state, err := store.OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+		state, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 		geoTestMust(t, err)
 		t.Cleanup(func() { _ = state.Close() })
 		logs, err := state.MkdirAll(logDir)
@@ -237,7 +234,7 @@ func TestUnitLogFollowerCopyTruncate(t *testing.T) {
 }
 
 func TestUnitReadAndFollowMihomoLogs(t *testing.T) {
-	state, err := store.OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+	state, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 	geoTestMust(t, err)
 	defer state.Close()
 	empty, err := ReadLogs(state, 0)
@@ -311,7 +308,7 @@ func TestUnitReadAndFollowMihomoLogs(t *testing.T) {
 func TestUnitReadMihomoLogsRejectsPathEscape(t *testing.T) {
 	for _, name := range []string{logDir, logFile, logBackup} {
 		t.Run(name, func(t *testing.T) {
-			home := filepath.Join(t.TempDir(), "state")
+			home := filepath.Join(canonicalTempDir(t), "state")
 			state, err := store.OpenRoot(home, true)
 			geoTestMust(t, err)
 			defer state.Close()

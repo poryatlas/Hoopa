@@ -1,0 +1,124 @@
+{
+  "startMS": 1700000000000,
+  "cadenceMS": 5000,
+  "cutoffMS": 13000,
+  "watchdogMS": 2000,
+  "exitMS": 15000,
+  "slice": {
+    "ttl_ms": 43200000,
+    "not_after_unix_ms": 1700043200000,
+    "issued_at_unix_ms": 1700000000000
+  },
+  "rotateAtMS": 1700042300000,
+  "nextGeneration": 9007199254740994,
+  "renewBody": "{\"auth_generation\":9007199254740993,\"heartbeat_seq\":7,\"challenge\":\"sLGys7S1tre4ubq7vL2-vw\",\"ttl_ms\":13000,\"not_after_unix_ms\":1700000018000}",
+  "renewals": [
+    {
+      "name": "fresh",
+      "receivedMS": 5000,
+      "ttlMS": 13000,
+      "absoluteMS": 18000,
+      "effectiveMS": 18000
+    },
+    {
+      "name": "delayed_batch",
+      "receivedMS": 12999,
+      "ttlMS": 13000,
+      "absoluteMS": 20000,
+      "effectiveMS": 18000
+    },
+    {
+      "name": "short_ttl",
+      "receivedMS": 7000,
+      "ttlMS": 5000,
+      "absoluteMS": 18000,
+      "effectiveMS": 10000
+    },
+    {
+      "name": "absolute_cutoff",
+      "receivedMS": 6000,
+      "ttlMS": 13000,
+      "absoluteMS": 8000,
+      "effectiveMS": 8000
+    },
+    {
+      "name": "expired",
+      "receivedMS": 13000,
+      "ttlMS": 13000,
+      "absoluteMS": 18000,
+      "effectiveMS": 0
+    },
+    {
+      "name": "stale_challenge",
+      "receivedMS": 9000,
+      "ttlMS": 4000,
+      "absoluteMS": 18000,
+      "effectiveMS": 0
+    },
+    {
+      "name": "retry_sequence",
+      "receivedMS": 10000,
+      "ttlMS": 13000,
+      "absoluteMS": 18000,
+      "effectiveMS": 0
+    },
+    {
+      "name": "repeat_challenge",
+      "receivedMS": 10000,
+      "ttlMS": 13000,
+      "absoluteMS": 18000,
+      "effectiveMS": 0
+    },
+    {
+      "name": "wrong_generation",
+      "receivedMS": 10000,
+      "ttlMS": 13000,
+      "absoluteMS": 18000,
+      "effectiveMS": 0
+    }
+  ],
+  "events": [
+    {
+      "name": "missed_two",
+      "wallMS": 10000,
+      "bootMS": 10000,
+      "error": ""
+    },
+    {
+      "name": "hung",
+      "wallMS": 13000,
+      "bootMS": 13000,
+      "error": "request_expired"
+    },
+    {
+      "name": "drift_limit",
+      "wallMS": 1000,
+      "bootMS": 3000,
+      "error": ""
+    },
+    {
+      "name": "suspend",
+      "wallMS": 1000,
+      "bootMS": 3001,
+      "error": "clock_untrusted"
+    },
+    {
+      "name": "backward",
+      "wallMS": -1,
+      "bootMS": 1,
+      "error": "clock_untrusted"
+    },
+    {
+      "name": "wake",
+      "wallMS": 100,
+      "bootMS": 100,
+      "error": "plugin_not_ready"
+    },
+    {
+      "name": "fd4_eof",
+      "wallMS": 100,
+      "bootMS": 100,
+      "error": "plugin_not_ready"
+    }
+  ]
+}

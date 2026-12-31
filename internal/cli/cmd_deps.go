@@ -1,34 +1,44 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/deps"
+	"github.com/poryatlas/hoopa/internal/deps/binselect"
 )
 
 func depsSynopsis(op string) string {
-	const tool = " <mihomo|tailscale>"
+	const tool = " <mihomo>"
 	const end = " [--dry-run] [--json]"
 	switch op {
 	case "check":
-		return "hoopa deps check [--scenario auto|external|managed|gate|outbound|host] [--offline] [--strict] [--json]\nDefault: auto, compare with the local daemon if present. --offline skips the daemon. --strict exits 3 on missing requirements.\nExample: hoopa deps check --scenario gate --strict"
+		return "hoopa deps check hoopa-ring [--offline] [--strict] [--json]\nhoopa deps check [--scenario auto|external|managed] [--offline] [--strict] [--json]\nDefault: auto, compare with the local daemon if present. --offline skips the daemon. --strict exits 3 on missing requirements.\nExample: hoopa deps check --scenario managed --strict"
 	case "list":
 		return "hoopa deps list [--json]\nShow pinned and installed versions. Example: hoopa deps list --json"
+	case "upgrade":
+		return "hoopa deps upgrade hoopa-ring [--file <archive>]" + end + "\nSelect the verified CLI release for the next launch."
 	case "install", "update":
-		return "hoopa deps " + op + tool + " [--release <version>] [--file <archive>] [--no-select]" + end + "\nDefault: download the preferred pinned release and select it for the next launch. --dry-run never downloads.\nExample: hoopa deps " + op + " tailscale --dry-run"
+		ring := ""
+		if op == "install" {
+			ring = "hoopa deps install hoopa-ring [--file <archive>]" + end + "\n"
+		}
+		return ring + "hoopa deps " + op + tool + " [--release <version>] [--file <archive>] [--no-select]" + end + "\nDefault: download the preferred pinned release and select it for the next launch. --dry-run never downloads.\nExample: hoopa deps " + op + " mihomo --dry-run"
 	case "use":
 		return "hoopa deps use" + tool + " --release <version|path>" + end + "\nSelect an installed release or return to PATH. Example: hoopa deps use mihomo --release path --dry-run"
 	case "rollback":
 		return "hoopa deps rollback" + tool + end + "\nReturn to the previous selection. Example: hoopa deps rollback mihomo --dry-run"
 	case "prune":
-		return "hoopa deps prune" + tool + " [--release <version>]" + end + "\nStop the daemon first. The previous selection is retained unless named. Example: hoopa deps prune tailscale --dry-run"
+		return "hoopa deps prune hoopa-ring" + end + "\nhoopa deps prune" + tool + " [--release <version>]" + end + "\nStop the daemon first. The previous selection is retained unless named. Example: hoopa deps prune mihomo --dry-run"
 	}
-	return "hoopa deps <check|list|install|update|use|rollback|prune> [--json]"
+	return "hoopa deps <check|list|install|upgrade|update|use|rollback|prune> [--json]"
 }
 
 func (a App) depsCommand(inv Invocation, args []string) error {
@@ -36,6 +46,18 @@ func (a App) depsCommand(inv Invocation, args []string) error {
 		return commandUsage("Expected a dependency operation", depsSynopsis(""))
 	}
 	op, args := args[0], args[1:]
+	if len(args) != 0 && args[0] == binselect.RingTool {
+		err := a.ringDepsCommand(inv, op, args[1:])
+		var reported reportedExit
+		if !inv.JSON || err == nil || errors.As(err, &reported) || errors.Is(err, context.Canceled) {
+			return err
+		}
+		info := describeError(err)
+		if writeErr := writeJSON(inv.Stdout, envelope{SchemaVersion: "v2", Error: &info}); writeErr != nil {
+			return writeErr
+		}
+		return reportedExit(info.ExitCode)
+	}
 	ctx, cancel := inv.v2CommandContext(210 * time.Second)
 	defer cancel()
 	flags := commandFlags("deps " + op)
@@ -112,13 +134,13 @@ func (a App) depsCommand(inv Invocation, args []string) error {
 			return WriteSuccess(inv.Stdout, map[string]any{"releases": rows})
 		}
 		for _, r := range rows {
-			if _, err = fmt.Fprintf(inv.Stdout, "%s %s linux/%s %s selected=%t previous=%t\n", r.Tool, r.Version, r.Arch, r.Status, r.Selected, r.Previous); err != nil {
+			if _, err = fmt.Fprintf(inv.Stdout, "%s %s %s/%s %s selected=%t previous=%t\n", r.Tool, r.Version, runtime.GOOS, r.Arch, r.Status, r.Selected, r.Previous); err != nil {
 				return err
 			}
 		}
 		return nil
 	case "install", "update", "use", "rollback", "prune":
-		if len(args) == 0 || args[0] != "mihomo" && args[0] != "tailscale" {
+		if len(args) == 0 || args[0] != "mihomo" {
 			return usage()
 		}
 		req := deps.Request{Action: op, Tool: args[0]}
@@ -159,7 +181,7 @@ func (a App) depsCommand(inv Invocation, args []string) error {
 }
 
 func printDepsReport(w io.Writer, label string, r deps.Report) {
-	fmt.Fprintf(w, "%s linux/%s scenario=%s ready=%t\n", label, r.Arch, r.Scenario, r.Ready)
+	fmt.Fprintf(w, "%s %s/%s scenario=%s ready=%t\n", label, runtime.GOOS, r.Arch, r.Scenario, r.Ready)
 	for _, b := range r.Binaries {
 		fmt.Fprintf(w, "  %s required=%t %s source=%s", b.Name, b.Required, b.Status, b.Source)
 		if b.PathID != "" {
@@ -177,4 +199,90 @@ func printDepsReport(w io.Writer, label string, r deps.Report) {
 		}
 		fmt.Fprintln(w)
 	}
+}
+
+func (a App) ringDepsCommand(inv Invocation, op string, args []string) error {
+	flags := commandFlags("deps " + op + " hoopa-ring")
+	q := deps.Request{Tool: binselect.RingTool, Action: op}
+	var strict, offline bool
+	usage := func() error { return commandUsage("Invalid Ring dependency arguments", depsSynopsis(op)) }
+	switch op {
+	case "check":
+		flags.BoolVar(&offline, "offline", false, "skip runtime inspection")
+		flags.BoolVar(&strict, "strict", false, "exit 3 if verification fails")
+	case "install", "upgrade":
+		flags.StringVar(&q.File, "file", "", "trusted release archive")
+		fallthrough
+	case "prune":
+		flags.BoolVar(&q.DryRun, "dry-run", false, "preview without network or writes")
+	default:
+		return usage()
+	}
+	if flags.Parse(args) != nil || flags.NArg() != 0 || flagPresent(flags, "file") && q.File == "" {
+		return usage()
+	}
+	ctx, cancel := inv.v2CommandContext(210 * time.Second)
+	defer cancel()
+	result, err := deps.ManageRing(ctx, inv.Paths, q)
+	if err != nil {
+		return err
+	}
+	if op == "check" && !offline {
+		a.observeRingDeps(ctx, inv, &result)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	if inv.JSON {
+		err = writeJSON(inv.Stdout, envelope{SchemaVersion: "v2", OK: true, Data: result})
+	} else {
+		var b strings.Builder
+		fmt.Fprintf(&b, "hoopa-ring %s cli=%s ready=%t dry-run=%t\n", op, result.CLIVersion, result.Ready, result.DryRun)
+		if d := result.Disk; d != nil {
+			fmt.Fprintf(&b, "disk %s %s/%s source=%s verified=%t\n", d.Version, d.OS, d.Arch, d.Source, d.DigestVerified)
+		} else {
+			fmt.Fprintln(&b, "disk missing or unverified")
+		}
+		for _, item := range []struct {
+			name    string
+			runtime deps.RingRuntime
+		}{{"daemon", result.Daemon}, {"plugin", result.Plugin}} {
+			fmt.Fprint(&b, item.name, " ", item.runtime.State)
+			if item.runtime.Version != nil {
+				fmt.Fprint(&b, " ", *item.runtime.Version)
+			}
+			fmt.Fprintln(&b)
+		}
+		for _, action := range result.Actions {
+			fmt.Fprintln(&b, action.Kind, action.Version)
+		}
+		_, err = io.WriteString(inv.Stdout, b.String())
+	}
+	if err == nil && strict && !result.Ready {
+		return reportedExit(ExitValidation)
+	}
+	return err
+}
+
+func (a App) observeRingDeps(ctx context.Context, inv Invocation, result *deps.RingReport) {
+	client, err := a.openReadClient(inv.Paths, true)
+	if errors.Is(err, ErrDaemonAbsentOrDead) {
+		result.ObserveDaemonAbsent(inv.Paths)
+		return
+	}
+	if err != nil {
+		result.Ready = false
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	data, err := client.callV2(ctx, http.MethodGet, "/v1/deps/check?tool=hoopa-ring", nil)
+	var remote deps.RingReport
+	if err != nil || json.Unmarshal(data, &remote) != nil || remote.Operation != "check" ||
+		remote.Daemon.Version == nil || *remote.Daemon.Version != remote.CLIVersion {
+		result.Ready = false
+		return
+	}
+	result.Observe(remote.Daemon, remote.Plugin)
+	result.Ready = result.Ready && remote.Ready && result.Disk != nil && remote.Disk != nil && *result.Disk == *remote.Disk
 }

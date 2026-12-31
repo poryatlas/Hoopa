@@ -1,25 +1,42 @@
-# Linux SSH 发行说明 · 尚未发布
+# Hoopa v1.0 发行说明 · Feature 006（尚未发布）
 
-[English](RELEASE-NOTES.md) · 简体中文 · [迁移](LINUX-SSH.zh-CN.md) · [恢复](RECOVERY.zh-CN.md)
+[English](RELEASE-NOTES.md) · 简体中文 · [README](../README.zh-CN.md) · [安装与迁移](LINUX-SSH.zh-CN.md) · [故障恢复](RECOVERY.zh-CN.md)
 
-本轮改动属于 v0.3 路线图。CLI 短版本仍为 `0.2.2`，请用 `hoopa version --verbose` 比较构建。配置、编译器与需认证的控制 API 继续使用 v1 标识。
+本待发行说明覆盖发布打标前的 **Hoopa v1.0（`006-hoopa-ring-cross-platform`）** 里程碑。正式发布标签打标前，CLI 短版本仍保持 `0.2.2`，请通过 `hoopa version --verbose` 比较构建。核心配置架构（`config.yaml`、`routes.yaml`、`routing.yaml`、`pools.yaml`、`notify.yaml`）、策略编译器与现有 `/v1/*` 控制 API 保持 `v1` 兼容；Ring 声明式策略（`config/ring.yaml`）与 `/v2/ring/*` 控制 API 采用 `schema_version: v2`，SQLite 计量库在带校验备份的事务中由 schema `1` 升级至 `2`。
 
-## 运维侧变更
+## 运维侧核心变更
 
-- 在 Linux amd64 和 arm64 上分别检查 CLI 和守护进程可用的二进制。可选在工作区中安装经过校验的官方 Mihomo 或同版本 Tailscale 双程序。支持离线包与离线选版。现有显式路径优先。
-- 用 `hoopa setup --interactive --dry-run` 预览首次使用流程。下载、Shell 集成和 systemd 用户单元分别选择。用 `config set` 修改支持的标量设置。安装单元不会启动或启用服务，也不会修改 linger。
-- 发布后按路由检查就绪条件。监听已可用时，用户态出站仍可能等待登录。混合池可能只有部分成员可用。`tailscale login`、`status`、`logout` 和 `logs` 与对应的 Gate 命令等效。
-- 用 `rollback list` 和 `rollback diff previous` 比较已验证的运行版本。通过 `rollback previous` 或 `rollback --to ID` 恢复保留的版本。下次发布仍会读取磁盘声明。
-- 核对 Serve 映射并重试逾期撤销。在 status 和 doctor 中查看投递健康，用 `notify replay --dry-run` 预览仍可补发的事件。区分实时计量库与只读副本损坏，在守护进程停止后用 `telemetry restore --dry-run` 预览恢复。
+- **可选按需 `hoopa-ring` 伴生插件（双模块隔离）**：核心主程序 `hoopa`（Go `1.27.4`、`-mod=vendor`）保持轻量化与**零 `tailscale.com` 依赖**，未启用 Ring 时 Mihomo `v1.19.36` 与外部代理工作流不受影响。可选私有 Tailnet 能力收敛在独立伴生插件 `hoopa-ring`（`plugins/hoopa-ring/`，以 14 个 `ts_omit_*` 发布裁剪标签链接 `tailscale.com@v1.106.8`），仅在用户显式运行 `hoopa deps install hoopa-ring` 时按需安装（严格校验和锁定，绝不回退到 `PATH` 上未校验的可执行文件），并可通过 `hoopa deps check hoopa-ring --strict` 校验。
+- **统一 `hoopa ring` 命令树与动态路由**：通过 `config/ring.yaml`（`schema_version: v2`）与统一 `hoopa ring` 命令树（`up`、`down`、`mode`、`outbound`、`inbound`、`relay`、`login`、`logout`、`status`、`peers`、`ping`、`netcheck`、`doctor`、`watch`、`history`、`logs`、`open`、`list`、`extend`、`close`、`audit`、`lockdown`、`unlock`、`migrate`）管理全部私有 Tailnet 能力。支持在规则分流路由中通过 `ring: auto` + `ring_domains` / MagicDNS / 别名动态接入、交互选择 `ring` 目标，或声明 Fail-Closed 锁定路由（`target: ring`）。三个默认关闭的独立能力开关（`outbound`、`inbound`、`relay`）通过 `/v2/ring/*` 动态切换，**零 Mihomo 重载**且不中断普通代理连接。
+- **有界入站 TCP Gate 与按需私有 Peer Relay**：通过 `hoopa ring open|list|extend|close|audit` 开放带明确 TTL、比较并交换（`CAS`）续期与三层 `WhoIs` Peer 授权（全局白名单、预设/临时白名单、单次开放白名单）的本机回环 TCP Gate。按需私有 Peer Relay（`hoopa ring relay on|status|off`，显式指定 `1024-65535` 内 UDP 端口）强制执行三方撤销证明（零活跃会话、`RelayServerPort == nil`、操作系统 UDP 端口释放核验）与休眠前阻滞守卫（无法证明原生休眠前阻滞器时以 `relay_suspend_guard_unavailable` 失败关闭）。
+- **五级安全优先级、持久 `lockdown` 与休眠/唤醒保护**：能力状态严格遵循五级优先级：持久 `lockdown` > 手动停用 / 分能力停用掩码 / 会话到期 > 当前窗口空闲自动停用抑制（`schedule.idle_timeout`） > 有界临时覆盖（`--for <dur>`） > 周期 IANA 时区/夏令时日程窗口（`schedule.windows`）。`hoopa ring lockdown` 立即撤销全部能力、确认拆链与 Relay 释放、回收 `hoopa-ring` 进程，并持久化覆盖守护进程重启、`hoopa apply` 与日程窗口，直至显式执行 `hoopa ring unlock`（解除锁定后进入持久停用保护，不自动拉起 Ring）。双时钟休眠/唤醒保护在休眠跨过到期/窗口边界或时钟异常跳变时立即拒绝转发（`clock_untrusted`），且处于 `stopped` 状态的普通代理流量绝不触发意外自动唤醒。
+- **L0–L6 + Relay 分层诊断、隔离计数与脱敏 `ring_*` 告警**：六态路径分类器（`direct`、`peer_relay`、`derp`、`derp_likely`、`idle`、`unknown`）与覆盖 L0–L6 + Relay 的 15 条根因规则（`hoopa ring doctor`、`ping`、`netcheck`、`watch`、`history`、`logs`）受 Ring 安全状态门控，在 `stopped`/`lockdown` 下绝不冷启动 `hoopa-ring` 或发出主动探测。Ring Peer、Gate 与 Relay 计数与 Mihomo 订阅流量严格隔离（零重复计费），按需开启的 `diagnostics.alerts` 通过 `config/notify.yaml` 投递防抖、字段白名单脱敏的 `ring_*` 告警。
+- **Linux 与 macOS 双平台对等支持（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`）**：双平台全无特权运行（零 root、零宿主机 TUN/VPN 驱动），通过四目标 `scripts/package-release.sh` 统一产出 8 个归档包与 `SHA256SUMS`。macOS 采用前台 `hoopa daemon run`（不自动安装 LaunchAgent）、受控 Mihomo 重启 + 已验证 LKG 回滚及零重启 Ring 开关；Linux 继续提供按需 `systemd --user` 集成且不修改 `linger`。
 
-## 升级与兼容性
+## 破坏性变更与从 v0.3 升级
 
-1. 保留旧二进制、私有配置、状态和可用的 SSH 会话。停机前检查已开放的 Gate，准备独立的撤销措施。异常停机期间后台 Serve 映射的有效时间可能超过 TTL。
-2. 在目标工作区中比较 `deps check --json` 的结果。托管选版在下次启动生效，现有进程可能仍运行旧版。使用 `apply --dry-run` 审阅所有待发布变更。
-3. 现有脚本的默认发布语义保持不变。启用 `--require-ready` 后，发布已提交时也可能输出 `ok=true` 并返回 6。重试前先查状态。本机就绪无法证明真实目标可达。原有 doctor 诊断发现和执行错误沿用各自退出码。
-4. 只能撤销到本版本已保留的历史成功发布。裸命令 `rollback` 继续修复最近可用版本。使用 `config set core.startup restore` 主动启用冷启动恢复。主动停核后不会自动启动。
-5. 退回旧版守护进程前，用新版 CLI 执行 `hoopa config set core.startup manual`，移除可选字段。为旧版提供显式工具路径或 PATH。旧版写入状态时可能丢弃历史索引。请保留备份，并使用单独的试用工作区验证降级。
+Hoopa v1.0 **正式退役** v0.3 外部 `tailscaled` 编排（`config/tailscale.yaml`）、宿主机 `tailscale serve`（含 HTTP/HTTPS/路径 Serve）、Tailnet Exit Node、子网路由（`accept_routes`）、公网 Funnel 以及额外的 Mihomo `type: tailscale` 出站，并强制启用清理互锁（零 `--force` 绕过）以防遗留隐蔽的旧 Serve 暴露：
 
-## 发行前仍需验收
+- 已退役 CLI 命令（`hoopa tailscale ...`、`hoopa gate ...`、`hoopa doctor --tailscale`）默认失败关闭，返回**退出码 `3`（`migration_required`）**并给出安全的 `hoopa ring` 替代提示。
+- 原有需认证的 Gate/Tailscale HTTP 接口返回 **HTTP `410 Gone`（`migration_required`）**。
+- SQLite 事务升级 schema `1 -> 2` 后，历史 `gate` 事件仍可通过 `hoopa events list --scope-kind gate` 与 `GET /v1/events?scope_kind=gate` 只读查询（不再产生新的 `gate` 域写入）。
 
-按[验收清单](LINUX-SSH.zh-CN.md)在获准的主机上验证 arm64 原生运行、真实用户管理器与 SSH 退出保活、重启、接近生产的订阅、客户端流量、第二台设备上的 Tailnet 策略与到期撤销，以及测试收件人的消息投递。离线夹具、交叉编译及隔离回环环境中的官方二进制测试均无法证明这些结果。本说明不代表已推送标签或发布版本。
+请按**四步安全升级路径**完成迁移（详见[安装与迁移](LINUX-SSH.zh-CN.md)与[故障恢复](RECOVERY.zh-CN.md)）：
+
+1. **在 v0.3 过渡版上封存并关闭旧暴露**：使用包含退役前 `hoopa gate close --all --seal-migration` 命令的 v0.3 过渡版执行 `hoopa gate close --all --seal-migration`，封存新 Gate 开放、移除 Hoopa 管理的 Serve 映射、独立核验 Serve 干净并写入一次性 `cleanup_receipt`；随后关闭旧自启并执行 `hoopa daemon stop --with-core`。
+2. **安装 v1.0 二进制**：保留旧二进制、私有配置与计量数据库备份。安装 v1.0 `hoopa`，运行 `hoopa deps install hoopa-ring` 安装伴生插件；若使用托管代理路由，核验官方 Mihomo `v1.19.36`（`hoopa deps check --scenario managed --strict`）。
+3. **离线预览并应用迁移**：在确认新旧守护进程均已停止后，先运行 `hoopa ring migrate --dry-run` 再运行 `hoopa ring migrate --apply`（对每个检测到的旧宿主机共存路由传入 `--coexistence-route ROUTE=auto|off`，凡转换到 `auto` 必须提供 `--magic-dns-suffix <tailnet>.ts.net`，缺失时以 `ring_suffix_required` 退出码 `3` 阻断）。v1.0 绝不直接复制旧 `tailscaled.state`，而是在 `state/ring/node/` 创建全新持久节点身份。
+4. **启动、发布并干净入网**：启动 v1.0 守护进程（`hoopa daemon run`，或 Linux 下 `hoopa service start`），执行 `hoopa apply`，再显式执行 `hoopa ring up` 并通过 `hoopa ring login --confirm-tailnet <tailnet-id>` 完成首次入网。
+
+## 验证边界与正式发布前仍需验收
+
+遵循 [verification-status.md](../specs/006-hoopa-ring-cross-platform/verification-status.md) 中记录的四层诚实验证模型：
+
+- **已在 Linux `amd64` 实测通过**：Tier 1 双模块离线/隔离门禁与 SC-001 体积/冷启动/RSS 预算（除下文最小容器缺失 `zsh` 的子测试外）、Tier 2 隔离多进程集成（`--mode tier2` 与 `--mode tier2-ring`，官方 Mihomo `v1.19.36` + 回环实验室控制面）以及 Tier 3 `linux/amd64` 原生主机验证（`netns-lo-only`、`--mode tier3-linux`）。
+- **正式发布 / 晋级 GA 前仍需完成（当前标记为 `unverified`）**：
+  1. **Linux Tier 1 `zsh` 子测试**（`TestCompletionNative/zsh`、`TestUS3EnvAndRunNative/zsh/*`、`TestSessionProfiles/zsh`）：在安装有 `/bin/zsh` 的 Linux 主机或 CI Runner 上执行通过。
+  2. **原生 `linux/arm64` 真机验收**：在真实 `linux/arm64` 硬件上运行 `scripts/offline-gate.sh`、`netns-lo-only` 下的 `--mode tier3-linux` 与原生归档安装验证（交叉编译绝不等同于原生执行）。
+  3. **原生 macOS（`darwin/arm64`、`darwin/amd64`）真机验收与官方 Darwin Mihomo 校验和锁定**：核验官方 `mihomo-darwin-{arm64,amd64}-v1.19.36.gz` 的 SHA-256 摘要（`DARWIN_MIHOMO_*_SHA256`），在真实 Apple Silicon 与 Intel Mac 上运行 `scripts/offline-gate.sh`、`scripts/bench-footprint.sh` 与 `--mode tier3-darwin`（`loopback-control+socket-audit`），并在完成原生 macOS 休眠前阻滞器实测前保持 macOS Peer Relay 以 `relay_suspend_guard_unavailable` 失败关闭。
+  4. **Tier 4 按需授权实网与真实 Tailnet 验收**（参见[验收清单](LINUX-SSH.zh-CN.md#停用旧方案前的验收)与 [v1.0 验证指南](../specs/006-hoopa-ring-cross-platform/quickstart.md)）：真实订阅、真实 Tailnet 入网/密钥到期/ACL Grant、真实 `direct -> DERP -> direct` 诊断切换、真实三节点私有 Peer Relay（`tailscale.com/cap/relay`）与完整清理，以及真实 Webhook 告警投递。
+
+交叉编译、离线夹具与隔离回环实验室均无法替代原生 arm64/macOS 或 Tier 4 真实 Tailnet 验收。本待发行说明不代表已推送标签或正式发布 GA 版本。

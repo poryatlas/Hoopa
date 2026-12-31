@@ -70,7 +70,7 @@ func TestV2UnitStoreSubRetireLock(t *testing.T) {
 }
 
 func TestV2UnitStorePendingStopEvent(t *testing.T) {
-	state, err := OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+	state, err := OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestV2UnitStorePendingStopEvent(t *testing.T) {
 }
 
 func TestV2UnitStorePendingStopEventRetriesParentSync(t *testing.T) {
-	state, err := OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+	state, err := OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 	if err != nil {
 		t.Fatal(err)
 	}

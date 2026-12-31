@@ -40,6 +40,9 @@ mihomo.local.*
 # Build & test outputs (Go and general)
 /hoopa
 /hoopa.exe
+/hoopa-ring
+/hoopa-ring.exe
+/hoopa-ring-lab-control
 bin/
 dist/
 build/

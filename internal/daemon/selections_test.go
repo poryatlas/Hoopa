@@ -38,10 +38,7 @@ func TestUnitDaemonSelectorUnconfirmedWriteStaysTainted(t *testing.T) {
 	dev, ino, err := platform.ProcessExeIdentity(os.Getpid())
 	us1Must(t, err)
 	runtime := &core.CoreRuntimeState{
-		ProcessIdentity: platform.ProcessIdentity{
-			CoreIdentity: route.CoreIdentity{BootID: boot, PID: os.Getpid(), Starttime: start},
-			UID:          os.Geteuid(), ExeDev: dev, ExeIno: ino,
-		},
+		ProcessIdentity:  platform.NativeProcessIdentity(os.Getpid(), os.Geteuid(), boot, start, dev, ino),
 		ControllerListen: strings.TrimPrefix(server.URL, "http://"),
 	}
 	secret, err := store.NewCoreSecret()

@@ -36,7 +36,9 @@ func ReplayOpen(ctx context.Context, db *sql.DB, cfg PreparedNotifyConfig, apply
 	now := clock().UTC()
 	rows, err := tx.QueryContext(ctx, `
         SELECT e.event_id, e.transition, e.event_type, e.severity, i.scope_kind, i.scope_name,
-               i.affected_routes_json, COALESCE(json_extract(e.context_json, '$.subscription'),'')
+               i.affected_routes_json, CASE WHEN e.scope_kind IN ('ring','ring_peer') THEN ''
+                   ELSE COALESCE(json_extract(e.context_json, '$.subscription'),'') END,
+               e.scope_kind, e.scope_name, e.created_at, e.context_json
           FROM incidents i JOIN events e USING(occurrence_id)
          WHERE i.state='open' AND e.event_seq IN (
              SELECT MAX(event_seq) FROM events WHERE transition IN ('opened','escalated') GROUP BY occurrence_id
@@ -57,11 +59,24 @@ func ReplayOpen(ctx context.Context, db *sql.DB, cfg PreparedNotifyConfig, apply
 	var candidates []candidate
 	for rows.Next() {
 		var ev MatchEventInput
-		var id, routes string
-		if err := rows.Scan(&id, &ev.Transition, &ev.EventType, &ev.Severity, &ev.ScopeKind, &ev.ScopeName, &routes, &ev.SubscriptionName); err != nil {
+		var id, routes, scope, name, created, raw string
+		if err := rows.Scan(&id, &ev.Transition, &ev.EventType, &ev.Severity, &ev.ScopeKind, &ev.ScopeName, &routes, &ev.SubscriptionName, &scope, &name, &created, &raw); err != nil {
 			return ReplayResult{}, err
 		}
-		if err := json.Unmarshal([]byte(routes), &ev.AffectedRoutes); err != nil {
+		if isRingScope(scope) || isRingScope(ev.ScopeKind) || RingScope(ev.EventType) != "" {
+			// Validate the retained event before even previewing a replay.
+			// Claims re-render it from SQLite at every delivery attempt.
+			if scope != ev.ScopeKind {
+				return ReplayResult{}, notifyValidation("invalid_ring_scope")
+			}
+			if _, err := renderRingPayload(RenderEvent{
+				EventID: id, Transition: ev.Transition, EventType: ev.EventType, Severity: ev.Severity,
+				ScopeKind: scope, ScopeName: name, CreatedAt: created, Context: json.RawMessage(raw),
+			}); err != nil {
+				return ReplayResult{}, err
+			}
+			ev.ScopeName = safeRingAlias(name)
+		} else if err := json.Unmarshal([]byte(routes), &ev.AffectedRoutes); err != nil {
 			return ReplayResult{}, err
 		}
 		for _, target := range cfg.MatchedTargets(ev) {

@@ -12,9 +12,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func snapshotTestRoot(t *testing.T) (*Root, string) {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "state")
+	dir := filepath.Join(canonicalTempDir(t), "state")
 	root, err := OpenRoot(dir, true)
 	if err != nil {
 		t.Fatal(err)

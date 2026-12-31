@@ -1,0 +1,80 @@
+{
+  "spawnMS": 1700000000000,
+  "pluginPID": 400,
+  "challenge": {
+    "phase": "challenge",
+    "protocol": 1,
+    "hoopa_version": "v0.6",
+    "instance_id": "AAECAwQFBgcICQoLDA0ODw",
+    "daemon_nonce": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk8"
+  },
+  "response": {
+    "protocol": 1,
+    "hoopa_version": "v0.6",
+    "instance_id": "AAECAwQFBgcICQoLDA0ODw",
+    "tailscale_version": "v1.106.8",
+    "capabilities": [
+      "disco_ping",
+      "ipn_watch",
+      "netcheck",
+      "netstack_only",
+      "peer_relay",
+      "peer_tcp",
+      "tcp_gate"
+    ],
+    "plugin_nonce": "UFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm8",
+    "nonce_proof": "_xRIsp3C6s51q9xhA44kkIiVNhM2wryLGZzEMxipknA"
+  },
+  "finish": {
+    "phase": "finish",
+    "protocol": 1,
+    "hoopa_version": "v0.6",
+    "instance_id": "AAECAwQFBgcICQoLDA0ODw",
+    "nonce_proof": "KdH3Yr8QK0ta3unuPUyAz3CI_TR6w34c9XznYTPqTLk"
+  },
+  "ack": {
+    "nonce_proof": "ThVOf0vtOKTRRSMUMQmpMleuHe6kJbY26VHhME3JbOI"
+  },
+  "transcriptHex": "00000004000000010000000476302e360000000876312e3130362e3800000010000102030405060708090a0b0c0d0e0f000000040000012c000000040000019000000020303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f00000020505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f0000005e0000000a646973636f5f70696e670000000969706e5f7761746368000000086e6574636865636b0000000d6e6574737461636b5f6f6e6c790000000a706565725f72656c617900000008706565725f746370000000087463705f67617465",
+  "keysHex": {
+    "controlRequest": "2f3c7ec0120290057cc102abba3c7f15d58e2a8bc95ba0ba4cf6fab6551fb10b",
+    "controlResponse": "47e39507d3b3e7834d67dfcb9fe755a985fddda10d85b8010fe356d9d4d584f3",
+    "tunnelOpen": "11190b86b0536d2b01fe45d2a120643e85d8ff5c0ff546de36ad95a7746da7f7",
+    "tunnelAccept": "d20d63a9948474029dd0762ae9f950f9ec6fb9c50c66e82fd2c1daa477897d3f"
+  },
+  "reject": [
+    "protocol",
+    "release",
+    "upstream",
+    "instance",
+    "daemon_nonce",
+    "plugin_nonce",
+    "parent_pid",
+    "plugin_pid",
+    "challenge_proof",
+    "finish_proof",
+    "ack_proof"
+  ],
+  "timing": [
+    {
+      "startMS": 0,
+      "finishMS": 2999,
+      "valid": true
+    },
+    {
+      "startMS": 0,
+      "finishMS": 3000,
+      "valid": false
+    },
+    {
+      "startMS": 2500,
+      "finishMS": 4999,
+      "valid": true
+    },
+    {
+      "startMS": 2500,
+      "finishMS": 5000,
+      "valid": false
+    }
+  ]
+}

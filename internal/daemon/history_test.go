@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/route"
@@ -58,8 +57,15 @@ func TestRuntimeHistoryBoundedAndDistinct(t *testing.T) {
 	}
 }
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	us1Must(t, err)
+	return dir
+}
+
 func TestRestoreRetainsBreakers(t *testing.T) {
-	state, err := store.OpenRoot(t.TempDir()+"/state", true)
+	state, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 	us1Must(t, err)
 	defer state.Close()
 	s := &Server{state: state}
@@ -168,33 +174,6 @@ func us2HistoryAndStartup(t *testing.T, cli string) {
 	f.cliJSON(3, "rollback", "previous")
 	if f.stateData().Generation != before.Generation {
 		t.Fatal("corrupt target changed runtime")
-	}
-}
-
-func TestHistoryRestoreCannotReviveExpiredHostGate(t *testing.T) {
-	f, _, sock := newV4OfflineHostGate(t)
-	useV4GateMockMihomo(t, f)
-	us1Must(t, f.server.gate.StopScheduler(t.Context()))
-	ports := us1Ports(t, 2)
-	work := contractRoute("work", ports[0])
-	extra := contractRoute("extra", ports[1])
-	for _, routes := range [][]route.Route{{work, extra}, {work}} {
-		us1WriteYAML(t, f.cfgRoot, store.RoutesFile, route.File{SchemaVersion: store.SchemaVersion, Routes: routes})
-		requireV4GateHTTP(t, f, "/v1/apply", "{}", 200, "")
-	}
-	requireV4GateHTTP(t, f, "/v1/gate/open", `{"name":"work","route":"work","port":28571,"ttl":"1m"}`, 200, "")
-	requireV4GateHTTP(t, f, "/v1/gate/open", `{"name":"other","target":"127.0.0.1:3127","proto":"tcp","port":28572,"ttl":"5m"}`, 200, "")
-	before := f.server.current.ActiveSnapshotID
-	f.advanceClock(2 * time.Minute)
-	requireV4GateHTTP(t, f, "/v1/history/restore", `{"target":"previous"}`, 409, "gate_conflict")
-	if f.server.current.ActiveSnapshotID != before {
-		t.Fatal("expired gate did not block reactivation")
-	}
-	us1Must(t, f.server.gate.ReconcileExpiredOnBoot(t.Context()))
-	requireV4GateHTTP(t, f, "/v1/history/restore", `{"target":"previous"}`, 200, "")
-	serve := readFakeServeState(t, sock)
-	if serve.TCP["28571"].TCPForward != "" || serve.TCP["28572"].TCPForward == "" {
-		t.Fatal("history replayed an expired Gate or revoked an unrelated mapping")
 	}
 }
 
@@ -400,30 +379,5 @@ func TestHistoryRestoreRechecksBreakers(t *testing.T) {
 				t.Fatalf("launches=%d health=%s response=%d %s", launches, s.current.CoreHealth, rec.Code, rec.Body)
 			}
 		})
-	}
-}
-
-func TestHistoryRestorePreservesLiteralGate(t *testing.T) {
-	f, _, sock := newV4OfflineHostGate(t)
-	useV4GateMockMihomo(t, f)
-	us1Must(t, f.server.gate.StopScheduler(t.Context()))
-	ports := us1Ports(t, 2)
-	work := contractRoute("work", ports[0])
-	extra := contractRoute("extra", ports[1])
-	for _, routes := range [][]route.Route{{work, extra}, {work}} {
-		us1WriteYAML(t, f.cfgRoot, store.RoutesFile, route.File{SchemaVersion: store.SchemaVersion, Routes: routes})
-		requireV4GateHTTP(t, f, "/v1/apply", "{}", 200, "")
-	}
-	target := fmt.Sprintf("127.0.0.1:%d", ports[1])
-	requireV4GateHTTP(t, f, "/v1/gate/open", fmt.Sprintf(`{"name":"literal","target":%q,"proto":"tcp","port":28573,"ttl":"5m"}`, target), 200, "")
-	before := f.server.current.Generation
-	lease := round4GateState(t, f).Leases["literal"]
-	mapping := readFakeServeState(t, sock).TCP["28573"].TCPForward
-	if lease.Port != 28573 || mapping == "" {
-		t.Fatal("literal Gate fixture missing")
-	}
-	requireV4GateHTTP(t, f, "/v1/history/restore", `{"target":"previous"}`, 409, "gate_conflict")
-	if round4GateState(t, f).Leases["literal"] != lease || readFakeServeState(t, sock).TCP["28573"].TCPForward != mapping || f.server.current.Generation != before {
-		t.Fatal("restore displaced a literal Gate")
 	}
 }
