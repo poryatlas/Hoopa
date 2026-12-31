@@ -7,13 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/ipc"
 	"tailscale.com/derp/derpserver"
-	"tailscale.com/envknob"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/tstest/integration/testcontrol"
@@ -21,13 +22,24 @@ import (
 )
 
 func TestInteractiveLoginWithLoopbackControl(t *testing.T) {
-	for _, name := range []string{"TS_ASSUME_NETWORK_UP_FOR_TEST", "TS_DISABLE_PORTMAPPER", "TS_NO_LOGS_NO_SUPPORT"} {
-		envknob.SetenvForTest(t, name, "true")
+	// tsnet workers can still read cached process-wide settings during
+	// cleanup. Set them before the child starts and never mutate them.
+	const child = "HOOPA_TEST_LOGIN_CONTROL"
+	if os.Getenv(child) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), child+"=1",
+			"TS_ASSUME_NETWORK_UP_FOR_TEST=true", "TS_DISABLE_PORTMAPPER=true",
+			"TS_NO_LOGS_NO_SUPPORT=true", "TS_DEBUG_ALWAYS_USE_DERP=false",
+			"TS_AUTHKEY=", "TS_AUTH_KEY=", "TS_CLIENT_SECRET=", "TS_CLIENT_ID=",
+			"TS_ID_TOKEN=", "TS_AUDIENCE=", "TSNET_FORCE_LOGIN=")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("loopback login child: %v\n%s", err, out)
+		}
+		return
 	}
-	for _, name := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TSNET_FORCE_LOGIN"} {
-		envknob.SetenvForTest(t, name, "")
-	}
-	envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "false")
+
 	const tailnetID, magicDNS = "net-fixture", "fixture.ts.net"
 	// A single-node tailnet needs a live DERP connection to reach Running.
 	derp := derpserver.New(key.NewNode(), discard)
