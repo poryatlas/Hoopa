@@ -256,7 +256,7 @@ func (f *contractAPI) checkDisk(name string, root *store.Root, file string) {
 		}
 	case "core-known-empty", "log-sink-running", "log-sink-drained":
 		projectDarwinIdentity(f.t, obj, f.server.discovery.BootSession)
-	case "selector-taint":
+	case "selector-taint", "probe-window":
 		projectDarwinCoreIdentity(f.t, obj, f.server.discovery.BootSession)
 	}
 	checkAPIGolden(f.t, "schemas/"+name, f.normalize("", obj))

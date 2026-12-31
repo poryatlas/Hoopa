@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -419,6 +420,13 @@ func TestContractRegressionCoreRuntimeDigests(t *testing.T) {
 			raw := us3Read(t, filepath.Join(contractGoldenDir, "schemas", "core-"+tc.name+".json"))
 			input := contractJSON(t, []byte(raw))
 			input["uid"] = os.Geteuid()
+			if runtime.GOOS == "darwin" {
+				input["platform"] = "darwin"
+				input["boot_session"] = input["boot_id"]
+				input["start_time"] = input["starttime"]
+				delete(input, "boot_id")
+				delete(input, "starttime")
+			}
 			opsMust(t, state.WriteJSONAtomic(core.RuntimeFile, input))
 			got, err := core.ReadRuntime(state)
 			opsMust(t, err)
