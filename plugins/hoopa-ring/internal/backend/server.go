@@ -43,7 +43,10 @@ type Server struct {
 	cancel                context.CancelFunc
 	closed                bool
 	ref, expected, suffix string
-	snapshot              atomic.Pointer[ipc.Identity]
+	// A companion-only pin can survive a lost confirmation reply. Keep it
+	// as a constraint, but require fresh approval from an unbound daemon.
+	pinned   string
+	snapshot atomic.Pointer[ipc.Identity]
 }
 
 func (s *Server) Identity() ipc.Identity {
@@ -89,7 +92,7 @@ func (s *Server) Up(ctx context.Context, v ipc.Up) (ipc.Operation, string) {
 		f.Close()
 		return ipc.Operation{}, "relay_unavailable"
 	}
-	v.Tailnet, ok = boundTailnet(guarded, v.Tailnet)
+	pinned, ok := boundTailnet(guarded, v.Tailnet)
 	if !ok {
 		f.Close()
 		return ipc.Operation{}, "plugin_not_ready"
@@ -104,8 +107,8 @@ func (s *Server) Up(ctx context.Context, v ipc.Up) (ipc.Operation, string) {
 		x509.SetFallbackRoots(roots)
 	}
 	s.lock = f
-	s.ref, s.expected, s.suffix = v.Identity, v.Tailnet, suffix(v.Suffix)
-	s.server = &tsnet.Server{Dir: v.Dir, Store: guarded, Hostname: v.Hostname, Port: v.Port, Tailnet: tailcfg.StableTailnetID(v.Tailnet), ControlURL: v.ControlURL, Logf: discard, UserLogf: discard}
+	s.ref, s.expected, s.suffix, s.pinned = v.Identity, v.Tailnet, suffix(v.Suffix), pinned
+	s.server = &tsnet.Server{Dir: v.Dir, Store: guarded, Hostname: v.Hostname, Port: v.Port, Tailnet: tailcfg.StableTailnetID(pinned), ControlURL: v.ControlURL, Logf: discard, UserLogf: discard}
 	if ctx.Err() != nil || s.server.Start() != nil {
 		return ipc.Operation{}, "plugin_not_ready"
 	}
@@ -114,7 +117,7 @@ func (s *Server) Up(ctx context.Context, v ipc.Up) (ipc.Operation, string) {
 		return ipc.Operation{}, "plugin_not_ready"
 	}
 	s.snapshot.Store(&ipc.Identity{State: "starting"})
-	if st, err := s.client.StatusWithoutPeers(ctx); err == nil {
+	if st, err := s.client.StatusWithoutPeers(ctx); err == nil && st != nil {
 		s.update(st)
 	}
 	if ctx.Err() != nil {
@@ -127,7 +130,8 @@ func (s *Server) Up(ctx context.Context, v ipc.Up) (ipc.Operation, string) {
 }
 
 func (s *Server) update(st *ipnstate.Status) {
-	prev := s.Identity().State
+	prior := s.Identity()
+	prev := prior.State
 	if prev == "identity_mismatch" || prev == "auth_logout" || prev == "failed" {
 		return
 	}
@@ -136,27 +140,18 @@ func (s *Server) update(st *ipnstate.Status) {
 	case "Running":
 		tn := st.CurrentTailnet
 		switch {
-		case tn == nil || !ipc.ValidStableID(string(tn.StableID)) || s.expected != "" && string(tn.StableID) != s.expected || s.suffix != "" && suffix(tn.MagicDNSSuffix) != s.suffix:
+		case tn == nil || !ipc.ValidStableID(string(tn.StableID)) ||
+			s.pinned != "" && string(tn.StableID) != s.pinned ||
+			s.expected != "" && string(tn.StableID) != s.expected ||
+			s.suffix != "" && suffix(tn.MagicDNSSuffix) != s.suffix:
 			id.State = "identity_mismatch"
 		case s.expected == "":
-			id.State = "needs_login"
+			id = runningIdentity(st)
 		case s.server != nil && prev != "running" && ipn.WriteState(s.server.Store, bindingKey, []byte(s.expected)) != nil:
 			id.State = "failed"
 		default:
-			id.State = "running"
-			id.Match = true
-			if s.suffix == "" {
-				s.suffix = suffix(tn.MagicDNSSuffix)
-			}
-			if st.Self != nil && st.Self.ID != "" && !st.Self.PublicKey.IsZero() {
-				hash := sha256.Sum256([]byte(st.Self.PublicKey.String()))
-				id.SelfStableID, id.NodeKeyHash = string(st.Self.ID), hex.EncodeToString(hash[:])
-				id.TailnetID, id.MagicDNSSuffix = string(tn.StableID), suffix(tn.MagicDNSSuffix)
-			}
-			if st.Self != nil && st.Self.KeyExpiry != nil && !st.Self.KeyExpiry.IsZero() {
-				ms := uint64(st.Self.KeyExpiry.UnixMilli())
-				id.KeyExpiry = &ms
-			}
+			s.setRunning(runningIdentity(st))
+			return
 		}
 	case "NeedsLogin":
 		id.State = "needs_login"
@@ -168,6 +163,40 @@ func (s *Server) update(st *ipnstate.Status) {
 			id.State = prev
 		}
 	}
+	// Freeze the first candidate across background observations, including
+	// the gap between showing the user a network and their confirmation.
+	if prev == "needs_confirmation" && (id.State != prev || !sameCandidate(prior, id)) {
+		id = ipc.Identity{State: "identity_mismatch"}
+	}
+	s.snapshot.Store(&id)
+}
+
+func sameCandidate(a, b ipc.Identity) bool {
+	return a.TailnetID == b.TailnetID && a.MagicDNSSuffix == b.MagicDNSSuffix &&
+		a.SelfStableID == b.SelfStableID && a.NodeKeyHash == b.NodeKeyHash
+}
+
+func runningIdentity(st *ipnstate.Status) ipc.Identity {
+	id := ipc.Identity{
+		State: "needs_confirmation", TailnetID: string(st.CurrentTailnet.StableID),
+		MagicDNSSuffix: suffix(st.CurrentTailnet.MagicDNSSuffix),
+	}
+	if st.Self != nil && st.Self.ID != "" && !st.Self.PublicKey.IsZero() {
+		hash := sha256.Sum256([]byte(st.Self.PublicKey.String()))
+		id.SelfStableID, id.NodeKeyHash = string(st.Self.ID), hex.EncodeToString(hash[:])
+	}
+	if st.Self != nil && st.Self.KeyExpiry != nil && !st.Self.KeyExpiry.IsZero() {
+		ms := uint64(st.Self.KeyExpiry.UnixMilli())
+		id.KeyExpiry = &ms
+	}
+	return id
+}
+
+func (s *Server) setRunning(id ipc.Identity) {
+	if s.suffix == "" {
+		s.suffix = id.MagicDNSSuffix
+	}
+	id.State, id.Match = "running", true
 	s.snapshot.Store(&id)
 }
 
@@ -188,7 +217,7 @@ func (s *Server) observe(ctx context.Context) {
 		check, cancel := context.WithTimeout(ctx, 2*time.Second)
 		st, err := s.client.StatusWithoutPeers(check)
 		cancel()
-		if err != nil {
+		if err != nil || st == nil {
 			s.snapshot.Store(&ipc.Identity{State: "failed"})
 		} else {
 			s.update(st)
@@ -200,29 +229,45 @@ func (s *Server) observe(ctx context.Context) {
 func (s *Server) Login(ctx context.Context, v ipc.Login) (ipc.Operation, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.client == nil || s.Identity().State != "needs_login" || s.ref != v.Identity {
+	id := s.Identity()
+	if s.closed || s.client == nil || s.ref != v.Identity {
 		return ipc.Operation{}, "plugin_not_ready"
 	}
-	if v.Confirm != "" && !ipc.ValidStableID(v.Confirm) || len(v.AuthKey) > 16<<10 || s.expected == "" && v.Confirm == "" || s.expected != "" && v.Confirm != "" && v.Confirm != s.expected {
+	if v.Confirm != "" && !ipc.ValidStableID(v.Confirm) || len(v.AuthKey) > 16<<10 {
 		return ipc.Operation{}, "invalid_request"
 	}
+	switch id.State {
+	case "needs_confirmation":
+		// The observer can finish browser login between the daemon's Up
+		// status read and this RPC. Return the existing candidate without
+		// reissuing a URL or treating a bare request as consent.
+		if v.Confirm == "" && v.AuthKey == "" {
+			return ipc.Operation{ID: ipc.NewID(), State: id.State}, ""
+		}
+		return s.confirmLogin(ctx, v, id)
+	case "needs_login":
+	default:
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	if s.expected == "" && v.Confirm == "" && v.AuthKey != "" ||
+		v.Confirm != "" && (s.expected != "" && v.Confirm != s.expected || s.pinned != "" && v.Confirm != s.pinned) {
+		return ipc.Operation{}, "invalid_request"
+	}
+	st, err := s.client.StatusWithoutPeers(ctx)
+	if ctx.Err() != nil {
+		return ipc.Operation{}, "operation_timeout"
+	}
+	if err != nil || st == nil {
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	op := ipc.Operation{ID: ipc.NewID(), State: "auth_login"}
 	if s.expected == "" {
 		s.expected = v.Confirm
 	}
-	s.snapshot.Store(&ipc.Identity{State: "auth_login"})
-	op := ipc.Operation{ID: ipc.NewID(), State: "auth_login"}
-	st, err := s.client.StatusWithoutPeers(ctx)
-	if err != nil {
-		return ipc.Operation{}, "plugin_not_ready"
-	}
 	if st.BackendState == "Running" {
-		s.update(st)
-		if !s.Identity().Match {
-			return ipc.Operation{}, "plugin_not_ready"
-		}
-		op.State = "running"
-		return op, ""
+		return s.loginRunning(st, op)
 	}
+	s.snapshot.Store(&ipc.Identity{State: "auth_login"})
 	if v.AuthKey != "" {
 		err = s.client.Start(ctx, ipn.Options{AuthKey: v.AuthKey})
 		v.AuthKey = ""
@@ -238,16 +283,11 @@ func (s *Server) Login(ctx context.Context, v ipc.Login) (ipc.Operation, string)
 	defer timer.Stop()
 	for {
 		st, err := s.client.StatusWithoutPeers(ctx)
-		if err != nil {
+		if ctx.Err() != nil || err != nil || st == nil {
 			return ipc.Operation{}, "operation_timeout"
 		}
 		if st.BackendState == "Running" {
-			s.update(st)
-			if !s.Identity().Match {
-				return ipc.Operation{}, "plugin_not_ready"
-			}
-			op.State = "running"
-			return op, ""
+			return s.loginRunning(st, op)
 		}
 		if st.AuthURL != "" {
 			op.AuthURL = st.AuthURL
@@ -259,6 +299,45 @@ func (s *Server) Login(ctx context.Context, v ipc.Login) (ipc.Operation, string)
 		case <-timer.C:
 		}
 	}
+}
+
+func (s *Server) loginRunning(st *ipnstate.Status, op ipc.Operation) (ipc.Operation, string) {
+	s.update(st)
+	op.State = s.Identity().State
+	if op.State != "running" && op.State != "needs_confirmation" {
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	return op, ""
+}
+
+func (s *Server) confirmLogin(ctx context.Context, v ipc.Login, observed ipc.Identity) (ipc.Operation, string) {
+	if v.AuthKey != "" || v.Confirm == "" || v.Confirm != observed.TailnetID {
+		return ipc.Operation{}, "invalid_request"
+	}
+	st, err := s.client.StatusWithoutPeers(ctx)
+	if ctx.Err() != nil {
+		return ipc.Operation{}, "operation_timeout"
+	}
+	if err != nil || st == nil {
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	s.update(st)
+	current := s.Identity()
+	if current.State != "needs_confirmation" || !sameCandidate(current, observed) ||
+		!ipc.ValidStableID(current.SelfStableID) || current.NodeKeyHash == "" ||
+		current.KeyExpiry != nil && *current.KeyExpiry <= uint64(time.Now().UnixMilli()) {
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	if ctx.Err() != nil {
+		return ipc.Operation{}, "operation_timeout"
+	}
+	if ipn.WriteState(s.server.Store, bindingKey, []byte(v.Confirm)) != nil {
+		s.snapshot.Store(&ipc.Identity{State: "failed"})
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	s.expected = v.Confirm
+	s.setRunning(current)
+	return ipc.Operation{ID: ipc.NewID(), State: "running"}, ""
 }
 
 func (s *Server) Logout(ctx context.Context, v ipc.Logout) (string, string) {
@@ -279,8 +358,7 @@ func (s *Server) Logout(ctx context.Context, v ipc.Logout) (string, string) {
 	if s.server.Store.WriteState(bindingKey, nil) != nil {
 		return "unknown", ""
 	}
-	s.expected = ""
-	s.suffix = ""
+	s.expected, s.pinned, s.suffix = "", "", ""
 	return "confirmed", ""
 }
 func (s *Server) Close() error {

@@ -741,6 +741,9 @@ func renderRingStatusHuman(w io.Writer, data json.RawMessage) error {
 	}
 	fmt.Fprintf(w, "Plugin: state=%s version=%s backend=%s identity_match=%s\n",
 		st.Plugin.State, fmtStrPtr(st.Plugin.Version), fmtStrPtr(st.Plugin.BackendState), fmtBoolPtr(st.Plugin.IdentityMatch))
+	if st.Plugin.LoginOperationID != nil {
+		fmt.Fprintf(w, "Login operation: %q\n", *st.Plugin.LoginOperationID)
+	}
 	fmt.Fprintf(w, "Bridge: state=%s verified=%s\n", st.Bridge.State, fmtBoolPtr(st.Bridge.Verified))
 	fmt.Fprintf(w, "Control: connected=%s (source=%s freshness=%s confidence=%s)\n",
 		fmtBoolPtr(st.ControlConnected), st.ControlObservation.Source, st.ControlObservation.Freshness, st.ControlObservation.Confidence)

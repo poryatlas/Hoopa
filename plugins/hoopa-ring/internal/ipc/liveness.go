@@ -27,8 +27,8 @@ type Server struct {
 	heartbeatSeq     uint64
 	challenges       map[string]bool
 	policyState
-	starting, started, logout, closing bool
-	liveTimer                          *time.Timer
+	starting, started, loggingIn, logout, closing bool
+	liveTimer                                     *time.Timer
 }
 
 func newServer(ctx context.Context, version string, b *bootstrap, node Backend, h Hooks) *Server {
@@ -150,8 +150,13 @@ func (s *Server) renew(a attempt, v Renew, now sample) (any, string) {
 	return object{"accepted_heartbeat_seq": v.Seq, "challenge": v.Challenge, "effective_not_after_unix_ms": end.utc}, ""
 }
 func applyStatusOverlay(st Status, ov StatusOverlay) Status {
-	if ov.BackendState != "" && ov.BackendState != "unknown" {
-		st.BackendState = ov.BackendState
+	if st.BackendState != "needs_confirmation" && st.BackendState != "auth_login" {
+		if ov.BackendState != "" && ov.BackendState != "unknown" {
+			st.BackendState = ov.BackendState
+		}
+		if ov.KeyExpiry != nil || ov.KeyExpiryKnown {
+			st.KeyExpiry = ov.KeyExpiry
+		}
 	}
 	st.ObservationGeneration = ov.ObservationGeneration
 	st.Connected = ov.Connected
@@ -159,9 +164,6 @@ func applyStatusOverlay(st Status, ov StatusOverlay) Status {
 		st.Control = *ov.Control
 	}
 	st.HomeDERP = ov.HomeDERP
-	if ov.KeyExpiry != nil || ov.KeyExpiryKnown {
-		st.KeyExpiry = ov.KeyExpiry
-	}
 	st.EventSeq = ov.EventSeq
 	if ov.Observation != nil {
 		st.Observation = *ov.Observation
@@ -176,7 +178,7 @@ func (s *Server) status(now sample) Status {
 	id := s.backend.Identity()
 	unknown := Evidence{Source: "unknown", Freshness: "unknown", Confidence: "unknown", Coverage: "unknown"}
 	var match *bool
-	if id.Match || id.State == "identity_mismatch" {
+	if id.Match || id.State == "identity_mismatch" || id.State == "needs_confirmation" {
 		match = &id.Match
 	}
 	state := id.State

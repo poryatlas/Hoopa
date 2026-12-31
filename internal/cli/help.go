@@ -18,6 +18,9 @@ func commandDetails(args []string) string {
 	}
 	switch args[0] {
 	case "ring":
+		if op == "login" {
+			return "\nOpen the one-time browser URL, then verify the Tailnet ID and MagicDNS suffix before confirming the binding.\nWith redirected input or output, or with --json, rerun login after browser sign-in to see the candidate.\nConfirm the displayed network with --confirm-tailnet ID --operation-id OPERATION, or cancel with --cancel OPERATION.\nBefore browser sign-in, --confirm-tailnet ID sets the expected network.\nUse --auth-key-stdin to supply one auth key through standard input."
+		}
 		return "\nUp uses the configured capabilities or defaults to outbound-only. Mode replaces all capabilities.\nEnable one capability for a bounded duration or disable it independently. Relay also accepts on, off and status.\nUse open, list, extend, close and audit to manage temporary inbound TCP Gates.\nUse status, watch, peers, ping, netcheck, doctor, history and logs for diagnostics and live monitoring.\nDown closes Ring streams. Lockdown blocks grants across restarts. Unlock leaves Ring stopped.\nUse status --offline or doctor --offline for unverified local inspection. Login reads a key only from stdin.\nUse migrate --dry-run to check legacy cleanup before offline migration.\nExample\n  hoopa ring up --mode outbound-only --for 1h\n  hoopa ring ping build --method disco --samples 5 --json\n  hoopa ring doctor --peer build --port 22 --route daily\n  hoopa ring watch --peer build --json"
 	case "route", "pool":
 		if op == "set" && args[0] == "route" {

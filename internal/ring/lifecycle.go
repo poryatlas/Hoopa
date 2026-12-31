@@ -33,13 +33,28 @@ type enrollment struct {
 	policy  wire.Policy
 	expires time.Time
 	change  policyChange
+	// Never expose an unconfirmed identity via the public authorization state.
+	candidate            store.RingTailnetBinding
+	confirmationRequired bool
+}
+
+type LoginRequest struct {
+	ID             string
+	Expected       uint64
+	AuthKey        string
+	ConfirmTailnet string
+	OperationID    string
 }
 
 type LoginResult struct {
-	ID      string     `json:"operation_id"`
-	State   string     `json:"state"`
-	Expires *time.Time `json:"expires_at"`
-	URL     string     `json:"auth_url,omitempty"`
+	AuthGeneration       uint64     `json:"auth_generation"`
+	ConfirmationRequired bool       `json:"confirmation_required"`
+	TailnetID            string     `json:"tailnet_id,omitempty"`
+	MagicDNSSuffix       string     `json:"magic_dns_suffix,omitempty"`
+	ID                   string     `json:"operation_id"`
+	State                string     `json:"state"`
+	Expires              *time.Time `json:"expires_at"`
+	URL                  string     `json:"auth_url,omitempty"`
 }
 
 // Up is the low-level explicit enrollment entry point.
@@ -86,6 +101,7 @@ func (m *Manager) up(ctx context.Context, id string, g uint64, cfg store.RingCon
 	}
 	e := &enrollment{config: cfg, policy: p, change: change, expires: time.UnixMilli(int64(min(p.Deadline.NotAfterUnixMS, p.Deadline.IssuedAtUnixMS+300000))).UTC()}
 	c.enrollment = e
+	m.state.Phase = "starting"
 	m.state.Desired = vector(p)
 	m.mu.Unlock()
 	err := m.confirm(ctx, c, g, e, id, "")
@@ -134,32 +150,33 @@ func (m *Manager) confirm(ctx context.Context, c *child, g uint64, e *enrollment
 			m.mu.Unlock()
 			return ErrNeedsLogin
 		}
-		if isRunningBackendState(st.BackendState) {
+		if st.BackendState == "needs_confirmation" || isRunningBackendState(st.BackendState) {
 			b := store.RingTailnetBinding{StableID: st.SelfStableID, NodeKeyHash: st.NodeKeyHash, TailnetID: st.TailnetID, MagicDNSSuffix: st.MagicDNSSuffix, IdentityMode: c.node.IdentityMode}
-			if !validStatus(st, wire.Capabilities{}) || confirm != "" && confirm != b.TailnetID || c.node.TailnetID != "" && c.node.TailnetID != b.TailnetID || c.node.MagicDNSSuffix != "" && c.node.MagicDNSSuffix != b.MagicDNSSuffix || time.Now().After(e.expires) {
+			if !b.Valid() || c.node.MagicDNSSuffix != "" && c.node.MagicDNSSuffix != b.MagicDNSSuffix ||
+				!time.Now().Before(e.expires) || e.candidate.TailnetID != "" && e.candidate != b {
 				m.mu.Unlock()
 				return ErrIdentity
 			}
-			if err := m.disk.BindTailnet(b); err != nil {
+			if st.BackendState == "needs_confirmation" {
+				if confirm != "" || c.node.TailnetID != "" || m.state.Binding.TailnetID != "" ||
+					st.IdentityMatch == nil || *st.IdentityMatch || st.LoginRequired || st.Effective != (wire.Capabilities{}) ||
+					st.KeyExpiryAtUnixMS != nil && *st.KeyExpiryAtUnixMS <= uint64(time.Now().UnixMilli()) {
+					m.mu.Unlock()
+					return ErrIdentity
+				}
+				e.candidate, e.confirmationRequired = b, true
+				m.state.Phase = "needs_confirmation"
+				m.mu.Unlock()
+				return ErrNeedsLogin
+			}
+			// A plugin reporting Running cannot authorize its own first binding.
+			if !validStatus(st, wire.Capabilities{}) || c.node.TailnetID == "" && confirm == "" ||
+				confirm != "" && b.TailnetID != confirm || c.node.TailnetID != "" && c.node.TailnetID != b.TailnetID {
 				m.mu.Unlock()
 				return ErrIdentity
 			}
-			m.state.IdentityAndDirectory.TailnetID, m.state.IdentityAndDirectory.MagicDNSSuffix = b.TailnetID, b.MagicDNSSuffix
-			if st.KeyExpiryAtUnixMS != nil && *st.KeyExpiryAtUnixMS > 0 {
-				m.state.IdentityAndDirectory.KeyExpiryAt = time.UnixMilli(int64(*st.KeyExpiryAtUnixMS)).UTC()
-			}
-			m.state.Binding = b
 			m.mu.Unlock()
-			lock, err := m.paths.LockConfigReadOnly(ctx)
-			if err != nil {
-				return err
-			}
-			defer lock.Close()
-			cfg, _, err := store.LoadRingConfig(lock.Root())
-			if err != nil || !reflect.DeepEqual(cfg, e.config) {
-				return ErrValidation
-			}
-			return m.apply(ctx, id, g, e.policy, e.change)
+			return m.finishEnrollment(ctx, c, g, e, id, st, b)
 		}
 		m.mu.Unlock()
 		if !pending && !isStartingBackendState(st.BackendState) {
@@ -182,68 +199,214 @@ func minTime(a, b time.Time) time.Time {
 	return b
 }
 
-func (m *Manager) Login(ctx context.Context, id string, g uint64, key, confirm string) (LoginResult, error) {
-	m.mu.Lock()
-	c := m.child
-	if err := m.checkLocked(g, wire.Capabilities{}, c != nil && c.enrollment != nil && c.enrollment.change.explicit); err != nil {
-		m.mu.Unlock()
-		return LoginResult{}, err
+func (m *Manager) enrollmentConfig(ctx context.Context, e *enrollment) (*store.ConfigLock, error) {
+	lock, err := m.paths.LockConfigReadOnly(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if c == nil || c.enrollment == nil || m.state.Phase != "needs_login" {
+	cfg, _, err := store.LoadRingConfig(lock.Root())
+	if err != nil || !reflect.DeepEqual(cfg, e.config) {
+		lock.Close()
+		return nil, ErrValidation
+	}
+	return lock, nil
+}
+
+func (m *Manager) finishEnrollment(ctx context.Context, c *child, g uint64, e *enrollment, id string, st wire.StatusResponse, b store.RingTailnetBinding) error {
+	lock, err := m.enrollmentConfig(ctx, e)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	m.mu.Lock()
+	if err := m.checkEnrollmentLocked(ctx, c, g, e); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	if !validStatus(st, wire.Capabilities{}) || m.disk.BindTailnet(b) != nil {
+		m.mu.Unlock()
+		return ErrIdentity
+	}
+	m.state.IdentityAndDirectory.TailnetID, m.state.IdentityAndDirectory.MagicDNSSuffix = b.TailnetID, b.MagicDNSSuffix
+	if st.KeyExpiryAtUnixMS != nil {
+		m.state.IdentityAndDirectory.KeyExpiryAt = time.UnixMilli(int64(*st.KeyExpiryAtUnixMS)).UTC()
+	}
+	m.state.Binding = b
+	c.node.TailnetID, c.node.MagicDNSSuffix = b.TailnetID, b.MagicDNSSuffix
+	m.mu.Unlock()
+	return m.apply(ctx, id, g, e.policy, e.change)
+}
+
+func (m *Manager) checkEnrollmentLocked(ctx context.Context, c *child, g uint64, e *enrollment) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.child != c || c.enrollment != e || c.exited() || !time.Now().Before(e.expires) {
+		return ErrStopped
+	}
+	return m.checkLocked(g, vector(e.policy), e.change.explicit)
+}
+
+func (m *Manager) pendingLoginLocked(e *enrollment) LoginResult {
+	expires := e.expires
+	result := LoginResult{ID: m.state.LoginOperationID, State: "pending", Expires: &expires,
+		AuthGeneration: m.state.AuthGeneration, ConfirmationRequired: e.confirmationRequired}
+	if m.state.Phase == "needs_confirmation" {
+		result.State = "needs_confirmation"
+		result.TailnetID, result.MagicDNSSuffix = e.candidate.TailnetID, e.candidate.MagicDNSSuffix
+	}
+	return result
+}
+
+// Login can start an unbound interactive enrollment, resume an outstanding
+// request, or confirm the specific identity observed during that request.
+func (m *Manager) Login(ctx context.Context, req LoginRequest) (LoginResult, error) {
+	bare := req.AuthKey == "" && req.ConfirmTailnet == "" && req.OperationID == ""
+	g := req.Expected
+	m.mu.Lock()
+	if bare && m.child == nil && (m.state.Phase == "stopped" || m.state.Phase == "blocked") {
+		if err := m.checkLocked(g, wire.Capabilities{}, true); err != nil {
+			m.mu.Unlock()
+			return LoginResult{}, err
+		}
+		if m.state.Binding.TailnetID != "" {
+			m.mu.Unlock()
+			return LoginResult{}, ErrStopped
+		}
+		m.mu.Unlock()
+		// Start with zero rights. Only confirmation may publish this grant.
+		err := m.grantPolicy(ctx, ModeRequest{ID: req.ID, Expected: g, Up: true, firstLogin: true}, wire.Capabilities{}, "")
+		if !errors.Is(err, ErrNeedsLogin) {
+			if err == nil {
+				err = ErrIdentity
+			}
+			return LoginResult{}, err
+		}
+		g++
+		m.mu.Lock()
+	}
+	c := m.child
+	if c == nil || c.enrollment == nil {
 		m.mu.Unlock()
 		return LoginResult{}, ErrStopped
 	}
 	e := c.enrollment
-	rpc, ok := c.PluginTransport.(interface {
-		Login(context.Context, uint64, wire.LoginRequest) (wire.LoginResponse, error)
-	})
-	if !ok || time.Now().After(e.expires) {
+	if err := m.checkEnrollmentLocked(ctx, c, g, e); err != nil {
+		m.mu.Unlock()
+		return LoginResult{}, err
+	}
+	if req.OperationID != "" && (m.state.Phase != "needs_confirmation" || m.state.LoginOperationID != req.OperationID) {
+		m.mu.Unlock()
+		return LoginResult{}, ErrGeneration
+	}
+	if bare && (m.state.Phase == "needs_confirmation" || m.state.Phase == "auth_login") {
+		result := m.pendingLoginLocked(e)
+		m.mu.Unlock()
+		return result, nil
+	}
+	confirming := m.state.Phase == "needs_confirmation"
+	// A StableID alone can match a replacement attempt with a different
+	// policy. Require the operation that produced the displayed candidate.
+	if confirming && req.OperationID == "" {
+		m.mu.Unlock()
+		return LoginResult{}, wire.ErrInvalidRequest
+	}
+	if !confirming && m.state.Phase != "needs_login" {
 		m.mu.Unlock()
 		return LoginResult{}, ErrStopped
 	}
-	if c.node.TailnetID == "" && confirm == "" || confirm != "" && c.node.TailnetID != "" && confirm != c.node.TailnetID {
+	if confirming && (req.AuthKey != "" || req.ConfirmTailnet == "" || e.candidate.TailnetID != req.ConfirmTailnet) ||
+		c.node.TailnetID == "" && req.ConfirmTailnet == "" && req.AuthKey != "" ||
+		req.ConfirmTailnet != "" && c.node.TailnetID != "" && req.ConfirmTailnet != c.node.TailnetID {
 		m.mu.Unlock()
 		return LoginResult{}, ErrIdentity
 	}
-	m.state.Phase = "auth_login"
+	m.state.Phase = "starting"
 	m.mu.Unlock()
-	d := e.policy.Deadline
-	d.NotAfterUnixMS = uint64(e.expires.UnixMilli())
-	d.TTLMS = d.NotAfterUnixMS - d.IssuedAtUnixMS
-	op, err := rpc.Login(ctx, g, wire.LoginRequest{IdentityRef: c.node.IdentityMode, AuthKey: key, ConfirmTailnet: confirm, Deadline: d})
+	op, err := m.loginRPC(ctx, c, g, e, req)
 	if err != nil {
 		m.abandon(c, g)
 		return LoginResult{}, err
 	}
+	if op.OperationID == "" || confirming && !isRunningBackendState(op.BackendState) ||
+		op.BackendState == "auth_login" && req.AuthKey == "" && op.AuthURL == "" ||
+		op.BackendState != "auth_login" && op.BackendState != "needs_confirmation" && !isRunningBackendState(op.BackendState) {
+		m.abandon(c, g)
+		return LoginResult{}, ErrIdentity
+	}
 	m.mu.Lock()
-	if m.child != c || m.state.AuthGeneration != g || m.stopping > 0 {
+	if m.child != c || m.state.AuthGeneration != g || m.stopping > 0 || c.enrollment != e {
 		m.mu.Unlock()
 		return LoginResult{}, ErrGeneration
 	}
-	m.state.LoginOperationID = op.OperationID
+	if !confirming {
+		m.state.LoginOperationID = op.OperationID
+	}
+	m.state.Phase = "auth_login"
+	e.confirmationRequired = c.node.TailnetID == "" && req.ConfirmTailnet == ""
+	result := m.pendingLoginLocked(e)
 	m.mu.Unlock()
 	if op.BackendState == "auth_login" {
-		go func() {
-			wait, cancel := context.WithDeadline(context.Background(), e.expires)
-			defer cancel()
-			for wait.Err() == nil {
-				err := m.confirm(wait, c, g, e, id, confirm)
-				if err == nil {
-					return
-				}
-				if !errors.Is(err, context.DeadlineExceeded) {
-					break
-				}
-			}
-			m.abandon(c, g)
-		}()
-		return LoginResult{ID: op.OperationID, State: "pending", Expires: &e.expires, URL: op.AuthURL}, nil
+		go m.awaitLogin(c, g, e, req.ID, req.ConfirmTailnet)
+		result.URL = op.AuthURL
+		return result, nil
 	}
-	if err := m.confirm(ctx, c, g, e, id, confirm); err != nil {
+	err = m.confirm(ctx, c, g, e, req.ID, req.ConfirmTailnet)
+	if errors.Is(err, ErrNeedsLogin) {
+		m.mu.Lock()
+		if m.child == c && m.state.AuthGeneration == g && c.enrollment == e && m.state.Phase == "needs_confirmation" {
+			result = m.pendingLoginLocked(e)
+			m.mu.Unlock()
+			return result, nil
+		}
+		m.mu.Unlock()
+	}
+	if err != nil {
 		m.abandon(c, g)
 		return LoginResult{}, err
 	}
-	return LoginResult{ID: op.OperationID, State: "confirmed"}, nil
+	return LoginResult{ID: result.ID, State: "confirmed", AuthGeneration: g + 1}, nil
+}
+
+// Prevent a configuration change between checking the pending policy and
+// asking the plugin to persist a confirmation. Recheck again before applying.
+func (m *Manager) loginRPC(ctx context.Context, c *child, g uint64, e *enrollment, req LoginRequest) (wire.LoginResponse, error) {
+	rpc, ok := c.PluginTransport.(interface {
+		Login(context.Context, uint64, wire.LoginRequest) (wire.LoginResponse, error)
+	})
+	if !ok {
+		return wire.LoginResponse{}, ErrStopped
+	}
+	lock, err := m.enrollmentConfig(ctx, e)
+	if err != nil {
+		return wire.LoginResponse{}, err
+	}
+	defer lock.Close()
+	m.mu.Lock()
+	err = m.checkEnrollmentLocked(ctx, c, g, e)
+	m.mu.Unlock()
+	if err != nil {
+		return wire.LoginResponse{}, err
+	}
+	d := e.policy.Deadline
+	d.NotAfterUnixMS = uint64(e.expires.UnixMilli())
+	d.TTLMS = d.NotAfterUnixMS - d.IssuedAtUnixMS
+	return rpc.Login(ctx, g, wire.LoginRequest{IdentityRef: c.node.IdentityMode, AuthKey: req.AuthKey, ConfirmTailnet: req.ConfirmTailnet, Deadline: d})
+}
+
+func (m *Manager) awaitLogin(c *child, g uint64, e *enrollment, id, confirm string) {
+	wait, cancel := context.WithDeadline(context.Background(), e.expires)
+	defer cancel()
+	for wait.Err() == nil {
+		err := m.confirm(wait, c, g, e, id, confirm)
+		if err == nil || errors.Is(err, ErrNeedsLogin) {
+			return
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			break
+		}
+	}
+	m.abandon(c, g)
 }
 
 func (m *Manager) CancelLogin(ctx context.Context, id, operation string) (LoginResult, error) {
@@ -251,7 +414,7 @@ func (m *Manager) CancelLogin(ctx context.Context, id, operation string) (LoginR
 		return LoginResult{}, wire.ErrInvalidRequest
 	}
 	_, err := m.stopAttempt(ctx, id, "cancel", nil, operation, nil)
-	return LoginResult{ID: operation, State: "cancelled"}, err
+	return LoginResult{ID: operation, State: "cancelled", AuthGeneration: m.Snapshot().AuthGeneration}, err
 }
 
 func (m *Manager) Logout(ctx context.Context, id string) (wire.Counts, error) {
@@ -324,6 +487,7 @@ type ModeRequest struct {
 	Capabilities *wire.Capabilities
 	For          time.Duration
 	Up           bool
+	firstLogin   bool
 }
 
 // A policy belongs to one published generation. Keep the original issuance
@@ -454,6 +618,9 @@ func (m *Manager) grantPolicy(ctx context.Context, req ModeRequest, bits wire.Ca
 	if err != nil {
 		return err
 	}
+	if req.firstLogin && cfg.Node.TailnetID != "" {
+		return ErrStopped
+	}
 	schedule, err := NewScheduleEvaluator(m.paths.StateDir, cfg)
 	if err != nil {
 		return err
@@ -501,7 +668,7 @@ func (m *Manager) grantPolicy(ctx context.Context, req ModeRequest, bits wire.Ca
 			}
 		}
 		in.SliceEnd = m.labSliceEnd
-		if !template || req.For != 0 || w == nil && (len(schedule.week) != 0 || schedule.root == (wire.Capabilities{})) {
+		if req.firstLogin || !template || req.For != 0 || w == nil && (len(schedule.week) != 0 || schedule.root == (wire.Capabilities{})) {
 			in.Session = &ManualSession{ManualGrant: grant, Capabilities: bits}
 		}
 	} else {
@@ -778,7 +945,7 @@ func (m *Manager) RelayStatus(ctx context.Context) RingRelayStatus {
 		return s
 	}
 	last.Configured = configured || state.Desired.Relay
-	if state.Phase == "stopped" || state.Phase == "ready" || state.Phase == "needs_login" || state.Phase == "auth_login" {
+	if state.Phase == "stopped" || state.Phase == "ready" || state.Phase == "needs_login" || state.Phase == "auth_login" || state.Phase == "needs_confirmation" {
 		if last.Effective == nil {
 			last.Effective = new(false)
 		}

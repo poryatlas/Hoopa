@@ -233,3 +233,27 @@ func TestControlAPIBindAndAuthRetryWindow(t *testing.T) {
 		}
 	})
 }
+
+func TestRingLoginOperationScope(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		want   bool
+	}{
+		{`"expected_auth_generation":1`, true},
+		{`"confirm_tailnet":"tn","operation_id":"op"`, true},
+		{`"cancel":true,"operation_id":"op"`, true},
+		{`"operation_id":"op"`, false},
+		{`"cancel":true`, false},
+		{`"cancel":true,"confirm_tailnet":"tn","operation_id":"op"`, false},
+		{`"confirm_tailnet":"tn","operation_id":""`, false},
+		{`"confirm_tailnet":"tn","operation_id":"op","auth_key":"fake"`, false},
+	} {
+		body := `{"request_id":"` + testRingRequestID() + `",` + tc.fields + `}`
+		r := httptest.NewRequest(http.MethodPost, "/v2/ring/login", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		_, _, ok := parseRingCommand(r, "POST login", ringRoutes["POST login"])
+		if ok != tc.want {
+			t.Errorf("fields %s: got %v", tc.fields, ok)
+		}
+	}
+}

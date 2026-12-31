@@ -82,7 +82,7 @@ diagnostics:
 | `mode` | Optional enum | A complete shortcut vector. Mutually exclusive with any explicit `outbound.enabled`, `inbound.enabled` or `relay.enabled`. Other policy fields may coexist. |
 | `node.hostname` | String, `hoopa-ring` | One DNS label, 1–63 lowercase ASCII letters, digits and internal hyphens. |
 | `node.identity_mode` | Enum, `persistent` | Only `persistent` is supported. Before changing the binding, explicitly revoke, log out and stop the old identity. |
-| `node.tailnet_id` | Optional stable ID | Must match an existing local binding. When omitted, the first enrollment requires explicit confirmation. Later starts use the private binding. |
+| `node.tailnet_id` | Optional stable ID | Must match an existing local binding. When omitted, an unbound workspace requires explicit confirmation of the observed identity, either with an expected StableID supplied to login or after browser sign-in. Later starts use the private binding. |
 | `node.magic_dns_suffix` | Optional exact DNS suffix | A normalized specific `<tailnet>.ts.net`, with no wildcard or bare `ts.net`. Passed to the plugin as `expected_magic_dns_suffix` in `POST /v1/up`; auto outbound requires a configured suffix or one confirmed and frozen for the same identity, and live mismatch blocks outbound admission and requires recompilation. |
 | `node.udp_port` | uint16, `0` | Zero delegates assignment. Explicit port is 1024–65535, distinct from the Relay port, and passed to the plugin as `udp_port` in `POST /v1/up`. |
 | `outbound.enabled` | Bool, `false` | Enables authorized same-Tailnet Peer TCP. Turning it off also prohibits active Peer diagnostics. |

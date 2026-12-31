@@ -230,7 +230,7 @@ func (s *Server) ringDiagnosticPermissionInput(ctx context.Context, now time.Tim
 		AuthUnavailable:     a.Phase == "blocked" || a.Phase == "unknown",
 		IdentityUnverified:  a.Phase == "ready" && !a.IdentityAndDirectory.IdentityMatch,
 		Revoking:            a.Phase == "revoking",
-		AuthTransition:      a.Phase == "starting" || a.Phase == "needs_login" || a.Phase == "auth_login" || a.Phase == "auth_logout",
+		AuthTransition:      a.Phase == "starting" || a.Phase == "needs_login" || a.Phase == "auth_login" || a.Phase == "needs_confirmation" || a.Phase == "auth_logout",
 		PluginReady:         a.Phase == "ready",
 		DiagnosticsPassive:  cfg.Diagnostics.Passive,
 		ActiveProbesEnabled: cfg.Diagnostics.ActiveProbes,

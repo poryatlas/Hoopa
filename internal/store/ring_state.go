@@ -75,7 +75,8 @@ type RingTailnetBinding struct {
 	IdentityMode   string `json:"identity_mode"`
 }
 
-func (b RingTailnetBinding) valid() bool {
+// Valid reports whether an observed identity is complete enough to bind.
+func (b RingTailnetBinding) Valid() bool {
 	suffix, ok := NormalizeMagicDNSSuffix(b.MagicDNSSuffix)
 	return ok && suffix == b.MagicDNSSuffix &&
 		ringStableID(b.TailnetID) && ringStableID(b.StableID) && IsSHA256(b.NodeKeyHash) && ringIdentityMode(b.IdentityMode)
@@ -90,7 +91,7 @@ func (s RingAuthorizationState) valid() bool {
 	stops := s.PerCapabilityStops
 	return s.Initialized && s.Lockdown.valid() && s.ManualStop.valid() && stops.Outbound.valid() && stops.Inbound.valid() && stops.Relay.valid() &&
 		((s.SuppressedWindowID == "" && s.SuppressionEnd.IsZero()) || (ringStableID(s.SuppressedWindowID) && !s.SuppressionEnd.IsZero())) &&
-		(s.Binding == (RingTailnetBinding{}) || s.Binding.valid())
+		(s.Binding == (RingTailnetBinding{}) || s.Binding.Valid())
 }
 
 // RingStateStore serializes read-modify-write operations under a lifetime
@@ -425,7 +426,7 @@ func (s *RingStateStore) BindTailnet(binding RingTailnetBinding) error {
 	if err := s.check(); err != nil {
 		return err
 	}
-	if !binding.valid() {
+	if !binding.Valid() {
 		return invalidf("invalid Ring Tailnet binding")
 	}
 	next := s.last

@@ -8,12 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/poryatlas/hoopa/internal/daemon"
 	"github.com/poryatlas/hoopa/internal/ring/wire"
@@ -59,7 +57,7 @@ func ringSynopsis(op string) string {
 	case "logs":
 		return "hoopa ring logs [--lines N]"
 	case "login":
-		return "hoopa ring login [--auth-key-stdin] [--confirm-tailnet ID] | --cancel OPERATION"
+		return "hoopa ring login [--auth-key-stdin] [--confirm-tailnet ID] | --confirm-tailnet ID --operation-id OPERATION | --cancel OPERATION"
 	case "down", "logout", "lockdown", "unlock":
 		return "hoopa ring " + op
 	}
@@ -106,8 +104,8 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 	op, args := args[0], args[1:]
 	flags := commandFlags("ring " + op)
 	invalid := commandUsage("invalid Ring command or arguments", ringSynopsis(op))
-	var offline, ready, stdin bool
-	var mode, duration, confirm, cancelID string
+	var offline, ready bool
+	var mode, duration string
 	bits := map[string]string{}
 	body := map[string]any{}
 	var enable bool
@@ -118,6 +116,8 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 		return a.ringGateCommand(inv, op, args)
 	case "watch", "peers", "ping", "netcheck", "doctor", "history", "logs":
 		return a.ringDiagCommand(inv, op, args)
+	case "login":
+		return a.ringLoginCommand(inv, args)
 	case "up":
 		flags.StringVar(&mode, "mode", "", "capability shortcut")
 		flags.StringVar(&duration, "for", "", "session duration")
@@ -161,10 +161,6 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 	case "status":
 		flags.BoolVar(&offline, "offline", false, "local intent only")
 		flags.BoolVar(&ready, "require-ready", false, "require confirmed readiness")
-	case "login":
-		flags.BoolVar(&stdin, "auth-key-stdin", false, "read one key")
-		flags.StringVar(&confirm, "confirm-tailnet", "", "confirm stable ID")
-		flags.StringVar(&cancelID, "cancel", "", "cancel a pending operation")
 	case "down", "logout", "lockdown", "unlock":
 	default:
 		return invalid
@@ -194,30 +190,6 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 		}
 		body["for"] = duration
 	}
-	if flagPresent(flags, "confirm-tailnet") {
-		if confirm == "" || len(confirm) > 128 || strings.HasPrefix(confirm, "-") {
-			return invalid
-		}
-		body["confirm_tailnet"] = confirm
-	}
-	if flagPresent(flags, "cancel") {
-		if stdin || confirm != "" || cancelID == "" || strings.HasPrefix(cancelID, "-") {
-			return invalid
-		}
-		body["cancel"], body["operation_id"] = true, cancelID
-	}
-	if stdin {
-		if inv.Stdin == nil {
-			return invalid
-		}
-		raw, err := io.ReadAll(io.LimitReader(inv.Stdin, (16<<10)+3))
-		defer clear(raw)
-		key := bytes.TrimSuffix(bytes.TrimSuffix(raw, []byte("\n")), []byte("\r"))
-		if err != nil || len(key) == 0 || len(key) > 16<<10 || bytes.ContainsAny(key, "\r\n\x00") || !utf8.Valid(key) {
-			return invalid
-		}
-		body["auth_key"] = string(key)
-	}
 	ctx, cancel := inv.v2CommandContext(30 * time.Second)
 	defer cancel()
 	var data json.RawMessage
@@ -236,21 +208,12 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 		if op == "status" || op == "relay/status" {
 			data, err = client.callRing(ctx, op, nil)
 		} else {
-			var request [16]byte
-			rand.Read(request[:])
-			body["request_id"] = hex.EncodeToString(request[:])
-			if (op == "up" || op == "mode") && !zero || enable || op == "unlock" || op == "login" && cancelID == "" {
-				status, e := client.callRing(ctx, "status", nil)
+			if (op == "up" || op == "mode") && !zero || enable || op == "unlock" {
+				generation, e := ringCurrentGeneration(ctx, client)
 				if e != nil {
 					return e
 				}
-				var snapshot struct {
-					Generation *uint64 `json:"auth_generation"`
-				}
-				if json.Unmarshal(status, &snapshot) != nil || snapshot.Generation == nil {
-					return errors.New("missing Ring authorization generation")
-				}
-				body["expected_auth_generation"] = *snapshot.Generation
+				body["expected_auth_generation"] = generation
 			}
 			data, err = client.callRing(ctx, op, body)
 		}
@@ -263,17 +226,21 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 			return err
 		}
 	}
+	if op == "status" && !inv.JSON {
+		return renderRingStatusHuman(inv.Stdout, data)
+	}
+	return renderRingResult(inv, data)
+}
+
+func renderRingResult(inv Invocation, data json.RawMessage) error {
 	if inv.JSON {
 		return writeJSON(inv.Stdout, envelope{SchemaVersion: "v2", OK: true, Data: data})
-	}
-	if op == "status" {
-		return renderRingStatusHuman(inv.Stdout, data)
 	}
 	var out bytes.Buffer
 	if err := json.Indent(&out, data, "", "  "); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(inv.Stdout, out.String())
+	_, err := fmt.Fprintln(inv.Stdout, out.String())
 	return err
 }
 
@@ -303,6 +270,8 @@ func requireRingReady(data json.RawMessage) error {
 		code = "clock_untrusted"
 	case s.Phase == "needs_login" || s.Phase == "auth_login":
 		code = "needs_login"
+	case s.Phase == "needs_confirmation":
+		code = "needs_confirmation"
 	case s.Effective == nil:
 		code = "netstack_unavailable"
 	case s.Phase == "ready" && s.Lockdown != nil && s.Desired != (wire.Capabilities{}) && *s.Effective == s.Desired && s.Plugin.Match != nil && *s.Plugin.Match:

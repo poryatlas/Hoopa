@@ -39,6 +39,11 @@ func ReserveTrialPort() (*TrialPort, error) {
 
 func closeTrialSocket(int) {}
 
+// FlushTerminalInput discards input queued before a confirmation prompt.
+func FlushTerminalInput(fd int) error {
+	return unix.IoctlSetInt(fd, unix.TCFLSH, unix.TCIFLUSH)
+}
+
 const (
 	TerminalRequest = unix.TCGETS
 	PipeAtomicWrite = 4096

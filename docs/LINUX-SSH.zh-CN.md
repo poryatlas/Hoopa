@@ -165,11 +165,13 @@ hoopa apply
 
 ```sh
 hoopa ring up --mode outbound-only --for 1h
-# 首次入网若返回 needs_login（退出码 6），确认你的 Tailnet StableID 完成登录：
-hoopa ring login --confirm-tailnet tn-example
+# 若 up 返回 needs_login（退出码 6），执行交互式登录
+hoopa ring login
 hoopa ring status --require-ready --json
 hoopa ring peers --json
 ```
+
+打开终端显示的一次性链接，在浏览器完成登录后，核对终端显示的 Tailnet StableID 和 MagicDNS 后缀，再确认绑定工作区并提交请求的出站策略。直接登录或无 TTY 登录的步骤请参见 [Ring 首次登录](../README.zh-CN.md#ring-首次登录)。
 
 通过 `daily`（`ring: auto` 或 `hoopa select daily ring`）或 `private-net`（`pinned`）验证已授权 Peer 访问，再执行零载荷 L6 TCP 端到端诊断（对同一 Peer 的重复主动探测需遵守 `>= 30s` 预算间隔）：
 
@@ -231,7 +233,7 @@ Hoopa v1.0 正式退役 v0.3 外部 `tailscaled` 编排（`hoopa tailscale`、`h
    ```
    对每一条旧宿主机共存路由显式提供 `--coexistence-route ROUTE=auto|off`，只要有任一路由转为 `auto` 即需显式提供 `--magic-dns-suffix <tailnet>.ts.net`（缺失时退出码 `3` 返回 `ring_suffix_required`）。任何活跃或未验证的旧 Serve 暴露均会阻断迁移，且无 `--force` 绕过参数。
 4. **发布配置并完成新身份入网**：
-   启动 v1.0 守护进程（`hoopa daemon run` 或 Linux 上的 `hoopa service start`），执行 `hoopa apply --dry-run` 与 `hoopa apply`，随后运行 `hoopa ring up` 与 `hoopa ring login --confirm-tailnet <tailnet-id>`。历史 `gate` 事件仍可通过 `hoopa events list --scope-kind gate` 只读查看。
+   启动 v1.0 守护进程（`hoopa daemon run` 或 Linux 上的 `hoopa service start`），执行 `hoopa apply --dry-run` 与 `hoopa apply`，随后运行 `hoopa ring up`。若返回 `needs_login`，参见 [Ring 首次登录](../README.zh-CN.md#ring-首次登录)。历史 `gate` 事件仍可通过 `hoopa events list --scope-kind gate` 只读查看。
 
 若迁移中断或受阻，请参阅[故障恢复](RECOVERY.zh-CN.md#恢复中断的-v03-迁移)。
 

@@ -256,6 +256,16 @@ Declarative defaults live in `config/ring.yaml` (`schema_version: v2`; all three
   5. Recurring IANA timezone/DST schedule windows (`schedule.windows` in `config/ring.yaml`).
   Dual-clock sleep/wake protection immediately denies forwarding (`clock_untrusted`) if the host sleeps past a deadline/window or experiences an untrusted clock jump. Ordinary proxy traffic while `stopped` never triggers surprise auto-wake.
 
+### First-time Ring login
+
+With the daemon running and Ring unlocked, run `hoopa ring login` to enroll a new workspace without a binding or a configured `node.tailnet_id`. Login prepares a temporary request using the configured capabilities, or outbound-only when none are enabled, for up to the smaller of `2h` and `schedule.max_session`. To choose the capabilities and duration explicitly, start with `hoopa ring up --mode outbound-only --for 1h`, then run `hoopa ring login` if it returns `needs_login`.
+
+Open the one-time URL printed by the terminal. After browser sign-in, verify the displayed Tailnet StableID and MagicDNS suffix, then confirm the binding. Ring stays in `needs_confirmation` with all business access closed until you confirm and the original policy is committed. Complete enrollment within the original five-minute limit or the shorter remaining request duration. Enter `y` or `yes` to confirm. Declining or pressing Ctrl+C cancels the pending attempt. You can also use `hoopa ring login --cancel <operation-id>` or `hoopa ring down`.
+
+Cancellation stops local enrollment. A completed browser sign-in may appear again the next time you run `hoopa ring login`. If you chose the wrong network, run `hoopa ring logout` in a second terminal while the confirmation prompt is open, then start a new login.
+
+Without a TTY or with `--json`, login returns immediately. After browser sign-in, run `hoopa ring login` or `hoopa ring login --json` again to see the candidate, then run `hoopa ring login --confirm-tailnet <tailnet-id> --operation-id <operation-id>` with the verified StableID and the `operation_id` from that same response. Ordinary status reports the login phase and operation ID. The one-time URL and any auth key stay out of status and logs. Open inbound TCP Gates separately.
+
 ### Layered diagnostics, watch & isolated telemetry
 
 ```sh
@@ -263,7 +273,7 @@ hoopa route set daily --ring auto --ring-domain db.corp.internal
 hoopa apply --dry-run
 hoopa apply
 hoopa ring up --mode outbound-only --for 2h
-hoopa ring login --confirm-tailnet tn-example   # first enrollment only, when needs_login
+hoopa ring login   # if up returns needs_login
 hoopa ring status --require-ready --json
 hoopa ring peers --json
 hoopa ring ping build --method disco --samples 5 --json
@@ -305,7 +315,7 @@ Follow this **4-step safe upgrade path**:
    ```
    Pass `--coexistence-route ROUTE=auto|off` for every detected legacy host-coexistence route, and `--magic-dns-suffix <tailnet>.ts.net` whenever any route converts to `auto` (missing suffix exits 3 with `ring_suffix_required`). Legacy `tailscaled.state` files are never copied directly; v1.0 creates a clean new persistent identity in `state/ring/node/`.
 4. **Publish & enroll cleanly**:
-   Start the v1.0 daemon (`hoopa daemon run` or `hoopa service start` on Linux), run `hoopa apply`, then explicitly activate Ring with `hoopa ring up` (completing fresh enrollment via `hoopa ring login --confirm-tailnet <tailnet-id>`).
+   Start the v1.0 daemon (`hoopa daemon run` or `hoopa service start` on Linux), run `hoopa apply`, then explicitly activate Ring with `hoopa ring up` (if it returns `needs_login`, follow [first-time Ring login](#first-time-ring-login)).
 
 **Retired surfaces & read-only compatibility**:
 - `hoopa tailscale ...`, `hoopa gate ...`, and `hoopa doctor --tailscale` fail closed with **exit `3` (`migration_required`)** and a safe Ring command hint.
