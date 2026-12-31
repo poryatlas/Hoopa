@@ -289,7 +289,7 @@ func (c *securityClock) Sample() (ring.ClockSample, error) {
 // Hold a real authenticated result at the daemon boundary. A late success
 // must not attach its socket or publish over a newer revocation.
 type securityTransport struct {
-	*wire.Client
+	ring.LabClient
 	pause atomic.Pointer[securityPause]
 }
 type securityPause struct {
@@ -304,21 +304,21 @@ func (c *securityTransport) hold(ctx context.Context, stage string) {
 	}
 }
 func (c *securityTransport) PolicyPrepare(ctx context.Context, r wire.PrepareRequest) (wire.PrepareResponse, error) {
-	result, err := c.Client.PolicyPrepare(ctx, r)
+	result, err := c.LabClient.PolicyPrepare(ctx, r)
 	if err == nil {
 		c.hold(ctx, "prepare")
 	}
 	return result, err
 }
 func (c *securityTransport) PolicyCommit(ctx context.Context, r wire.CommitRequest) (wire.CommitResponse, error) {
-	result, err := c.Client.PolicyCommit(ctx, r)
+	result, err := c.LabClient.PolicyCommit(ctx, r)
 	if err == nil {
 		c.hold(ctx, "commit")
 	}
 	return result, err
 }
 func (c *securityTransport) OpenTunnel(ctx context.Context, r wire.TunnelOpenRequest) (net.Conn, error) {
-	result, err := c.Client.OpenTunnel(ctx, r)
+	result, err := c.LabClient.OpenTunnel(ctx, r)
 	if err == nil {
 		c.hold(ctx, "dial")
 	}
@@ -327,13 +327,13 @@ func (c *securityTransport) OpenTunnel(ctx context.Context, r wire.TunnelOpenReq
 
 func (l *ringLab) preempt(pub *ringPublication, opts ring.Options) {
 	t := l.t
-	t.Helper()
+	// Keep each assertion's location visible in redacted CI diagnostics.
 	for _, stage := range []string{"dial", "prepare", "commit", "backward", "drift"} {
 		clock := new(securityClock)
 		opts.Clock = clock
 		var transport *securityTransport
-		opts.LabTransport = func(c *wire.Client) ring.PluginTransport {
-			transport = &securityTransport{Client: c}
+		opts.LabTransport = func(c ring.LabClient) ring.LabClient {
+			transport = &securityTransport{LabClient: c}
 			return transport
 		}
 		m, err := ring.NewManager(l.paths, l.state, opts)
