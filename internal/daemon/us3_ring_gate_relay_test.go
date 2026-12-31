@@ -622,6 +622,7 @@ relay:
 		}
 
 		// --- 2e. Autonomous <= 2 s Gate expiry teardown ---
+		genBeforeExpiry := l.ringGen()
 		select {
 		case <-expEnded:
 			t.Fatal("exp-gate stream ended before its 1m TTL deadline")
@@ -647,7 +648,10 @@ relay:
 		if expTarget.hits.Load() != expHitsBefore {
 			t.Fatal("expired gate forwarded to local target")
 		}
-		v2MihomoEventually(t, "expired gate removed from inbound/list", func() bool {
+		v2MihomoEventually(t, "expired gate removed from inbound/list and expiry generation committed", func() bool {
+			if l.ringGen() <= genBeforeExpiry {
+				return false
+			}
 			listSt, listRep := l.ringAPI(http.MethodGet, "inbound/list", nil)
 			if listSt != http.StatusOK || !listRep.OK {
 				return false
