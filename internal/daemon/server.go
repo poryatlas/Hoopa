@@ -521,7 +521,7 @@ func (s *Server) handleStopDaemon(w http.ResponseWriter, r *http.Request) {
 		<-s.shutdown.stopDone
 	}
 	prepareResponse(map[string]any{
-		"stopping": true, "core_preserved": !s.shutdown.stopWithCore, "pid": s.discovery.PID, "starttime": s.discovery.Starttime,
+		"stopping": true, "core_preserved": !s.shutdown.stopWithCore, "pid": s.discovery.PID, "starttime": s.discovery.StartToken(),
 	}, s.shutdown.stopErr).write(w)
 }
 

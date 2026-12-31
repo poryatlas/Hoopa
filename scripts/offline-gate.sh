@@ -71,14 +71,18 @@ fi
 "$GO_BIN" vet -mod=vendor ./...
 
 echo "==> Running root Tier 1 (-race, --os $HOST_OS)"
-WORK_DIR=$(umask 077 && mktemp -d)
-trap 'rm -rf "$WORK_DIR"' EXIT
 if [ "$HOST_OS" = "darwin" ]; then
-  # Canonicalize TMPDIR so macOS /var -> /private/var symlink does not break
-  # O_NOFOLLOW Root directory traversal inside t.TempDir() tests.
-  mkdir -p "$WORK_DIR/tmp"
-  chmod 0700 "$WORK_DIR/tmp"
-  export TMPDIR=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$WORK_DIR/tmp")
+  # Use a short canonical directory under /private/tmp so macOS /var -> /private/var
+  # never triggers O_NOFOLLOW ELOOP AND Unix socket paths stay well below Darwin's
+  # 104-byte sun_path limit.
+  WORK_DIR=$(umask 077 && mktemp -d /private/tmp/h.XXXXXX)
+  trap 'rm -rf "$WORK_DIR"' EXIT
+  mkdir -p "$WORK_DIR/t"
+  chmod 0700 "$WORK_DIR/t"
+  export TMPDIR="$WORK_DIR/t"
+else
+  WORK_DIR=$(umask 077 && mktemp -d)
+  trap 'rm -rf "$WORK_DIR"' EXIT
 fi
 
 tier2_pattern=$(python3 scripts/check-test-evidence.py --tier2-pattern --os "$HOST_OS")

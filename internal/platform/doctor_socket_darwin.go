@@ -30,8 +30,7 @@ func PinDoctorSockets(pid int, core ProcessIdentity, listener netip.AddrPort) (*
 	if err != nil {
 		return nil, err
 	}
-	id := ProcessIdentity{Platform: "darwin", BootSession: core.BootSession, StartTime: info.start, UID: info.uid, ExeDev: dev, ExeIno: ino}
-	id.PID = pid
+	id := NativeProcessIdentity(pid, info.uid, core.BootSession, info.start, dev, ino)
 	child, err := OpenProcessHandle(id)
 	if err != nil {
 		return nil, err

@@ -343,7 +343,7 @@ func (s *Server) foldProbeWindow(coreID route.CoreIdentity) error {
 	if err != nil {
 		return err
 	}
-	if window.BootID == "" || window.PID <= 0 || window.Starttime == 0 ||
+	if !window.CoreIdentity.Valid() ||
 		window.InFlightSlots < 0 || window.OrphanedSlots < 0 {
 		return errors.New("invalid probe budget window")
 	}

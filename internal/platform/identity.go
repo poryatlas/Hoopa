@@ -92,24 +92,21 @@ func tcpAddress(addr net.Addr) (netip.AddrPort, bool) {
 // is Unix microseconds on Darwin. Linux Starttime remains procfs clock ticks.
 type ProcessIdentity struct {
 	route.CoreIdentity
-	Platform    string `json:"platform,omitempty"`
-	BootSession string `json:"boot_session,omitempty"`
-	StartTime   uint64 `json:"start_time,omitempty"`
-	UID         int    `json:"uid"`
-	ExeDev      uint64 `json:"exe_dev"`
-	ExeIno      uint64 `json:"exe_ino"`
+	Platform string `json:"platform,omitempty"`
+	UID      int    `json:"uid"`
+	ExeDev   uint64 `json:"exe_dev"`
+	ExeIno   uint64 `json:"exe_ino"`
 }
 
 // NativeProcessIdentity encodes a kernel measurement for the current OS.
 // Persisted data must be decoded with its original platform instead.
 func NativeProcessIdentity(pid, uid int, boot string, start, dev, ino uint64) ProcessIdentity {
-	id := ProcessIdentity{UID: uid, ExeDev: dev, ExeIno: ino}
-	id.PID = pid
+	id := ProcessIdentity{
+		CoreIdentity: route.NativeCoreIdentity(pid, boot, start),
+		UID:          uid, ExeDev: dev, ExeIno: ino,
+	}
 	if runtime.GOOS == "darwin" {
 		id.Platform = "darwin"
-		id.BootSession, id.StartTime = boot, start
-	} else {
-		id.BootID, id.Starttime = boot, start
 	}
 	return id
 }
@@ -137,13 +134,7 @@ func (id ProcessIdentity) native() bool {
 
 // Valid checks the persisted format independently of live process ownership.
 func (id ProcessIdentity) Valid() bool {
-	if !id.native() || id.PID <= 0 || id.UID < 0 || id.ExeIno == 0 {
-		return false
-	}
-	if runtime.GOOS == "linux" {
-		return id.BootID != "" && id.Starttime != 0
-	}
-	return id.BootSession != "" && id.StartTime != 0
+	return id.native() && id.CoreIdentity.Valid() && id.UID >= 0 && id.ExeIno != 0
 }
 
 // ProcessHandle owns an exit descriptor. Wait observes exit without reaping.

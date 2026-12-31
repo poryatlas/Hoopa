@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -26,7 +27,7 @@ func newV2ProbeBudgetServer(t *testing.T) (*Server, route.CoreIdentity) {
 	pid := os.Getpid()
 	start, err := platform.ProcessStarttime(pid)
 	us1Must(t, err)
-	id := route.CoreIdentity{BootID: boot, PID: pid, Starttime: start}
+	id := route.NativeCoreIdentity(pid, boot, start)
 	s.setProbeCore(id)
 	s.budgetRoutes = map[string]store.ActiveRouteState{"a": {Status: "available"}}
 	s.probeRPCContext = t.Context()
@@ -66,7 +67,7 @@ func v2ProbeClient(t *testing.T, id route.CoreIdentity, controller *httptest.Ser
 	dev, ino, err := platform.ProcessExeIdentity(id.PID)
 	us1Must(t, err)
 	client, err := core.NewProbeClient(core.CoreRuntimeState{
-		ProcessIdentity:  platform.ProcessIdentity{CoreIdentity: id, UID: os.Geteuid(), ExeDev: dev, ExeIno: ino},
+		ProcessIdentity:  platform.NativeProcessIdentity(id.PID, os.Geteuid(), id.BootToken(), id.StartToken(), dev, ino),
 		ControllerListen: controller.Listener.Addr().String(),
 	}, "fixture", core.ClientOptions{VerifyPeer: verify})
 	us1Must(t, err)
@@ -306,9 +307,11 @@ func TestV2UnitDaemonProbeBudgetSealAndFold(t *testing.T) {
 
 	restarted := &Server{state: s.state}
 	restarted.probeBudgetCond = sync.NewCond(&restarted.probeBudgetMu)
-	runtime := &core.CoreRuntimeState{ProcessIdentity: platform.ProcessIdentity{CoreIdentity: id}}
+	dev, ino, err := platform.ProcessExeIdentity(id.PID)
+	us1Must(t, err)
+	rt := &core.CoreRuntimeState{ProcessIdentity: platform.NativeProcessIdentity(id.PID, os.Geteuid(), id.BootToken(), id.StartToken(), dev, ino)}
 	for range 2 {
-		us1Must(t, restarted.foldPIDGuards(runtime))
+		us1Must(t, restarted.foldPIDGuards(rt))
 		v2ProbeWindow(t, restarted, id, 0, 3)
 	}
 	if _, err := restarted.ReserveBackgroundProbeWave(t.Context(), id, 0, 30); !errors.Is(err, ErrBackgroundProbeCapacity) {
@@ -319,9 +322,13 @@ func TestV2UnitDaemonProbeBudgetSealAndFold(t *testing.T) {
 	afterFold.Finish()
 
 	prior := id
-	prior.Starttime++
+	if runtime.GOOS == "darwin" {
+		prior.StartTime++
+	} else {
+		prior.Starttime++
+	}
 	us1Must(t, s.state.WriteJSONAtomic(probeWindowFile, probeWindow{CoreIdentity: prior, InFlightSlots: 2, OrphanedSlots: 1}))
-	us1Must(t, restarted.foldPIDGuards(runtime))
+	us1Must(t, restarted.foldPIDGuards(rt))
 	if _, err := restarted.state.ReadFile(probeWindowFile); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("replacement core retained stale occupancy: %v", err)
 	}

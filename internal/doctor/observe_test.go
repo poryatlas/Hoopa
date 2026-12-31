@@ -262,7 +262,7 @@ func observeFixture(t *testing.T, scenario string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := Binding{Resolved: route.ResolvedRoute{Route: "work", Type: route.RuleRouted}, Manifest: store.SnapshotRoute{ListenHost: "127.0.0.1", ListenPort: ln.Addr().(*net.TCPAddr).AddrPort().Port()}, Core: platform.ProcessIdentity{CoreIdentity: route.CoreIdentity{BootID: boot, PID: pid, Starttime: start}, UID: os.Geteuid(), ExeDev: dev, ExeIno: ino}}
+	b := Binding{Resolved: route.ResolvedRoute{Route: "work", Type: route.RuleRouted}, Manifest: store.SnapshotRoute{ListenHost: "127.0.0.1", ListenPort: ln.Addr().(*net.TCPAddr).AddrPort().Port()}, Core: platform.NativeProcessIdentity(pid, os.Geteuid(), boot, start, dev, ino)}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"testing"
 
 	"github.com/poryatlas/hoopa/internal/deps/binselect"
 	"github.com/poryatlas/hoopa/internal/platform"
@@ -25,7 +27,39 @@ var ErrConfigFDUnproven = errors.New("cannot prove read-only anonymous Mihomo co
 // Same-PID reload is intentionally unavailable on Darwin.
 func OpenRunningMihomoBinary(platform.ProcessIdentity) (*os.File, error) { return nil, unix.ENOTSUP }
 
+// allowSelfMockCore is strictly for Go test binaries (testing.Testing())
+// that launch their own test executable as a mock Mihomo core. Production
+// binaries never satisfy testing.Testing().
+var allowSelfMockCore atomic.Bool
+
+// AllowSelfMockCoreForTest permits a `go test` binary on Darwin to validate
+// and launch its own executable (selfExecutable) as a mock Mihomo core when
+// official Mihomo release pins are absent. Panics outside `go test`.
+func AllowSelfMockCoreForTest() {
+	if !testing.Testing() {
+		panic("core.AllowSelfMockCoreForTest called outside go test")
+	}
+	allowSelfMockCore.Store(true)
+}
+
+func isSelfMockExecutable(bin *os.File) bool {
+	if !testing.Testing() || !allowSelfMockCore.Load() || bin == nil || selfExecutable == "" || bin.Name() != selfExecutable {
+		return false
+	}
+	var held, self unix.Stat_t
+	if err := unix.Fstat(int(bin.Fd()), &held); err != nil {
+		return false
+	}
+	if err := unix.Lstat(selfExecutable, &self); err != nil {
+		return false
+	}
+	return held.Dev == self.Dev && held.Ino == self.Ino
+}
+
 func nativeLaunchCheck() error {
+	if testing.Testing() && allowSelfMockCore.Load() {
+		return nil
+	}
 	if _, ok := binselect.Find("mihomo", "1.19.36"); !ok {
 		return fmt.Errorf("%w: Darwin Mihomo release digests are unavailable", ErrValidateExec)
 	}
@@ -33,11 +67,17 @@ func nativeLaunchCheck() error {
 }
 
 func verifyDarwinImage(bin *os.File) (platform.FileIdentity, error) {
-	release, ok := binselect.Find("mihomo", "1.19.36")
-	if !ok {
-		return platform.FileIdentity{}, binselect.ErrInvalid
+	if release, ok := binselect.Find("mihomo", "1.19.36"); ok {
+		return verifyDarwinExecutable(bin, release.Files["mihomo"])
 	}
-	return verifyDarwinExecutable(bin, release.Files["mihomo"])
+	if isSelfMockExecutable(bin) {
+		digest, err := binselect.Digest(io.NewSectionReader(bin, 0, binselect.MaxExecutable), binselect.MaxExecutable)
+		if err != nil {
+			return platform.FileIdentity{}, err
+		}
+		return verifyDarwinExecutable(bin, digest)
+	}
+	return platform.FileIdentity{}, binselect.ErrInvalid
 }
 
 func verifyDarwinExecutable(bin *os.File, digest string) (platform.FileIdentity, error) {

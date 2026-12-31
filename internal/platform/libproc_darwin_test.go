@@ -21,8 +21,7 @@ func TestDarwinLibprocSockets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := ProcessIdentity{Platform: "darwin", BootSession: boot, StartTime: start, UID: os.Geteuid(), ExeDev: dev, ExeIno: ino}
-	id.PID = pid
+	id := NativeProcessIdentity(pid, os.Geteuid(), boot, start, dev, ino)
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP(host)})
 		if err != nil {

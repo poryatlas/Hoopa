@@ -1582,8 +1582,12 @@ func us6DaemonShutdownAndProbeBudget(t *testing.T, cli string) {
 		upstream.chunks <- "after adoption\n"
 		us1Line(t, reader, "after adoption\n")
 		secondPID := platform.ProcessIdentity{
-			CoreIdentity: route.CoreIdentity{BootID: secondDiscovery.BootID, PID: secondDiscovery.PID, Starttime: secondDiscovery.Starttime},
-			UID:          secondDiscovery.UID, ExeDev: secondDiscovery.ExeDev, ExeIno: secondDiscovery.ExeIno,
+			Platform: secondDiscovery.Platform,
+			CoreIdentity: route.CoreIdentity{
+				BootSession: secondDiscovery.BootSession, StartTime: secondDiscovery.StartTime,
+				BootID: secondDiscovery.BootID, PID: secondDiscovery.PID, Starttime: secondDiscovery.Starttime,
+			},
+			UID: secondDiscovery.UID, ExeDev: secondDiscovery.ExeDev, ExeIno: secondDiscovery.ExeIno,
 		}
 		secondFD, err := platform.OpenVerifiedPidfd(secondPID)
 		us1Must(t, err)
@@ -1615,8 +1619,12 @@ func us6DaemonShutdownAndProbeBudget(t *testing.T, cli string) {
 		}
 		us6StopCore(f, "stopped")
 		thirdPID := platform.ProcessIdentity{
-			CoreIdentity: route.CoreIdentity{BootID: thirdDiscovery.BootID, PID: thirdDiscovery.PID, Starttime: thirdDiscovery.Starttime},
-			UID:          thirdDiscovery.UID, ExeDev: thirdDiscovery.ExeDev, ExeIno: thirdDiscovery.ExeIno,
+			Platform: thirdDiscovery.Platform,
+			CoreIdentity: route.CoreIdentity{
+				BootSession: thirdDiscovery.BootSession, StartTime: thirdDiscovery.StartTime,
+				BootID: thirdDiscovery.BootID, PID: thirdDiscovery.PID, Starttime: thirdDiscovery.Starttime,
+			},
+			UID: thirdDiscovery.UID, ExeDev: thirdDiscovery.ExeDev, ExeIno: thirdDiscovery.ExeIno,
 		}
 		thirdFD, err := platform.OpenVerifiedPidfd(thirdPID)
 		us1Must(t, err)

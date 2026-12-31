@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -328,10 +327,7 @@ func setupRingApplyUnitServer(t *testing.T, ringYAML, routesYAML string, withRun
 		us1Must(t, err)
 
 		rt := core.CoreRuntimeState{
-			ProcessIdentity: platform.ProcessIdentity{
-				Platform: runtime.GOOS, BootID: boot, PID: pid, Starttime: starttime,
-				UID: os.Getuid(), ExeDev: exeDev, ExeIno: exeIno,
-			},
+			ProcessIdentity:      platform.NativeProcessIdentity(pid, os.Geteuid(), boot, starttime, exeDev, exeIno),
 			ExePath:              selfPath,
 			ControllerListen:     ctrlSrv.Listener.Addr().String(),
 			LoadedGeoDataDigests: map[string]string{},

@@ -190,9 +190,28 @@ func (h *ProcessHandle) signal(sig unix.Signal) error {
 	return h.child.Signal(sig)
 }
 
-// Legacy selector taint lacks a Darwin discriminator. Keep replacement
-// blocked when this record cannot prove liveness.
-func TaintAlive(route.CoreIdentity) (bool, error) { return false, ErrProcessIdentity }
+// TaintAlive checks the Darwin boot session UUID and process start timestamp
+// stored in selector-taint.json or probe-budget.json.
+func TaintAlive(id route.CoreIdentity) (bool, error) {
+	if !id.Valid() {
+		return false, ErrProcessIdentity
+	}
+	boot, err := BootID()
+	if err != nil {
+		return false, err
+	}
+	if boot != id.BootSession {
+		return false, nil
+	}
+	info, err := readBSDInfo(id.PID)
+	if errors.Is(err, unix.ESRCH) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return info.start == id.StartTime, nil
+}
 
 func peerCredentials(fd int) (int, int, error) {
 	cred, err := unix.GetsockoptXucred(fd, unix.SOL_LOCAL, unix.LOCAL_PEERCRED)

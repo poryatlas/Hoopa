@@ -249,7 +249,7 @@ func (s *Server) beginTransaction(tx *store.ApplyTransaction) error {
 				if err != nil {
 					return txWriteError(err)
 				}
-				tx.PriorCoreRunning = record != nil && record.BootID == tx.BootID
+				tx.PriorCoreRunning = record != nil && record.BootToken() == tx.BootID
 			}
 		}
 	}
@@ -472,7 +472,7 @@ func (s *Server) clearStoppedCore(tx *store.ApplyTransaction) error {
 			// runtime record still identifies the core whose stop was confirmed.
 			// Hand off the stop before removing the runtime record or the WAL.
 			ev := store.PendingStopEvent{
-				TxID: tx.TxID, BootID: record.BootID, PID: record.PID, Starttime: record.Starttime,
+				TxID: tx.TxID, BootID: record.BootToken(), PID: record.PID, Starttime: record.StartToken(),
 				StoppedAt: tx.PendingLastRecord.CompletedAt.UTC().Format(time.RFC3339Nano),
 			}
 			err := s.stateFileIO(store.PendingEventsDir+"/stop-"+tx.TxID+".json", stateWrite, func() error {

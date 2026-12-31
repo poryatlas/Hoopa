@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -197,8 +198,59 @@ func (f *contractAPI) checkDisk(name string, root *store.Root, file string) {
 			}
 			delete(obj, field)
 		}
+	case "core-known-empty", "log-sink-running", "log-sink-drained":
+		projectDarwinIdentity(f.t, obj, f.server.discovery.BootSession)
+	case "selector-taint":
+		projectDarwinCoreIdentity(f.t, obj, f.server.discovery.BootSession)
 	}
 	checkAPIGolden(f.t, "schemas/"+name, f.normalize("", obj))
+}
+
+// projectDarwinIdentity validates Darwin-native process identity fields
+// (platform, boot_session, start_time) and projects them onto the v0.1 Linux
+// golden shape so both OSes enforce exact schema compliance against shared goldens.
+func projectDarwinIdentity(t *testing.T, obj map[string]any, expectedBootSession string) {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	if got, _ := obj["platform"].(string); got != "darwin" {
+		t.Fatalf("darwin identity platform = %q, want %q", got, "darwin")
+	}
+	delete(obj, "platform")
+	projectDarwinCoreIdentity(t, obj, expectedBootSession)
+}
+
+func projectDarwinCoreIdentity(t *testing.T, obj map[string]any, expectedBootSession string) {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	bootSession, _ := obj["boot_session"].(string)
+	if len(bootSession) != 36 || bootSession[8] != '-' || bootSession[13] != '-' || bootSession[18] != '-' || bootSession[23] != '-' {
+		t.Fatalf("darwin identity boot_session = %q, want UUID", bootSession)
+	}
+	if expectedBootSession != "" && bootSession != expectedBootSession {
+		t.Fatalf("darwin identity boot_session = %q, want %q", bootSession, expectedBootSession)
+	}
+	startNum, ok := obj["start_time"].(json.Number)
+	if !ok {
+		t.Fatalf("darwin identity start_time = %T (%v), want positive json.Number", obj["start_time"], obj["start_time"])
+	}
+	startVal, err := strconv.ParseUint(startNum.String(), 10, 64)
+	if err != nil || startVal == 0 {
+		t.Fatalf("darwin identity start_time = %q, want positive uint64", startNum.String())
+	}
+	if _, hasBootID := obj["boot_id"]; hasBootID {
+		t.Fatalf("darwin identity must omit boot_id, got %v", obj["boot_id"])
+	}
+	if _, hasStarttime := obj["starttime"]; hasStarttime {
+		t.Fatalf("darwin identity must omit starttime, got %v", obj["starttime"])
+	}
+	delete(obj, "boot_session")
+	delete(obj, "start_time")
+	obj["boot_id"] = "00000000-0000-0000-0000-000000000001"
+	obj["starttime"] = json.Number("1000")
 }
 
 func readContractJSON(t *testing.T, raw []byte) map[string]any {
@@ -257,7 +309,7 @@ func (f *contractAPI) normalize(key string, value any) any {
 				return "2222222222222222"
 			}
 		case "boot_id":
-			if v == f.server.discovery.BootID {
+			if v == f.server.discovery.BootID || (runtime.GOOS == "darwin" && v != "" && v == f.server.discovery.BootSession) {
 				return "00000000-0000-0000-0000-000000000001"
 			}
 		case "token":
@@ -309,6 +361,9 @@ func (f *contractAPI) useMockCore() {
 	f.t.Helper()
 	binary, err := os.Executable()
 	us1Must(f.t, err)
+	if resolved, err := filepath.EvalSymlinks(binary); err == nil {
+		binary = resolved
+	}
 	f.cfg.Core.Binary = binary
 	ports := us1Ports(f.t, 2)
 	f.cfg.Core.ControllerListen = fmt.Sprintf("127.0.0.1:%d", ports[0])
@@ -334,14 +389,34 @@ func (f *contractAPI) useMockCore() {
 
 func (f *contractAPI) terminateMock(ctx context.Context, state *store.Root) {
 	f.t.Helper()
-	runtime, err := core.ReadRuntime(state)
+	rt, err := core.ReadRuntime(state)
 	us1Must(f.t, err)
-	if runtime != nil && runtime.ExePath == f.cfg.Core.Binary {
-		fd, err := core.OpenManagedPidfd(ctx, *runtime)
+	if rt != nil && rt.ExePath == f.cfg.Core.Binary {
+		h, err := core.OpenManagedProcess(ctx, *rt)
 		if !core.IsStaleProcess(err) {
 			us1Must(f.t, err)
-			us1Must(f.t, core.StopVerifiedWithSignal(ctx, fd, platform.PidfdSendSignal))
-			us1Must(f.t, unix.Close(fd))
+			defer h.Close()
+			if runtime.GOOS == "darwin" {
+				// On Darwin an adopted non-direct-child handle returns ENOTSUP from
+				// h.Signal; signal the verified PID and observe exit via kqueue.
+				if err := unix.Kill(rt.PID, unix.SIGTERM); err != nil && !errors.Is(err, unix.ESRCH) {
+					us1Must(f.t, err)
+				}
+				grace, cancel := context.WithTimeout(ctx, 2*time.Second)
+				waitErr := h.Wait(grace)
+				cancel()
+				if ctx.Err() == nil && errors.Is(waitErr, context.DeadlineExceeded) {
+					if err := unix.Kill(rt.PID, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
+						us1Must(f.t, err)
+					}
+					forced, cancel := context.WithTimeout(ctx, 2*time.Second)
+					waitErr = h.Wait(forced)
+					cancel()
+				}
+				us1Must(f.t, waitErr)
+			} else {
+				us1Must(f.t, core.StopManaged(ctx, h, nil))
+			}
 		}
 	}
 	_, err = core.WaitLogSinkDrained(ctx, state)
@@ -476,7 +551,9 @@ func (f *contractAPI) checkProductionDiscovery() {
 		server: &Server{discovery: disk},
 		ports:  map[uint16]uint16{port: 17890},
 	}
-	checkAPIGolden(f.t, "schemas/daemon-discovery", norm.normalize("", readContractJSON(f.t, raw)))
+	obj := readContractJSON(f.t, raw)
+	projectDarwinIdentity(f.t, obj, disk.BootSession)
+	checkAPIGolden(f.t, "schemas/daemon-discovery", norm.normalize("", obj))
 }
 
 func (f *contractAPI) checkRawLogFollowEvent(name string) {
@@ -956,16 +1033,20 @@ func newContractOps(t *testing.T, handler http.HandlerFunc) *contractAPI {
 	s := f.server
 	f.snapshot = s.current.ActiveSnapshotID
 	id := s.discovery
-	runtime := core.CoreRuntimeState{
+	rt := core.CoreRuntimeState{
 		ProcessIdentity: platform.ProcessIdentity{
-			CoreIdentity: route.CoreIdentity{BootID: id.BootID, PID: id.PID, Starttime: id.Starttime},
-			UID:          id.UID, ExeDev: id.ExeDev, ExeIno: id.ExeIno,
+			Platform: id.Platform,
+			CoreIdentity: route.CoreIdentity{
+				BootSession: id.BootSession, StartTime: id.StartTime,
+				BootID: id.BootID, PID: id.PID, Starttime: id.Starttime,
+			},
+			UID: id.UID, ExeDev: id.ExeDev, ExeIno: id.ExeIno,
 		},
 		ControllerListen: f.cfg.Core.ControllerListen, LoadedGeoDataDigests: map[string]string{}, StartedAt: id.StartedAt,
 	}
-	us1Must(t, s.state.WriteJSONAtomic(core.RuntimeFile, runtime))
+	us1Must(t, s.state.WriteJSONAtomic(core.RuntimeFile, rt))
 	s.probeBudgetMu.Lock()
-	s.setProbeCoreLocked(runtime.CoreIdentity)
+	s.setProbeCoreLocked(rt.CoreIdentity)
 	s.probeBudgetMu.Unlock()
 	t.Cleanup(func() { us1Must(t, s.sealProbeBudget()) })
 	return f
@@ -1060,9 +1141,9 @@ func TestContractRegressionControlAPIDelay(t *testing.T) {
 				s := f.server
 				window := probeWindow{CoreIdentity: s.currentBudgetCoreID, OrphanedSlots: 64}
 				us1Must(t, s.state.WriteJSONAtomic(probeWindowFile, window))
-				runtime, err := core.ReadRuntime(s.state)
+				rt, err := core.ReadRuntime(s.state)
 				us1Must(t, err)
-				us1Must(t, s.foldPIDGuards(runtime))
+				us1Must(t, s.foldPIDGuards(rt))
 				f.checkDisk("probe-window", s.state, probeWindowFile)
 			}
 			name := "delay-" + tc.name

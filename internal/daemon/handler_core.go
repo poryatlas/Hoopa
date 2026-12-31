@@ -28,7 +28,8 @@ type coreIdentityView struct {
 func (work *activation) identityView(health string) coreIdentityView {
 	result := coreIdentityView{State: health}
 	if runtime := work.runtime; runtime != nil {
-		result.PID, result.Starttime = &runtime.PID, &runtime.Starttime
+		start := runtime.StartToken()
+		result.PID, result.Starttime = &runtime.PID, &start
 		result.ControllerListen = nullable(runtime.ControllerListen)
 		result.Version = nullable(store.Redact(work.version))
 	}

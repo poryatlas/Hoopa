@@ -15,6 +15,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// AllowSelfMockCoreForTest is a no-op on Linux where test binaries can be
+// launched directly via execveat without a Darwin release catalog pin.
+func AllowSelfMockCoreForTest() {}
+
 // OpenRunningMihomoBinary pins the verified executable of a running core for
 // same-PID reload validation, including when its original path was replaced.
 func OpenRunningMihomoBinary(expected platform.ProcessIdentity) (*os.File, error) {

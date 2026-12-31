@@ -50,7 +50,7 @@ func outageTestServer(t *testing.T, handler http.HandlerFunc, nodes int, otherRo
 		dev, ino, err := platform.ProcessExeIdentity(id.PID)
 		us1Must(t, err)
 		record := core.CoreRuntimeState{
-			ProcessIdentity:  platform.ProcessIdentity{CoreIdentity: id, UID: os.Geteuid(), ExeDev: dev, ExeIno: ino},
+			ProcessIdentity:  platform.NativeProcessIdentity(id.PID, os.Geteuid(), id.BootToken(), id.StartToken(), dev, ino),
 			ControllerListen: controller.Listener.Addr().String(),
 		}
 		us1Must(t, s.state.WriteJSONAtomic(core.RuntimeFile, record))

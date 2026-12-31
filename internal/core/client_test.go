@@ -188,10 +188,7 @@ func TestUnitCoreControllerProbeDelayClassification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity := platform.ProcessIdentity{
-		CoreIdentity: route.CoreIdentity{BootID: boot, PID: pid, Starttime: start},
-		UID:          os.Geteuid(), ExeDev: dev, ExeIno: ino,
-	}
+	identity := platform.NativeProcessIdentity(pid, os.Geteuid(), boot, start, dev, ino)
 	const invalidProbe = "Mihomo returned an invalid probe result"
 	for _, tc := range []struct {
 		name          string

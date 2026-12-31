@@ -49,9 +49,11 @@ func newOpsCLI(t *testing.T, handler http.HandlerFunc) opsCLI {
 	opsMust(t, err)
 	dev, ino, err := platform.ProcessExeIdentity(pid)
 	opsMust(t, err)
+	id := platform.NativeProcessIdentity(pid, os.Geteuid(), bootID, start, dev, ino)
 	opsMust(t, root.WriteJSONAtomic(store.DaemonDiscoveryFile, store.DaemonDiscovery{
 		SchemaVersion: "v1", APIVersion: "v1", StateDir: paths.StateDir, ConfigDir: paths.ConfigDir,
-		BootID: bootID, PID: pid, UID: os.Geteuid(), Starttime: start, ExeDev: dev, ExeIno: ino,
+		Platform: id.Platform, BootSession: id.BootSession, StartTime: id.StartTime,
+		BootID: id.BootID, PID: id.PID, UID: id.UID, Starttime: id.Starttime, ExeDev: id.ExeDev, ExeIno: id.ExeIno,
 		Listen: server.Listener.Addr().String(), Token: token, StartedAt: time.Now(),
 	}))
 	return opsCLI{t: t, home: home}

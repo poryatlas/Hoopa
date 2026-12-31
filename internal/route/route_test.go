@@ -442,7 +442,7 @@ func TestUnitRouteSelectorTaintStableGeneration(t *testing.T) {
 	state := publishedState(declared.Name, 7, 10809)
 	state.ConfigDir = paths.ConfigDir
 	writeRouteJSON(t, root, store.RuntimeStateFile, state)
-	identity := route.CoreIdentity{BootID: "fixture-boot", PID: 12345, Starttime: 500}
+	identity := route.NativeCoreIdentity(12345, "fixture-boot", 500)
 	writeRouteJSON(t, root, "core.json", identity)
 	taint := route.SelectorTaint{CoreIdentity: identity, TaintedGroups: []string{"hoopa-route::managed"}}
 	livenessChecks := 0

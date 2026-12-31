@@ -97,13 +97,8 @@ func TestProcessHandleLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := ProcessIdentity{Platform: runtime.GOOS, UID: os.Geteuid(), ExeDev: dev, ExeIno: ino}
-	id.PID = pid
-	if runtime.GOOS == "darwin" {
-		id.BootSession, id.StartTime = boot, start
-	} else {
-		id.BootID, id.Starttime = boot, start
-	}
+	id := NativeProcessIdentity(pid, os.Geteuid(), boot, start, dev, ino)
+	id.Platform = runtime.GOOS
 	wrong := id
 	wrong.ExeIno++
 	if h, err := OpenProcessHandle(wrong); !errors.Is(err, ErrLiveProcessIdentityMismatch) {
@@ -149,7 +144,16 @@ func TestProcessHandleLifecycle(t *testing.T) {
 }
 
 func TestUnixPeerCredentials(t *testing.T) {
-	addr := &net.UnixAddr{Name: filepath.Join(t.TempDir(), "peer"), Net: "unix"}
+	dir := t.TempDir()
+	if runtime.GOOS == "darwin" && len(filepath.Join(dir, "peer")) > 96 {
+		shortDir, err := os.MkdirTemp("/private/tmp", "p-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+		dir = shortDir
+	}
+	addr := &net.UnixAddr{Name: filepath.Join(dir, "peer"), Net: "unix"}
 	ln, err := net.ListenUnix("unix", addr)
 	if err != nil {
 		t.Fatal(err)

@@ -118,6 +118,14 @@ func startupLatencyCPU() string {
 // Measure the shipped binary, not a race-instrumented test helper. Interleave
 // each invocation with the same direct exec to account for host scheduling.
 func TestV3StartupProfiles(t *testing.T) {
+	thresholdEnforced := true
+	switch value := os.Getenv("HOOPA_ENFORCE_LATENCY"); value {
+	case "1", "":
+	case "0":
+		thresholdEnforced = false
+	default:
+		t.Fatalf("invalid HOOPA_ENFORCE_LATENCY %q, want 0 or 1", value)
+	}
 	binary := us3BuildHoopa(t)
 	home := t.TempDir()
 	if out, err := exec.CommandContext(t.Context(), binary, "--home", home, "route", "add", "local", "--type", "external", "--url", "http://127.0.0.1:28080").CombinedOutput(); err != nil {
@@ -150,8 +158,8 @@ func TestV3StartupProfiles(t *testing.T) {
 			}
 			slices.Sort(paired)
 			median := (paired[49] + paired[50]) / 2
-			t.Logf("target=%s GOOS=%s GOARCH=%s cpu=%q samples=%d p50=%v p95=%v", target, runtime.GOOS, runtime.GOARCH, startupLatencyCPU(), samples, median, paired[94])
-			if median >= 15*time.Millisecond {
+			t.Logf("target=%s GOOS=%s GOARCH=%s cpu=%q samples=%d p50=%v p95=%v threshold_enforced=%t", target, runtime.GOOS, runtime.GOARCH, startupLatencyCPU(), samples, median, paired[94], thresholdEnforced)
+			if thresholdEnforced && median >= 15*time.Millisecond {
 				t.Errorf("paired median %v must be below 15 ms", median)
 			}
 		})

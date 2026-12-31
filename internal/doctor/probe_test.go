@@ -221,5 +221,5 @@ func probeIdentity(t *testing.T, pid int) platform.ProcessIdentity {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return platform.ProcessIdentity{CoreIdentity: route.CoreIdentity{BootID: boot, PID: pid, Starttime: start}, UID: os.Geteuid(), ExeDev: dev, ExeIno: ino}
+	return platform.NativeProcessIdentity(pid, os.Geteuid(), boot, start, dev, ino)
 }

@@ -1679,8 +1679,12 @@ func us5ConnectionServer(t *testing.T, handler http.HandlerFunc) *Server {
 	us1Must(t, err)
 	us1Must(t, s.state.WriteJSONAtomic(core.RuntimeFile, core.CoreRuntimeState{
 		ProcessIdentity: platform.ProcessIdentity{
-			CoreIdentity: route.CoreIdentity{BootID: d.BootID, PID: d.PID, Starttime: d.Starttime},
-			UID:          d.UID, ExeDev: d.ExeDev, ExeIno: d.ExeIno,
+			Platform: d.Platform,
+			CoreIdentity: route.CoreIdentity{
+				BootSession: d.BootSession, StartTime: d.StartTime,
+				BootID: d.BootID, PID: d.PID, Starttime: d.Starttime,
+			},
+			UID: d.UID, ExeDev: d.ExeDev, ExeIno: d.ExeIno,
 		},
 		ControllerListen: d.Listen,
 	}))

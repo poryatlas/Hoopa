@@ -53,6 +53,15 @@ func (d DaemonDiscovery) Validate() error {
 	return err
 }
 
+// StartToken returns the OS-native start timestamp (StartTime on Darwin,
+// Starttime on Linux) for status and shutdown response summaries.
+func (d DaemonDiscovery) StartToken() uint64 {
+	if d.StartTime != 0 {
+		return d.StartTime
+	}
+	return d.Starttime
+}
+
 func ControlError(code, message string, details map[string]any) *ErrorInfo {
 	_, exit := ControlErrorStatus(code)
 	return &ErrorInfo{Code: code, Message: Redact(message), ExitCode: exit, Details: details}

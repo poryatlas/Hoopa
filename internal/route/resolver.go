@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -42,9 +43,46 @@ func (r DiskRuntime) ReadInFlightTx() (*store.ApplyTransaction, error) {
 }
 
 type CoreIdentity struct {
-	BootID    string `json:"boot_id"`
-	PID       int    `json:"pid"`
-	Starttime uint64 `json:"starttime"`
+	BootID      string `json:"boot_id,omitempty"`
+	PID         int    `json:"pid"`
+	Starttime   uint64 `json:"starttime,omitempty"`
+	BootSession string `json:"boot_session,omitempty"`
+	StartTime   uint64 `json:"start_time,omitempty"`
+}
+
+// NativeCoreIdentity encodes a kernel process identity for the current OS.
+func NativeCoreIdentity(pid int, boot string, start uint64) CoreIdentity {
+	if runtime.GOOS == "darwin" {
+		return CoreIdentity{PID: pid, BootSession: boot, StartTime: start}
+	}
+	return CoreIdentity{BootID: boot, PID: pid, Starttime: start}
+}
+
+// Valid reports whether c carries a well-formed identity for the current OS.
+func (c CoreIdentity) Valid() bool {
+	if c.PID <= 0 {
+		return false
+	}
+	if runtime.GOOS == "darwin" {
+		return c.BootSession != "" && c.StartTime != 0 && c.BootID == "" && c.Starttime == 0
+	}
+	return c.BootID != "" && c.Starttime != 0 && c.BootSession == "" && c.StartTime == 0
+}
+
+// BootToken returns the OS-native boot identifier.
+func (c CoreIdentity) BootToken() string {
+	if c.BootSession != "" {
+		return c.BootSession
+	}
+	return c.BootID
+}
+
+// StartToken returns the OS-native process start time.
+func (c CoreIdentity) StartToken() uint64 {
+	if c.StartTime != 0 {
+		return c.StartTime
+	}
+	return c.Starttime
 }
 
 type SelectorTaint struct {
@@ -66,7 +104,7 @@ func ReadSelectorTaint(state *store.Root) (*SelectorTaint, error) {
 	if err != nil {
 		return nil, err
 	}
-	if wire.BootID == "" || wire.PID <= 0 || wire.Starttime == 0 || wire.TaintedGroups == nil {
+	if !wire.CoreIdentity.Valid() || wire.TaintedGroups == nil {
 		return nil, errors.New("invalid selector taint record")
 	}
 	taint := SelectorTaint{CoreIdentity: wire.CoreIdentity, TaintedGroups: make([]string, len(wire.TaintedGroups))}
@@ -81,7 +119,7 @@ func ReadSelectorTaint(state *store.Root) (*SelectorTaint, error) {
 
 type DiskTaintReader struct {
 	State *store.Root
-	// Alive checks the boot ID and start time of the recorded PID using /proc.
+	// Alive checks the boot and start time of the recorded PID using OS probes.
 	Alive func(CoreIdentity) (bool, error)
 }
 
@@ -97,7 +135,7 @@ func (r DiskTaintReader) IsTainted(groupName string) (bool, error) {
 		}
 		return false, err
 	}
-	if core.BootID == "" || core.PID <= 0 || core.Starttime == 0 {
+	if !core.Valid() {
 		return false, errors.New("invalid core identity in taint check")
 	}
 	if core != taint.CoreIdentity {

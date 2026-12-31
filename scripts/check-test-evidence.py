@@ -495,7 +495,16 @@ def main():
     if package_failures:
         errors.append("failed packages: " + ", ".join(package_failures[:20]))
     if all_failures:
-        errors.append("failed tests: " + ", ".join(all_failures[:20]))
+        # Show up to 5 failures per failing package so one noisy package cannot
+        # crowd out diagnostic file:line locations from other failed packages.
+        per_pkg_counts: dict[str, int] = {}
+        selected_failures: list[str] = []
+        for item in all_failures:
+            pkg = item.split(":", 1)[0]
+            if per_pkg_counts.get(pkg, 0) < 5:
+                per_pkg_counts[pkg] = per_pkg_counts.get(pkg, 0) + 1
+                selected_failures.append(item)
+        errors.append("failed tests: " + ", ".join(selected_failures[:40]))
     if all_skips:
         errors.append("unexpected skipped tests: " + ", ".join(all_skips[:20]))
     if unexpected_tier2:

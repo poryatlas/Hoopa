@@ -322,7 +322,7 @@ func (s *Server) commitConnectionsSample(parentCtx context.Context, reconciler *
 
 	refreshCfg := current.EffectiveHealth().Refresh
 	input := meter.TickInput{
-		Core:       meter.CoreIdentity{BootID: runtime.BootID, PID: runtime.PID, Starttime: runtime.Starttime, CoreStartedAt: runtime.StartedAt},
+		Core:       meter.CoreIdentity{BootID: runtime.BootToken(), PID: runtime.PID, Starttime: runtime.StartToken(), CoreStartedAt: runtime.StartedAt},
 		ObservedAt: observedAt, UploadTotal: sample.UploadTotal, DownloadTotal: sample.DownloadTotal,
 		Connections:        make([]meter.ObservedConnection, 0, len(sample.Connections)),
 		PrevPublicationSeq: before, PubSeqBefore: pin.seq,
@@ -395,7 +395,7 @@ func (s *Server) commitConnectionsSample(parentCtx context.Context, reconciler *
 				WHERE end_reason = '' AND boot_id = ? AND pid = ? AND starttime = ?
 					AND last_committed_pub_seq > 0
 			)
-		`, runtime.BootID, runtime.PID, runtime.Starttime).Scan(&checkpointed)
+		`, runtime.BootToken(), runtime.PID, runtime.StartToken()).Scan(&checkpointed)
 		if err != nil {
 			return 0, err
 		}
@@ -570,7 +570,7 @@ func (s *Server) ringCounterInstance(runtime *core.CoreRuntimeState) string {
 		}
 	}
 	if runtime != nil {
-		return fmt.Sprintf("core:%s:%d:%d", runtime.BootID, runtime.PID, runtime.Starttime)
+		return fmt.Sprintf("core:%s:%d:%d", runtime.BootToken(), runtime.PID, runtime.StartToken())
 	}
 	return "ring-local"
 }

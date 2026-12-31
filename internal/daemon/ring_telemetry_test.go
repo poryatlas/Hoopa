@@ -3,7 +3,6 @@ package daemon
 import (
 	"encoding/json"
 	"os"
-	"runtime"
 	"testing"
 	"time"
 
@@ -38,11 +37,10 @@ func TestRingTelemetryZeroDoubleCountingAndIsolatedCounters(t *testing.T) {
 	exeDev, exeIno, err := platform.ProcessExeIdentity(pid)
 	us1Must(t, err)
 	now := time.Now().UTC().Truncate(time.Second)
+	id := platform.NativeProcessIdentity(pid, os.Geteuid(), boot, starttime, exeDev, exeIno)
+	id.Platform = store.ProcessPlatform(id.Platform)
 	runtimeState := &core.CoreRuntimeState{
-		ProcessIdentity: platform.ProcessIdentity{
-			Platform: runtime.GOOS, BootID: boot, PID: pid, Starttime: starttime,
-			UID: os.Getuid(), ExeDev: exeDev, ExeIno: exeIno,
-		},
+		ProcessIdentity:  id,
 		StartedAt:        now.Add(-time.Minute),
 		ControllerListen: "127.0.0.1:19090",
 	}

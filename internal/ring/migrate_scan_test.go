@@ -79,8 +79,31 @@ func fixtureIdentity(t *testing.T) store.GateProcessIdentity {
 // writer in a short-lived process, with a synthetic local API in the parent.
 func migrationFixture(t *testing.T, name string) (store.Paths, *serveFixture) {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "hoopa-mig-")
+	base := ""
+	if runtime.GOOS == "darwin" {
+		// Keep Unix socket paths (e.g. runtime/host.sock and runtime/tailscale-gate.sock)
+		// well below Darwin's 104-byte sun_path limit even when TMPDIR is long.
+		tmp := os.TempDir()
+		if resolved, err := filepath.EvalSymlinks(tmp); err == nil {
+			tmp = resolved
+		}
+		if len(tmp) > 40 {
+			base = "/private/tmp"
+		}
+	}
+	dir, err := os.MkdirTemp(base, "hoopa-mig-")
 	migrationOK(t, err)
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	if runtime.GOOS == "darwin" && len(dir) > 60 {
+		_ = os.RemoveAll(dir)
+		dir, err = os.MkdirTemp("/private/tmp", "hoopa-mig-")
+		migrationOK(t, err)
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = resolved
+		}
+	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	p, err := store.ResolvePaths(dir)
 	migrationOK(t, err)
@@ -179,7 +202,14 @@ func TestMigrateScanTransitionProcess(t *testing.T) {
 	id := fixtureIdentity(t)
 	token, err := store.NewCoreSecret()
 	migrationOK(t, err)
-	discovery := store.DaemonDiscovery{SchemaVersion: "v1", APIVersion: "v1", StateDir: p.StateDir, ConfigDir: p.ConfigDir, PID: id.PID, UID: id.UID, BootID: id.BootID, Starttime: id.Starttime, ExeDev: id.ExeDev, ExeIno: id.ExeIno, Listen: ln.Addr().String(), Token: token, StartedAt: time.Now().UTC()}
+	nativeID := platform.NativeProcessIdentity(id.PID, id.UID, id.BootID, id.Starttime, id.ExeDev, id.ExeIno)
+	discovery := store.DaemonDiscovery{
+		SchemaVersion: "v1", APIVersion: "v1", StateDir: p.StateDir, ConfigDir: p.ConfigDir,
+		Platform: nativeID.Platform, BootSession: nativeID.BootSession, StartTime: nativeID.StartTime,
+		BootID: nativeID.BootID, PID: nativeID.PID, UID: nativeID.UID, Starttime: nativeID.Starttime,
+		ExeDev: nativeID.ExeDev, ExeIno: nativeID.ExeIno,
+		Listen: ln.Addr().String(), Token: token, StartedAt: time.Now().UTC(),
+	}
 	migrationOK(t, runtimeDir.WriteJSONAtomic(store.DaemonDiscoveryFile, discovery))
 	defer runtimeDir.RemoveFile(store.DaemonDiscoveryFile)
 
@@ -217,7 +247,6 @@ func TestMigrateScanTransitionProcess(t *testing.T) {
 	migrationOK(t, err)
 	ringDir.Close()
 
-	nativeID := platform.NativeProcessIdentity(id.PID, id.UID, id.BootID, id.Starttime, id.ExeDev, id.ExeIno)
 	nativeID.Platform = store.ProcessPlatform(nativeID.Platform)
 	daemonProc := ring.LegacyProcess{
 		Identity: nativeID,
