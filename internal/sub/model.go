@@ -244,7 +244,7 @@ func readValidPayload(cache *store.Root, meta SubscriptionCacheMeta) ([]byte, er
 	if err := unix.Fstat(int(file.Fd()), &info); err != nil {
 		return nil, invalidf("cannot inspect last valid payload for subscription %q", name)
 	}
-	if info.Uid != uint32(os.Geteuid()) || info.Mode != unix.S_IFREG|uint32(store.PrivateFileMode) || info.Nlink != 1 {
+	if info.Uid != uint32(os.Geteuid()) || uint32(info.Mode) != unix.S_IFREG|uint32(store.PrivateFileMode) || info.Nlink != 1 {
 		return nil, invalidf("last valid payload for subscription %q must be a private regular file", name)
 	}
 	data, err := store.ReadBounded(file, route.DefaultFetchLimit)

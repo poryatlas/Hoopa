@@ -1,6 +1,7 @@
 package deps
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/buildinfo"
 	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/deps/binselect"
@@ -259,7 +261,7 @@ func validateActive(ctx context.Context, p store.Paths, path string) error {
 }
 
 // Destructive cleanup only runs with the daemon excluded. Protect even stale
-// process records and pending Gate cleanup, not just the selected version.
+// process records, not just the selected version.
 func prune(ctx context.Context, p store.Paths, root *store.Root, q Request, sel binselect.Selection, out Result) (Result, error) {
 	if _, ok := binselect.Find(q.Tool, q.Release); !ok {
 		return out, invalid("unknown release")
@@ -270,17 +272,15 @@ func prune(ctx context.Context, p store.Paths, root *store.Root, q Request, sel 
 	}
 	defer lock.Close()
 	cfg, cErr := lock.LoadConfig()
-	ts, _, tErr := store.LoadTailscaleConfig(lock.Root())
 	state, sErr := store.OpenDiagnosticRoot(p.StateDir)
 	if state != nil {
 		defer state.Close()
 	}
 	proc, pErr := core.ReadRuntime(state)
-	gate, _, gErr := store.ReadGateRuntimeState(state)
-	if errors.Join(cErr, tErr, sErr, pErr, gErr) != nil {
+	if errors.Join(cErr, sErr, pErr) != nil {
 		return out, invalid("cannot verify process or configuration references")
 	}
-	refs := []string{cfg.Core.Binary, ts.Userspace.EffectiveTailscaleBinary(), ts.Userspace.EffectiveTailscaledBinary(), gate.TailscaleBinary, gate.TailscaledBinary}
+	refs := []string{cfg.Core.Binary}
 	if proc != nil {
 		refs = append(refs, proc.ExePath)
 	}
@@ -366,4 +366,309 @@ func prune(ctx context.Context, p store.Paths, root *store.Root, q Request, sel 
 		}
 	}
 	return out, nil
+}
+
+// Keep the catalog local to one operation. Offline fixtures can supply an
+// independent release history without changing process-wide trust.
+type ringCatalog struct {
+	version  string
+	releases binselect.RingReleases
+}
+
+func privateRingDir(dir *store.Root) bool {
+	var st unix.Stat_t
+	return unix.Fstat(dir.FD(), &st) == nil && st.Uid == uint32(os.Geteuid()) && st.Mode == unix.S_IFDIR|0700
+}
+
+func openRingRoot(p store.Paths, write bool) (*store.Root, error) {
+	if err := p.PrecheckStateOwner(); err != nil {
+		return nil, binselect.ErrInvalid
+	}
+	ancestor, err := ringOpenPath(p.StateDir, true)
+	if err == nil {
+		ancestor.Close()
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, binselect.ErrInvalid
+	}
+	root, err := store.OpenRoot(p.StateDir, write)
+	if !write && errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, binselect.ErrInvalid
+	}
+	for _, name := range []string{"deps", binselect.RingTool} {
+		parent := root
+		if write {
+			root, err = parent.MkdirAll(name)
+		} else {
+			root, err = parent.OpenDir(name)
+		}
+		parent.Close()
+		if !write && errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, binselect.ErrInvalid
+		}
+		if !privateRingDir(root) {
+			root.Close()
+			return nil, binselect.ErrInvalid
+		}
+	}
+	if write && unix.Flock(root.FD(), unix.LOCK_EX|unix.LOCK_NB) != nil {
+		root.Close()
+		return nil, invalid("another dependency operation is in progress")
+	}
+	return root, nil
+}
+
+// ManageRing never consults PATH, executes an image or contacts the daemon.
+// The CLI adds authenticated runtime observations for online checks.
+func ManageRing(ctx context.Context, p store.Paths, q Request) (RingReport, error) {
+	return (ringCatalog{buildinfo.Version, binselect.RingCatalog()}).manage(ctx, p, q)
+}
+
+func (c ringCatalog) manage(ctx context.Context, p store.Paths, q Request) (out RingReport, err error) {
+	out = RingReport{Operation: q.Action, CLIVersion: c.version, DryRun: q.DryRun,
+		Daemon: RingRuntime{State: "unknown"}, Plugin: RingRuntime{State: "unknown"}, Actions: []RingAction{}}
+	installing := q.Action == "install" || q.Action == "upgrade"
+	if q.Tool != binselect.RingTool || q.NoSelect || q.Release != "" ||
+		!installing && (q.File != "" || q.Action != "check" && q.Action != "prune") {
+		return out, invalid("unsupported Ring dependency request")
+	}
+	defer func() {
+		var safe safeError
+		switch {
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		case err != nil && q.Action == "check":
+			// An unverifiable local artifact is a check result, including
+			// non-strict checks against corrupt or unreadable selections.
+			out.Ready, err = false, nil
+		case err != nil && !errors.As(err, &safe) && err != binselect.ErrInvalid:
+			err = invalid("Ring dependency operation failed")
+		}
+	}()
+	if ctx.Err() != nil {
+		return out, ctx.Err()
+	}
+	target, ok := c.releases.Find(c.version)
+	if installing && (!ok || !target.Pinned() && (!q.DryRun || q.File != "")) {
+		return out, invalid("no trusted Ring archive for this build and platform")
+	}
+	write := !q.DryRun && q.Action != "check"
+	if write && q.Action == "prune" {
+		lock, err := p.LockDaemon()
+		if err != nil {
+			return out, invalid("stop the workspace daemon before pruning Ring")
+		}
+		defer lock.Close()
+	}
+	root, err := openRingRoot(p, write)
+	if err != nil {
+		return out, err
+	}
+	if root != nil {
+		defer root.Close()
+	}
+	sel, err := ringSelection(root)
+	if err != nil {
+		return out, err
+	}
+	if sel.Current != "" {
+		current, known := c.releases.Find(sel.Current)
+		if !known {
+			return out, binselect.ErrInvalid
+		}
+		out.Disk, err = ringInstalled(root, current)
+		if err != nil {
+			return out, err
+		}
+		out.Ready = out.Disk != nil && sel.Current == c.version
+	}
+	switch q.Action {
+	case "check":
+		return out, nil
+	case "prune":
+		err = c.prune(ctx, p, root, sel, &out)
+		return out, err
+	}
+	disk := out.Disk
+	if sel.Current != target.Version {
+		disk, err = ringInstalled(root, target)
+		if err != nil {
+			return out, err
+		}
+	}
+	var image []byte
+	if q.File != "" || disk == nil && write {
+		image, err = ringArchive(ctx, target, q.File)
+		if err != nil {
+			return out, err
+		}
+	}
+	if disk == nil {
+		out.Actions = append(out.Actions, RingAction{"install", target.Version})
+		if write {
+			source := "catalog"
+			if q.File != "" {
+				source = "file"
+			}
+			files := map[string]string{binselect.RingTool: target.ExecutableSHA256}
+			err = publish(ctx, root, target.Version, files, ringReceipt{target, source}, func(stage *store.Root) error {
+				return extractExecutable(stage, binselect.RingTool, bytes.NewReader(image), target.ExecutableSHA256)
+			})
+			if err != nil {
+				return out, err
+			}
+			disk, err = ringInstalled(root, target)
+			if err != nil || disk == nil {
+				return out, binselect.ErrInvalid
+			}
+		}
+	} else {
+		out.Actions = append(out.Actions, RingAction{"reuse", target.Version})
+	}
+	if sel.Current != target.Version {
+		out.Actions = append(out.Actions, RingAction{"select", target.Version})
+		if write {
+			if ctx.Err() != nil {
+				return out, ctx.Err()
+			}
+			previous := sel.Previous
+			if out.Disk != nil {
+				previous = sel.Current
+			}
+			if previous == target.Version {
+				previous = ""
+			}
+			if err := root.WriteJSONAtomic("selected.json", binselect.Selection{Current: target.Version, Previous: previous}); err != nil {
+				return out, err
+			}
+		}
+	}
+	if write {
+		out.Disk, out.Ready = disk, true
+	}
+	return out, nil
+}
+
+// A child can outlive its daemon. A held identity lock cannot tell us which
+// version owns it, so conservatively retain all candidates in that case.
+func withRingStopped(p store.Paths, fn func() error) error {
+	state, err := store.OpenDiagnosticRoot(p.StateDir)
+	if err != nil {
+		return binselect.ErrInvalid
+	}
+	if state == nil {
+		return fn()
+	}
+	defer state.Close()
+	// The plugin store guard uses identity.lock. Also protect the
+	// workspace's reserved .identity.lock during the transition.
+	for _, name := range []string{"ring/node/identity.lock", "ring/node/.identity.lock"} {
+		lock, err := state.OpenFile(name, os.O_RDONLY)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return binselect.ErrInvalid
+		}
+		defer lock.Close()
+		if unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
+			return invalid("Ring may still be running")
+		}
+	}
+	return fn()
+}
+
+// ObserveDaemonAbsent distinguishes a confirmed stop from an unverifiable
+// surviving child. Offline checks deliberately skip this observation.
+func (r *RingReport) ObserveDaemonAbsent(p store.Paths) {
+	absent := RingRuntime{State: "absent"}
+	plugin := absent
+	if withRingStopped(p, func() error { return nil }) != nil {
+		plugin.State = "unknown"
+	}
+	r.Observe(absent, plugin)
+}
+
+func (c ringCatalog) prune(ctx context.Context, p store.Paths, root *store.Root, sel binselect.Selection, out *RingReport) error {
+	if root == nil {
+		return nil
+	}
+	return withRingStopped(p, func() error {
+		for _, r := range c.releases {
+			if r.OS != runtime.GOOS || r.Arch != runtime.GOARCH || r.Version == sel.Current || r.Version == sel.Previous {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			dir, err := root.OpenDir(r.Version)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			err = retireRing(root, dir, r, out.DryRun)
+			dir.Close()
+			if err != nil {
+				return err
+			}
+			out.Actions = append(out.Actions, RingAction{"prune", r.Version})
+		}
+		return nil
+	})
+}
+
+func retireRing(root, dir *store.Root, r binselect.RingRelease, dry bool) error {
+	files, err := dir.ReadDirNames(".")
+	if err != nil || len(files) != 2 {
+		return binselect.ErrInvalid
+	}
+	if dry {
+		_, err := verifyRingDir(dir, r)
+		return err
+	}
+	// Hold a non-truncating writable fd through retirement. Linux rejects
+	// executing files with ETXTBSY and prevents a concurrent exec.
+	fd, err := unix.Openat(dir.FD(), binselect.RingTool, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return invalid("Ring release may still be running")
+	}
+	defer unix.Close(fd)
+	if _, err := verifyRingDir(dir, r); err != nil {
+		return err
+	}
+	if !sameRingEntry(root.FD(), r.Version, dir.FD()) || !sameRingEntry(dir.FD(), binselect.RingTool, fd) {
+		return binselect.ErrInvalid
+	}
+	retired := ".prune-" + rand.Text()
+	if err := store.RenameExclusive(root.FD(), r.Version, root.FD(), retired); err != nil {
+		return err
+	}
+	if err := root.Sync(); err != nil {
+		return err
+	}
+	// Only unlink from the verified directory if the version we retired
+	// is still that same directory, with the same executable inode.
+	if !sameRingEntry(root.FD(), retired, dir.FD()) || !sameRingEntry(dir.FD(), binselect.RingTool, fd) {
+		return binselect.ErrInvalid
+	}
+	if err := dir.RemoveFile(binselect.RingTool); err != nil {
+		return err
+	}
+	if err := dir.RemoveFile("installed.json"); err != nil {
+		return err
+	}
+	return root.RemoveDir(retired)
+}
+
+func sameRingEntry(parent int, name string, fd int) bool {
+	var held, linked unix.Stat_t
+	return unix.Fstat(fd, &held) == nil && unix.Fstatat(parent, name, &linked, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+		held.Dev == linked.Dev && held.Ino == linked.Ino
 }

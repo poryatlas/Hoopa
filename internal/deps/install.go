@@ -1,20 +1,21 @@
-// Package deps checks and manages optional, workspace-local Linux dependencies.
+// Package deps checks and manages optional, workspace-local dependencies.
 package deps
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/deps/binselect"
@@ -40,6 +41,10 @@ func source(ctx context.Context, r binselect.Release, local string) (io.ReadClos
 		}
 		return f, nil
 	}
+	return download(ctx, r.URL())
+}
+
+func download(ctx context.Context, url string) (io.ReadCloser, error) {
 	client := http.Client{
 		Timeout: 180 * time.Second,
 		Transport: &http.Transport{
@@ -53,13 +58,13 @@ func source(ctx context.Context, r binselect.Release, local string) (io.ReadClos
 				return errors.New("unexpected download redirect")
 			}
 			switch req.URL.Host {
-			case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "pkgs.tailscale.com", "dl.tailscale.com":
+			case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com":
 				return nil
 			}
 			return errors.New("unexpected download host")
 		},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.URL(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, invalid("invalid release URL")
 	}
@@ -100,41 +105,15 @@ func extractExecutable(dir *store.Root, name string, src io.Reader, digest strin
 }
 
 func extract(stage *store.Root, src io.Reader, r binselect.Release) error {
+	if r.Tool != "mihomo" {
+		return binselect.ErrInvalid
+	}
 	gz, err := gzip.NewReader(src)
 	if err != nil {
 		return err
 	}
 	defer gz.Close()
-	if r.Tool == "mihomo" {
-		return extractExecutable(stage, "mihomo", gz, r.Files["mihomo"])
-	}
-	// Only copy the two allowlisted regular entries, never archive paths,
-	// links, permissions, surrounding directories or service files.
-	root := fmt.Sprintf("tailscale_%s_%s/", r.Version, r.Arch)
-	tr := tar.NewReader(io.LimitReader(gz, 2*binselect.MaxExecutable+1<<20))
-	seen := map[string]bool{}
-	for i := 0; i < 32; i++ {
-		hdr, err := tr.Next()
-		if err == io.EOF && len(seen) == 2 {
-			return nil
-		}
-		if err != nil {
-			return binselect.ErrInvalid
-		}
-		name := filepath.Base(hdr.Name)
-		digest, ok := r.Files[name]
-		if !ok || hdr.Name != root+name {
-			continue
-		}
-		if hdr.Typeflag != tar.TypeReg || seen[name] || hdr.Size > binselect.MaxExecutable {
-			return binselect.ErrInvalid
-		}
-		if err := extractExecutable(stage, name, tr, digest); err != nil {
-			return err
-		}
-		seen[name] = true
-	}
-	return binselect.ErrInvalid
+	return extractExecutable(stage, "mihomo", gz, r.Files["mihomo"])
 }
 
 func install(ctx context.Context, root *store.Root, r binselect.Release, local string) error {
@@ -159,6 +138,12 @@ func install(ctx context.Context, root *store.Root, r binselect.Release, local s
 	if _, err = archive.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
+	return publish(ctx, root, r.Version, r.Files, r, func(stage *store.Root) error {
+		return extract(stage, archive, r)
+	})
+}
+
+func publish(ctx context.Context, root *store.Root, version string, files map[string]string, receipt any, unpack func(*store.Root) error) error {
 	name := ".stage-" + rand.Text()
 	stage, err := root.CreateDir(name)
 	if err != nil {
@@ -168,17 +153,17 @@ func install(ctx context.Context, root *store.Root, r binselect.Release, local s
 	published := false
 	defer func() {
 		if !published {
-			for n := range r.Files {
+			for n := range files {
 				_ = stage.RemoveFile(n)
 			}
 			_ = stage.RemoveFile("installed.json")
 			_ = root.RemoveDir(name)
 		}
 	}()
-	if err = extract(stage, archive, r); err != nil {
+	if err = unpack(stage); err != nil {
 		return invalid("could not extract the verified executables")
 	}
-	if err = stage.WriteJSONAtomic("installed.json", r); err != nil {
+	if err = stage.WriteJSONAtomic("installed.json", receipt); err != nil {
 		return err
 	}
 	if err = stage.Sync(); err != nil {
@@ -187,9 +172,119 @@ func install(ctx context.Context, root *store.Root, r binselect.Release, local s
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = unix.Renameat2(root.FD(), name, root.FD(), r.Version, unix.RENAME_NOREPLACE); err != nil {
+	if err = store.RenameExclusive(root.FD(), name, root.FD(), version); err != nil {
 		return err
 	}
 	published = true
 	return root.Sync()
+}
+
+// Walk from / with pinned parents. An untrusted writable ancestor could
+// otherwise redirect an archive or a managed installation between opens.
+func ringOpenPath(path string, directory bool) (*os.File, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil || path == "" {
+		return nil, binselect.ErrInvalid
+	}
+	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Split(strings.TrimPrefix(abs, "/"), "/")
+	for i, part := range parts {
+		dir := directory || i < len(parts)-1
+		flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
+		if dir {
+			flags |= unix.O_DIRECTORY
+		}
+		next, err := unix.Openat(fd, part, flags, 0)
+		unix.Close(fd)
+		if err != nil {
+			return nil, err
+		}
+		fd = next
+		var st unix.Stat_t
+		if unix.Fstat(fd, &st) != nil || dir && (st.Uid != 0 && st.Uid != uint32(os.Geteuid()) ||
+			st.Mode&0022 != 0 && !(st.Uid == 0 && st.Mode&unix.S_ISVTX != 0)) ||
+			!dir && (st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Mode&unix.S_IFMT != unix.S_IFREG ||
+				uint32(st.Mode)&07777&^0644 != 0 || st.Mode&0400 == 0 || st.Size > maxArchive) {
+			unix.Close(fd)
+			return nil, binselect.ErrInvalid
+		}
+	}
+	return os.NewFile(uintptr(fd), "ring input"), nil
+}
+
+// The same bounded verifier is used for --file previews, reuse and install.
+// Authenticate compressed bytes before handing them to an archive parser.
+func ringArchive(ctx context.Context, r binselect.RingRelease, local string) ([]byte, error) {
+	if !r.Pinned() {
+		return nil, binselect.ErrInvalid
+	}
+	var src io.ReadCloser
+	var err error
+	if local == "" {
+		src, err = download(ctx, r.URL())
+	} else {
+		src, err = ringOpenPath(local, false)
+		if err != nil {
+			return nil, invalid("unsafe or unavailable local Ring archive")
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer src.Close()
+	var compressed bytes.Buffer
+	if err := verifyArchive(src, &compressed, r.ArchiveSHA256); err != nil {
+		return nil, err
+	}
+	gz, err := gzip.NewReader(&compressed)
+	if err != nil {
+		return nil, binselect.ErrInvalid
+	}
+	defer gz.Close()
+	gz.Multistream(false)
+	bounded := &io.LimitedReader{R: gz, N: binselect.MaxExecutable + (1 << 20)}
+	tr := tar.NewReader(bounded)
+	h, err := tr.Next()
+	if err != nil || h.Name != binselect.RingTool || h.Typeflag != tar.TypeReg || h.Linkname != "" ||
+		h.Size <= 0 || h.Size > binselect.MaxExecutable || h.Uid != 0 || h.Gid != 0 ||
+		h.Mode&0500 != 0500 || h.Mode&^0755 != 0 {
+		return nil, binselect.ErrInvalid
+	}
+	image := make([]byte, h.Size)
+	if _, err := io.ReadFull(tr, image); err != nil || store.SHA256Hex(image) != r.ExecutableSHA256 {
+		return nil, binselect.ErrInvalid
+	}
+	if _, err := tr.Next(); err != io.EOF {
+		return nil, binselect.ErrInvalid
+	}
+	// Consume zero padding and check the gzip trailer, rejecting a second stream.
+	var buf [4096]byte
+	for {
+		n, err := bounded.Read(buf[:])
+		if !allZero(buf[:n]) || bounded.N == 0 {
+			return nil, binselect.ErrInvalid
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, binselect.ErrInvalid
+		}
+	}
+	if compressed.Len() != 0 || !ringImage(bytes.NewReader(image), r) {
+		return nil, binselect.ErrInvalid
+	}
+	return image, nil
+}
+
+func allZero(data []byte) bool {
+	for _, b := range data {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }

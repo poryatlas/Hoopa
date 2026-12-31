@@ -30,6 +30,13 @@ func geoTestMust(t *testing.T, err error) {
 	}
 }
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	geoTestMust(t, err)
+	return dir
+}
+
 func geoTestMMDB() []byte {
 	str := func(s string) []byte { return append([]byte{0x40 | byte(len(s))}, s...) }
 	data := append([]byte{0, 0, 17, 0, 0, 1}, make([]byte, 16)...)
@@ -70,7 +77,7 @@ func TestUnitGeodataCheckCacheAndReadOnlyFallback(t *testing.T) {
 	geoTestMust(t, err)
 	cfg := store.DefaultConfig()
 	cfg.Core.Binary = "/nonexistent/mihomo"
-	cfg.Core.GeoDataDir = t.TempDir()
+	cfg.Core.GeoDataDir = canonicalTempDir(t)
 	fallbackIP := filepath.Join(cfg.Core.GeoDataDir, GeoIPFile)
 	fallbackSite := filepath.Join(cfg.Core.GeoDataDir, GeoSiteFile)
 	geoTestMust(t, os.WriteFile(fallbackIP, geoTestMMDB(), 0o400))
@@ -375,7 +382,9 @@ func TestUnitGeodataSecondFileWriteFailure(t *testing.T) {
 	geoTestWriteConfig(t, paths, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	child := exec.CommandContext(ctx, "/proc/self/exe", "-test.run=^TestUnitGeodataSecondFileWriteFailure$")
+	exe, err := os.Executable()
+	geoTestMust(t, err)
+	child := exec.CommandContext(ctx, exe, "-test.run=^TestUnitGeodataSecondFileWriteFailure$")
 	child.Env = append(os.Environ(), fixtureHome+"="+home)
 	if out, err := child.CombinedOutput(); err != nil {
 		t.Fatalf("staging limit fixture: %v\n%s", err, out)
@@ -400,7 +409,7 @@ func TestUnitGeodataSecondFileWriteFailure(t *testing.T) {
 func TestUnitGeodataSecondRenameRestoresFirstFile(t *testing.T) {
 	for _, tc := range []string{"present", "absent"} {
 		t.Run(tc, func(t *testing.T) {
-			root, err := store.OpenRoot(filepath.Join(t.TempDir(), geoDataDir), true)
+			root, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), geoDataDir), true)
 			geoTestMust(t, err)
 			defer root.Close()
 			fd, err := root.OpenDirFD(".")

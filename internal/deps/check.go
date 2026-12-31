@@ -4,14 +4,16 @@ import (
 	"context"
 	"debug/buildinfo"
 	"debug/elf"
-	"encoding/binary"
+	"debug/macho"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -53,17 +55,10 @@ type Binary struct {
 
 func ValidScenario(s string) bool {
 	switch s {
-	case "auto", "external", "managed", "gate", "outbound", "host":
+	case "auto", "external", "managed":
 		return true
 	}
 	return false
-}
-
-// UserspaceAvailable checks executable discovery only, without starting either
-// program or consulting a socket. Use Check for version and architecture.
-func UserspaceAvailable(paths store.Paths, cfg store.TailscaleConfig) bool {
-	_, _, err := binselect.Pair(paths, cfg)
-	return err == nil
 }
 
 // Check reads local metadata only. Do not execute arbitrary PATH programs from
@@ -78,21 +73,16 @@ func Check(ctx context.Context, paths store.Paths, scenario string) (Report, err
 		return rep, invalid("cannot verify the workspace configuration")
 	}
 	cfg, cErr := lock.LoadConfig()
-	ts, _, tErr := store.LoadTailscaleConfig(lock.Root())
 	routes, rErr := route.LoadRoutes(lock)
 	lock.Close()
-	if cErr != nil || tErr != nil || rErr != nil {
+	if cErr != nil || rErr != nil {
 		return rep, invalid("cannot safely read configuration for dependency checks")
 	}
-	managed := scenario == "managed" || scenario == "outbound"
-	pair := scenario == "gate" || scenario == "outbound"
-	host := scenario == "host"
+	managed := scenario == "managed"
 	if scenario == "auto" {
 		for _, r := range routes.Routes {
 			managed = managed || r.Type != route.External
 		}
-		pair = ts.EffectiveMode() == "userspace"
-		host = ts.EffectiveMode() == "host"
 	}
 	state, err := store.OpenDiagnosticRoot(paths.StateDir)
 	if err != nil {
@@ -107,8 +97,6 @@ func Check(ctx context.Context, paths store.Paths, scenario string) (Report, err
 		required      bool
 	}{
 		{"mihomo", cfg.Core.Binary, managed},
-		{"tailscale", ts.Userspace.EffectiveTailscaleBinary(), pair || host},
-		{"tailscaled", ts.Userspace.EffectiveTailscaledBinary(), pair},
 	} {
 		if ctx.Err() != nil {
 			return rep, ctx.Err()
@@ -130,30 +118,12 @@ func Check(ctx context.Context, paths store.Paths, scenario string) (Report, err
 		b.running(state, path)
 		rep.Binaries = append(rep.Binaries, b)
 	}
-	cli, daemon := &rep.Binaries[1], &rep.Binaries[2]
-	if pair && cli.Status == "ok" && daemon.Status == "ok" && cli.Version != daemon.Version {
-		cli.Status, daemon.Status = "version_mismatch", "version_mismatch"
-	}
 	for _, b := range rep.Binaries {
 		if b.Required && b.Status != "ok" {
 			rep.Ready = false
 		}
 	}
 	return rep, nil
-}
-
-func architecture(f *os.File) string {
-	var header [20]byte
-	if _, err := f.ReadAt(header[:], 0); err != nil || string(header[:4]) != elf.ELFMAG || header[elf.EI_CLASS] != byte(elf.ELFCLASS64) || header[elf.EI_DATA] != byte(elf.ELFDATA2LSB) {
-		return "unknown"
-	}
-	switch elf.Machine(binary.LittleEndian.Uint16(header[18:])) {
-	case elf.EM_X86_64:
-		return "amd64"
-	case elf.EM_AARCH64:
-		return "arm64"
-	}
-	return "other"
 }
 
 var numericVersion = regexp.MustCompile(`^v([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})$`)
@@ -171,14 +141,10 @@ func executableVersion(f *os.File, name string) (string, bool) {
 	// Distribution packages can be repackaged. Only read numeric module
 	// versions from the expected Go executable, never arbitrary ldflags.
 	bi, err := buildinfo.Read(f)
-	if err != nil {
+	if err != nil || name != "mihomo" {
 		return "", false
 	}
-	want := "tailscale.com/cmd/" + name
-	if name == "mihomo" {
-		want = "github.com/metacubex/mihomo"
-	}
-	if !strings.EqualFold(bi.Path, want) {
+	if !strings.EqualFold(bi.Path, "github.com/metacubex/mihomo") {
 		return "", false
 	}
 	if v := numericVersion.FindStringSubmatch(bi.Main.Version); v != nil {
@@ -232,18 +198,6 @@ func (b *Binary) running(state *store.Root, path string) {
 		if st != nil {
 			id = st.ProcessIdentity
 		}
-	case "tailscaled":
-		st, _, err := store.ReadGateRuntimeState(state)
-		if err != nil {
-			return
-		}
-		if st.Mode == "host" {
-			b.Runtime = "unmanaged"
-			return
-		}
-		if p := st.Process; p != nil {
-			id = platform.ProcessIdentity{CoreIdentity: route.CoreIdentity{BootID: p.BootID, PID: p.PID, Starttime: p.Starttime}, UID: p.UID, ExeDev: p.ExeDev, ExeIno: p.ExeIno}
-		}
 	default:
 		b.Runtime = "on_demand"
 		return
@@ -252,7 +206,7 @@ func (b *Binary) running(state *store.Root, path string) {
 		b.Runtime = "not_managed"
 		return
 	}
-	fd, err := platform.OpenVerifiedPidfd(id)
+	fd, err := platform.OpenProcessHandle(id)
 	if core.IsStaleProcess(err) {
 		b.Runtime = "stale"
 		return
@@ -260,8 +214,8 @@ func (b *Binary) running(state *store.Root, path string) {
 	if err != nil {
 		return
 	}
-	defer unix.Close(fd)
-	f, err := os.Open("/proc/" + strconv.Itoa(id.PID) + "/exe")
+	defer fd.Close()
+	f, err := runningExecutable(id.PID)
 	if err != nil {
 		return
 	}
@@ -284,4 +238,174 @@ func (b *Binary) running(state *store.Root, path string) {
 		}
 	}
 	b.RunningVersion, _ = executableVersion(f, b.Name)
+}
+
+type RingDisk struct {
+	Version        string `json:"version"`
+	OS             string `json:"os"`
+	Arch           string `json:"arch"`
+	Source         string `json:"source"`
+	DigestVerified bool   `json:"digest_verified"`
+}
+
+type RingRuntime struct {
+	State   string  `json:"state"`
+	Version *string `json:"version"`
+}
+
+type RingAction struct {
+	Kind    string `json:"kind"`
+	Version string `json:"version"`
+}
+
+type RingReport struct {
+	Operation  string       `json:"operation"`
+	Ready      bool         `json:"ready"`
+	DryRun     bool         `json:"dry_run"`
+	Disk       *RingDisk    `json:"disk"`
+	CLIVersion string       `json:"cli_version"`
+	Daemon     RingRuntime  `json:"daemon"`
+	Plugin     RingRuntime  `json:"plugin"`
+	Actions    []RingAction `json:"actions"`
+}
+
+// Observe compares authenticated runtime observations against this CLI, even
+// when a different daemon release reports its own compatible companion.
+func (r *RingReport) Observe(daemon, plugin RingRuntime) {
+	compare := func(o RingRuntime) RingRuntime {
+		if o.State == "absent" && o.Version == nil {
+			return o
+		}
+		if (o.State != "matching" && o.State != "mismatched") || o.Version == nil || !numericVersion.MatchString("v"+*o.Version) {
+			r.Ready = false
+			return RingRuntime{State: "unknown"}
+		}
+		if *o.Version != r.CLIVersion || o.State == "mismatched" {
+			o.State = "mismatched"
+			r.Ready = false
+		}
+		return o
+	}
+	r.Daemon, r.Plugin = compare(daemon), compare(plugin)
+}
+
+type ringReceipt struct {
+	Release binselect.RingRelease `json:"release"`
+	Source  string                `json:"source"`
+}
+
+// Read only authenticated bytes as object files. The pinned image binds the
+// linker-injected revision, release and protocol even with -buildvcs=false.
+func ringImage(src io.ReaderAt, r binselect.RingRelease) bool {
+	switch r.OS {
+	case "linux":
+		f, err := elf.NewFile(src)
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		if f.Class != elf.ELFCLASS64 || f.Data != elf.ELFDATA2LSB || (f.Type != elf.ET_EXEC && f.Type != elf.ET_DYN) ||
+			!(r.Arch == "amd64" && f.Machine == elf.EM_X86_64 || r.Arch == "arm64" && f.Machine == elf.EM_AARCH64) {
+			return false
+		}
+	case "darwin":
+		f, err := macho.NewFile(src)
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		if f.Type != macho.TypeExec || f.Magic != macho.Magic64 ||
+			!(r.Arch == "amd64" && f.Cpu == macho.CpuAmd64 && f.SubCpu == 3 || r.Arch == "arm64" && f.Cpu == macho.CpuArm64 && f.SubCpu == 0) {
+			return false
+		}
+	default:
+		return false
+	}
+	bi, err := buildinfo.Read(src)
+	if err != nil || bi.Path != "github.com/poryatlas/hoopa/plugins/hoopa-ring/cmd/hoopa-ring" {
+		return false
+	}
+	settings := make(map[string]string)
+	for _, s := range bi.Settings {
+		settings[s.Key] = s.Value
+	}
+	if settings["GOOS"] != r.OS || settings["GOARCH"] != r.Arch || settings["-tags"] != r.BuildTags ||
+		settings["vcs.modified"] == "true" || settings["vcs.revision"] != "" && settings["vcs.revision"] != r.Revision {
+		return false
+	}
+	for _, d := range bi.Deps {
+		if d.Path == "tailscale.com" {
+			return d.Version == r.Upstream && d.Replace == nil
+		}
+	}
+	return false
+}
+
+func readRingJSON(dir *store.Root, name string, out any) error {
+	f, st, err := dir.OpenFileVerifiedReadOnly(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	const limit = 8192
+	if st.Nlink != 1 || st.Size > limit {
+		return binselect.ErrInvalid
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(data) > limit || jsonv2.Unmarshal(data, out, jsonv2.RejectUnknownMembers(true)) != nil {
+		return binselect.ErrInvalid
+	}
+	return nil
+}
+
+func ringSelection(root *store.Root) (binselect.Selection, error) {
+	var s binselect.Selection
+	err := readRingJSON(root, "selected.json", &s)
+	if errors.Is(err, fs.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil || !numericVersion.MatchString("v"+s.Current) || s.Current == s.Previous ||
+		s.Previous != "" && !numericVersion.MatchString("v"+s.Previous) {
+		return binselect.Selection{}, binselect.ErrInvalid
+	}
+	return s, nil
+}
+
+// A missing version is distinct from an unsafe or incomplete installation.
+// Only the former can be published. Never replace a suspect or live inode.
+func ringInstalled(root *store.Root, r binselect.RingRelease) (*RingDisk, error) {
+	dir, err := root.OpenDir(r.Version)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, binselect.ErrInvalid
+	}
+	defer dir.Close()
+	return verifyRingDir(dir, r)
+}
+
+func verifyRingDir(dir *store.Root, r binselect.RingRelease) (*RingDisk, error) {
+	var receipt ringReceipt
+	if !r.Pinned() || !privateRingDir(dir) || readRingJSON(dir, "installed.json", &receipt) != nil ||
+		receipt.Release != r || (receipt.Source != "file" && receipt.Source != "catalog") {
+		return nil, binselect.ErrInvalid
+	}
+	disk := &RingDisk{Version: r.Version, OS: r.OS, Arch: r.Arch, Source: receipt.Source}
+	f, err := dir.OpenFile(binselect.RingTool, os.O_RDONLY)
+	if err != nil {
+		return disk, binselect.ErrInvalid
+	}
+	defer f.Close()
+	var st unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &st) != nil || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 ||
+		st.Mode != unix.S_IFREG|0700 || st.Size > binselect.MaxExecutable {
+		return disk, binselect.ErrInvalid
+	}
+	sum, err := binselect.Digest(f, binselect.MaxExecutable)
+	if err != nil || sum != r.ExecutableSHA256 || !ringImage(f, r) {
+		return disk, binselect.ErrInvalid
+	}
+	disk.DigestVerified = true
+	return disk, nil
 }

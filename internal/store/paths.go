@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -33,6 +34,12 @@ var (
 
 var systemTmpDir = "/tmp"
 
+func init() {
+	if runtime.GOOS == "darwin" {
+		systemTmpDir = "/private/tmp"
+	}
+}
+
 // InitProcessUmask runs before CLI dispatch on every Hoopa process startup.
 func InitProcessUmask() {
 	umaskOnce.Do(func() { origUmask = unix.Umask(0o077) })
@@ -52,6 +59,11 @@ type Paths struct {
 	TmpDir          string
 	RuntimeFallback bool
 }
+
+func (p Paths) RingConfigPath() string  { return filepath.Join(p.ConfigDir, RingConfigFile) }
+func (p Paths) RingStateDir() string    { return filepath.Join(p.StateDir, "ring") }
+func (p Paths) RingIdentityDir() string { return filepath.Join(p.RingStateDir(), "node") }
+func (p Paths) RingLockPath() string    { return filepath.Join(p.RingIdentityDir(), ".identity.lock") }
 
 func ResolvePaths(homeFlag string) (Paths, error) {
 	home := homeFlag

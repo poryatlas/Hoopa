@@ -2,6 +2,7 @@ package store
 
 import (
 	"net/http"
+	"runtime"
 	"time"
 )
 
@@ -11,10 +12,13 @@ type DaemonDiscovery struct {
 	APIVersion    string    `json:"api_version"`
 	StateDir      string    `json:"state_dir"`
 	ConfigDir     string    `json:"config_dir"`
-	BootID        string    `json:"boot_id"`
+	Platform      string    `json:"platform,omitempty"`
+	BootSession   string    `json:"boot_session,omitempty"`
+	StartTime     uint64    `json:"start_time,omitempty"`
+	BootID        string    `json:"boot_id,omitempty"`
 	UID           int       `json:"uid"`
 	PID           int       `json:"pid"`
-	Starttime     uint64    `json:"starttime"`
+	Starttime     uint64    `json:"starttime,omitempty"`
 	ExeDev        uint64    `json:"exe_dev"`
 	ExeIno        uint64    `json:"exe_ino"`
 	Listen        string    `json:"listen"`
@@ -36,8 +40,13 @@ func ReadDaemonDiscovery(root *Root) (DaemonDiscovery, error) {
 }
 
 func (d DaemonDiscovery) Validate() error {
-	if d.SchemaVersion != SchemaVersion || d.APIVersion != "v1" || d.BootID == "" || d.UID < 0 ||
-		d.PID <= 0 || d.Starttime == 0 || d.ExeIno == 0 || !isLowerHex(d.Token, 64) {
+	native := ProcessPlatform(d.Platform)
+	validStart := native == "linux" && d.Starttime != 0 && d.BootID != "" && d.StartTime == 0 && d.BootSession == ""
+	if native == "darwin" {
+		validStart = d.StartTime != 0 && d.BootSession != "" && d.Starttime == 0 && d.BootID == ""
+	}
+	if native != runtime.GOOS || !validStart || d.SchemaVersion != SchemaVersion || d.APIVersion != "v1" || d.UID < 0 ||
+		d.PID <= 0 || d.ExeIno == 0 || !isLowerHex(d.Token, 64) {
 		return invalidf("invalid daemon discovery identity")
 	}
 	_, err := ParseLoopbackAddrPort(d.Listen)

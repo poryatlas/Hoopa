@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/platform"
-	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"golang.org/x/sys/unix"
 )
@@ -48,6 +47,24 @@ type logMarker struct {
 	Status            string   `json:"status"`
 	RedactedSnapshots []string `json:"redacted_snapshots"`
 	RedactionAck      string   `json:"redaction_ack"`
+}
+
+// Mask the embedded identity decoder so the surrounding record's fields
+// are also decoded, retaining the missing-UID sentinel for legacy data.
+func (r *logMarker) UnmarshalJSON(data []byte) error {
+	type record logMarker
+	var v record
+	v.UID = -1
+	wire := struct {
+		*record
+		UnmarshalJSON struct{} `json:"-"`
+	}{record: &v}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	v.Platform = store.ProcessPlatform(v.Platform)
+	*r = logMarker(v)
+	return nil
 }
 
 type logReloadRequest struct {
@@ -162,17 +179,17 @@ func UpdateLogRedactions(ctx context.Context, state *store.Root, runtime *CoreRu
 		marker.ExeDev != selfDev || marker.ExeIno != selfIno {
 		return errors.New("Mihomo log sink executable identity could not be verified")
 	}
-	coreFD, err := platform.OpenVerifiedPidfd(runtime.ProcessIdentity)
+	coreFD, err := platform.OpenProcessHandle(runtime.ProcessIdentity)
 	if err != nil {
 		return err
 	}
-	defer unix.Close(coreFD)
-	pidfd, err := platform.OpenVerifiedPidfd(marker.ProcessIdentity)
+	defer coreFD.Close()
+	handle, err := platform.OpenProcessHandle(marker.ProcessIdentity)
 	if err != nil {
 		return err
 	}
-	defer unix.Close(pidfd)
-	if err := verifyLogSinkPipe(pidfd, marker.PID, coreFD, runtime.PID); err != nil {
+	defer handle.Close()
+	if err := verifyLogSinkPipe(handle, marker.PID, coreFD, runtime.PID); err != nil {
 		return err
 	}
 	if err := dir.WriteJSONAtomic(logSinkReload, logReloadRequest{SnapshotID: snapshotID}); err != nil {
@@ -181,7 +198,7 @@ func UpdateLogRedactions(ctx context.Context, state *store.Root, runtime *CoreRu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := platform.PidfdSendSignal(pidfd, unix.SIGUSR1); err != nil {
+	if err := handle.Signal(unix.SIGUSR1); err != nil {
 		return err
 	}
 	for ctx.Err() == nil {
@@ -192,7 +209,7 @@ func UpdateLogRedactions(ctx context.Context, state *store.Root, runtime *CoreRu
 		if current.RunID != marker.RunID || current.ProcessIdentity != marker.ProcessIdentity || current.Status != "running" {
 			return errors.New("Mihomo log sink changed during redaction update")
 		}
-		exited, err := platform.PidfdExited(pidfd)
+		exited, err := handle.Exited()
 		if err != nil {
 			return err
 		}
@@ -207,7 +224,7 @@ func UpdateLogRedactions(ctx context.Context, state *store.Root, runtime *CoreRu
 	return ctx.Err()
 }
 
-func verifyLogSinkPipe(sinkFD, sinkPID, coreFD, corePID int) error {
+func verifyLogSinkPipe(sinkFD *platform.ProcessHandle, sinkPID int, coreFD *platform.ProcessHandle, corePID int) error {
 	sinkIn, err := procPipeIdentity(sinkPID, 0)
 	if err != nil {
 		return fmt.Errorf("verify Mihomo log sink stdin pipe: %w", err)
@@ -223,8 +240,8 @@ func verifyLogSinkPipe(sinkFD, sinkPID, coreFD, corePID int) error {
 	if sinkIn != coreOut || sinkIn != coreErr {
 		return errors.New("Mihomo log sink is not attached to the managed core log pipe")
 	}
-	for _, fd := range []int{sinkFD, coreFD} {
-		exited, err := platform.PidfdExited(fd)
+	for _, fd := range []*platform.ProcessHandle{sinkFD, coreFD} {
+		exited, err := fd.Exited()
 		if err != nil {
 			return err
 		}
@@ -233,17 +250,6 @@ func verifyLogSinkPipe(sinkFD, sinkPID, coreFD, corePID int) error {
 		}
 	}
 	return nil
-}
-
-func procPipeIdentity(pid, fd int) (platform.FileIdentity, error) {
-	var st unix.Stat_t
-	if err := unix.Stat(fmt.Sprintf("/proc/%d/fd/%d", pid, fd), &st); err != nil {
-		return platform.FileIdentity{}, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFIFO {
-		return platform.FileIdentity{}, errors.New("process descriptor is not a pipe")
-	}
-	return platform.FileIdentity{Dev: uint64(st.Dev), Ino: st.Ino}, nil
 }
 
 func startLogSink(ctx context.Context, state *store.Root, runID, snapshotID string, sensitive []string) (*os.File, error) {
@@ -285,17 +291,16 @@ func startLogSink(ctx context.Context, state *store.Root, runID, snapshotID stri
 	defer secretsR.Close()
 	defer secretsW.Close()
 
-	cmd := exec.Command("/proc/self/exe", "_log-sink", runID, snapshotID)
+	cmd := exec.Command(selfExecutable, "_log-sink", runID, snapshotID)
 	cmd.Env = BuildMihomoChildEnv("/")
 	cmd.Stdin = logR
 	cmd.ExtraFiles = []*os.File{dirFD, readyW, secretsR, stateDirFD}
-	pidfd := -1
-	done, err := startDetached(cmd, &pidfd)
+	handle, done, err := startDetached(cmd)
 	if err != nil {
 		logW.Close()
 		return nil, err
 	}
-	defer unix.Close(pidfd)
+	defer handle.Close()
 	logR.Close()
 	readyW.Close()
 	secretsR.Close()
@@ -325,7 +330,7 @@ func startLogSink(ctx context.Context, state *store.Root, runID, snapshotID stri
 
 	logW.Close()
 	if ctx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded) {
-		_ = platform.PidfdSendSignal(pidfd, unix.SIGKILL)
+		_ = handle.Signal(unix.SIGKILL)
 		select {
 		case <-done:
 		case <-time.After(100 * time.Millisecond):
@@ -334,29 +339,6 @@ func startLogSink(ctx context.Context, state *store.Root, runID, snapshotID stri
 		return nil, ErrLogSinkReadyTimeout
 	}
 	return nil, fmt.Errorf("Mihomo log sink failed before readiness: %w", err)
-}
-
-// startDetached starts one reaper and returns a kernel-pinned handle to the
-// child. Getting the pidfd during clone avoids reuse after a fast exit.
-func startDetached(cmd *exec.Cmd, pidfd *int) (<-chan struct{}, error) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, PidFD: pidfd}
-	if err := cmd.Start(); err != nil {
-		if *pidfd >= 0 {
-			unix.Close(*pidfd)
-		}
-		return nil, err
-	}
-	done := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(done)
-	}()
-	if *pidfd < 0 {
-		_ = cmd.Process.Kill()
-		<-done
-		return nil, errors.New("could not acquire detached child pidfd")
-	}
-	return done, nil
 }
 
 // RunLogSink is the detached entrypoint. It writes through the inherited
@@ -440,11 +422,8 @@ func RunLogSink(args []string) error {
 		return err
 	}
 	marker := logMarker{
-		ProcessIdentity: platform.ProcessIdentity{
-			CoreIdentity: route.CoreIdentity{BootID: bootID, PID: pid, Starttime: starttime},
-			UID:          os.Geteuid(), ExeDev: exeDev, ExeIno: exeIno,
-		},
-		RunID: args[0], Status: "running", RedactedSnapshots: []string{args[1]},
+		ProcessIdentity: platform.NativeProcessIdentity(pid, os.Geteuid(), bootID, starttime, exeDev, exeIno),
+		RunID:           args[0], Status: "running", RedactedSnapshots: []string{args[1]},
 	}
 	updates := make(chan os.Signal, 1)
 	signal.Notify(updates, unix.SIGUSR1)
@@ -588,7 +567,7 @@ func checkLogFiles(dir *store.Root) error {
 
 func checkLogFile(info fs.FileInfo) error {
 	stat := info.Sys().(*syscall.Stat_t)
-	if stat.Nlink != 1 || stat.Uid != uint32(os.Geteuid()) || stat.Mode != syscall.S_IFREG|uint32(store.PrivateFileMode) {
+	if stat.Nlink != 1 || stat.Uid != uint32(os.Geteuid()) || uint32(stat.Mode) != syscall.S_IFREG|uint32(store.PrivateFileMode) {
 		return validationFailed("managed log files must be private, singly linked, and owned by the current user")
 	}
 	return nil

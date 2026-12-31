@@ -12,13 +12,12 @@ import (
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/platform"
-	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"golang.org/x/sys/unix"
 )
 
 func TestUnitLogSinkDrainMarker(t *testing.T) {
-	state, err := store.OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+	state, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +139,7 @@ func TestUnitLogSinkRedactionAndRotationTarget(t *testing.T) {
 			t.Fatalf("log line %q error %v, want %q", got, err, want)
 		}
 	}
-	root := filepath.Join(t.TempDir(), "state")
+	root := filepath.Join(canonicalTempDir(t), "state")
 	state, err := store.OpenRoot(root, true)
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +178,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestUnitLogSinkDetachedRotation(t *testing.T) {
-	state, err := store.OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+	state, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +224,7 @@ func TestUnitLogSinkDetachedRotation(t *testing.T) {
 }
 
 func TestUnitLogSinkRedactionRejectsForgedMarkerWithoutSignaling(t *testing.T) {
-	state, err := store.OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+	state, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,20 +283,14 @@ func TestUnitLogSinkRedactionRejectsForgedMarkerWithoutSignaling(t *testing.T) {
 		t.Fatal(err)
 	}
 	coreRuntime := &CoreRuntimeState{
-		ProcessIdentity: platform.ProcessIdentity{
-			CoreIdentity: route.CoreIdentity{BootID: bootID, PID: mockCore.Process.Pid, Starttime: cStart},
-			UID:          os.Geteuid(), ExeDev: cDev, ExeIno: cIno,
-		},
+		ProcessIdentity:  platform.NativeProcessIdentity(mockCore.Process.Pid, os.Geteuid(), bootID, cStart, cDev, cIno),
 		ControllerListen: "127.0.0.1:19090",
 	}
 
 	// Case 1: forged marker pointing to an unrelated live binary under the same UID.
 	forged := logMarker{
-		ProcessIdentity: platform.ProcessIdentity{
-			CoreIdentity: route.CoreIdentity{BootID: bootID, PID: bystander.Process.Pid, Starttime: bStart},
-			UID:          os.Geteuid(), ExeDev: bDev, ExeIno: bIno,
-		},
-		RunID: "1234567890abcdef", Status: "running", RedactedSnapshots: []string{"fedcba9876543210"},
+		ProcessIdentity: platform.NativeProcessIdentity(bystander.Process.Pid, os.Geteuid(), bootID, bStart, bDev, bIno),
+		RunID:           "1234567890abcdef", Status: "running", RedactedSnapshots: []string{"fedcba9876543210"},
 	}
 	if err := logs.WriteJSONAtomic(logSinkState, forged); err != nil {
 		t.Fatal(err)
@@ -305,12 +298,12 @@ func TestUnitLogSinkRedactionRejectsForgedMarkerWithoutSignaling(t *testing.T) {
 	if err := UpdateLogRedactions(context.Background(), state, coreRuntime, "0000000000000001"); err == nil {
 		t.Fatal("forged marker pointing to unrelated binary was accepted")
 	}
-	bFD, err := platform.PidfdOpen(bystander.Process.Pid)
+	bFD, err := platform.OpenChildProcessHandle(bystander.Process, forged.ProcessIdentity)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(bFD)
-	if exited, err := platform.PidfdExited(bFD); err != nil || exited {
+	defer bFD.Close()
+	if exited, err := bFD.Exited(); err != nil || exited {
 		t.Fatalf("unrelated process exited=%t err=%v after rejected redaction update", exited, err)
 	}
 

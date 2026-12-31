@@ -1,6 +1,6 @@
 module github.com/poryatlas/hoopa
 
-go 1.24.0
+go 1.27.4
 
 require (
 	go.yaml.in/yaml/v3 v3.0.6
