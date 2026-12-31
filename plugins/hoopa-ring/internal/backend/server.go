@@ -1,0 +1,314 @@
+package backend
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/ipc"
+	"tailscale.com/client/local"
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tsnet"
+)
+
+func discard(string, ...any) {}
+
+// Keep the confirmed stable ID separate from mutable upstream profile prefs.
+// A different network requires verified logout, even after a cold restart.
+const bindingKey ipn.StateKey = "_hoopa_ring_tailnet"
+
+func boundTailnet(store ipn.StateStore, expected string) (string, bool) {
+	data, err := store.ReadState(bindingKey)
+	if err == ipn.ErrStateNotExist {
+		return expected, true
+	}
+	return string(data), err == nil && ipc.ValidStableID(string(data)) && (expected == "" || expected == string(data))
+}
+
+type Server struct {
+	LabMode               bool
+	mu                    sync.Mutex
+	lock                  *os.File
+	server                *tsnet.Server
+	client                *local.Client
+	cancel                context.CancelFunc
+	closed                bool
+	ref, expected, suffix string
+	snapshot              atomic.Pointer[ipc.Identity]
+}
+
+func (s *Server) Identity() ipc.Identity {
+	if id := s.snapshot.Load(); id != nil {
+		return *id
+	}
+	return ipc.Identity{State: "stopped"}
+}
+
+func labRoots(v ipc.Up, lab bool) (*x509.CertPool, bool) {
+	if v.ControlURL == "" && v.ControlCA == "" {
+		return nil, !lab
+	}
+	u, err := url.Parse(v.ControlURL)
+	if !lab || err != nil || u.Scheme != "https" && u.Scheme != "http" || u.User != nil || u.Hostname() != "127.0.0.1" && u.Hostname() != "::1" ||
+		u.Hostname() == "::1" && !strings.HasPrefix(u.Host, "[::1]") || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {
+		return nil, false
+	}
+	pool := x509.NewCertPool()
+	return pool, pool.AppendCertsFromPEM([]byte(v.ControlCA))
+}
+func suffix(v string) string { return strings.TrimSuffix(strings.ToLower(v), ".") }
+
+func (s *Server) Up(ctx context.Context, v ipc.Up) (ipc.Operation, string) {
+	roots, ok := labRoots(v, s.LabMode)
+	if !ok || v.Identity == "" || !ipc.ValidNode(v) || v.Dir == "" || v.Tailnet != "" && !ipc.ValidStableID(v.Tailnet) {
+		return ipc.Operation{}, "invalid_request"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.server != nil || ctx.Err() != nil {
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	f, err := lockIdentity(v.Dir)
+	if err != nil {
+		if err == identityBusy {
+			return ipc.Operation{}, "identity_in_use"
+		}
+		return ipc.Operation{}, "invalid_request"
+	}
+	guarded, err := guardedStore(v.Dir)
+	if err != nil {
+		f.Close()
+		return ipc.Operation{}, "relay_unavailable"
+	}
+	v.Tailnet, ok = boundTailnet(guarded, v.Tailnet)
+	if !ok {
+		f.Close()
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	if roots != nil {
+		// tsnet has no per-Server root option. In a dedicated lab process only,
+		// replace ambient system roots with the supplied loopback CA.
+		if os.Setenv("GODEBUG", "x509usefallbackroots=1") != nil {
+			f.Close()
+			return ipc.Operation{}, "invalid_request"
+		}
+		x509.SetFallbackRoots(roots)
+	}
+	s.lock = f
+	s.ref, s.expected, s.suffix = v.Identity, v.Tailnet, suffix(v.Suffix)
+	s.server = &tsnet.Server{Dir: v.Dir, Store: guarded, Hostname: v.Hostname, Port: v.Port, Tailnet: tailcfg.StableTailnetID(v.Tailnet), ControlURL: v.ControlURL, Logf: discard, UserLogf: discard}
+	if ctx.Err() != nil || s.server.Start() != nil {
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	s.client, err = s.server.LocalClient()
+	if err != nil {
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	s.snapshot.Store(&ipc.Identity{State: "starting"})
+	if st, err := s.client.StatusWithoutPeers(ctx); err == nil {
+		s.update(st)
+	}
+	if ctx.Err() != nil {
+		return ipc.Operation{}, "operation_timeout"
+	}
+	life, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	go s.observe(life)
+	return ipc.Operation{ID: ipc.NewID(), State: s.Identity().State}, ""
+}
+
+func (s *Server) update(st *ipnstate.Status) {
+	prev := s.Identity().State
+	if prev == "identity_mismatch" || prev == "auth_logout" || prev == "failed" {
+		return
+	}
+	id := ipc.Identity{State: "starting"}
+	switch st.BackendState {
+	case "Running":
+		tn := st.CurrentTailnet
+		switch {
+		case tn == nil || !ipc.ValidStableID(string(tn.StableID)) || s.expected != "" && string(tn.StableID) != s.expected || s.suffix != "" && suffix(tn.MagicDNSSuffix) != s.suffix:
+			id.State = "identity_mismatch"
+		case s.expected == "":
+			id.State = "needs_login"
+		case s.server != nil && prev != "running" && ipn.WriteState(s.server.Store, bindingKey, []byte(s.expected)) != nil:
+			id.State = "failed"
+		default:
+			id.State = "running"
+			id.Match = true
+			if s.suffix == "" {
+				s.suffix = suffix(tn.MagicDNSSuffix)
+			}
+			if st.Self != nil && st.Self.ID != "" && !st.Self.PublicKey.IsZero() {
+				hash := sha256.Sum256([]byte(st.Self.PublicKey.String()))
+				id.SelfStableID, id.NodeKeyHash = string(st.Self.ID), hex.EncodeToString(hash[:])
+				id.TailnetID, id.MagicDNSSuffix = string(tn.StableID), suffix(tn.MagicDNSSuffix)
+			}
+			if st.Self != nil && st.Self.KeyExpiry != nil && !st.Self.KeyExpiry.IsZero() {
+				ms := uint64(st.Self.KeyExpiry.UnixMilli())
+				id.KeyExpiry = &ms
+			}
+		}
+	case "NeedsLogin":
+		id.State = "needs_login"
+		if prev == "auth_login" {
+			id.State = prev
+		}
+	default:
+		if prev == "auth_login" {
+			id.State = prev
+		}
+	}
+	s.snapshot.Store(&id)
+}
+
+func (s *Server) observe(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		s.mu.Lock()
+		if s.closed || ctx.Err() != nil {
+			s.mu.Unlock()
+			return
+		}
+		check, cancel := context.WithTimeout(ctx, 2*time.Second)
+		st, err := s.client.StatusWithoutPeers(check)
+		cancel()
+		if err != nil {
+			s.snapshot.Store(&ipc.Identity{State: "failed"})
+		} else {
+			s.update(st)
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *Server) Login(ctx context.Context, v ipc.Login) (ipc.Operation, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.client == nil || s.Identity().State != "needs_login" || s.ref != v.Identity {
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	if v.Confirm != "" && !ipc.ValidStableID(v.Confirm) || len(v.AuthKey) > 16<<10 || s.expected == "" && v.Confirm == "" || s.expected != "" && v.Confirm != "" && v.Confirm != s.expected {
+		return ipc.Operation{}, "invalid_request"
+	}
+	if s.expected == "" {
+		s.expected = v.Confirm
+	}
+	s.snapshot.Store(&ipc.Identity{State: "auth_login"})
+	op := ipc.Operation{ID: ipc.NewID(), State: "auth_login"}
+	st, err := s.client.StatusWithoutPeers(ctx)
+	if err != nil {
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	if st.BackendState == "Running" {
+		s.update(st)
+		if !s.Identity().Match {
+			return ipc.Operation{}, "plugin_not_ready"
+		}
+		op.State = "running"
+		return op, ""
+	}
+	if v.AuthKey != "" {
+		err = s.client.Start(ctx, ipn.Options{AuthKey: v.AuthKey})
+		v.AuthKey = ""
+		if err != nil {
+			return ipc.Operation{}, "plugin_not_ready"
+		}
+		return op, ""
+	}
+	if s.client.StartLoginInteractive(ctx) != nil {
+		return ipc.Operation{}, "plugin_not_ready"
+	}
+	timer := time.NewTicker(50 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		st, err := s.client.StatusWithoutPeers(ctx)
+		if err != nil {
+			return ipc.Operation{}, "operation_timeout"
+		}
+		if st.BackendState == "Running" {
+			s.update(st)
+			if !s.Identity().Match {
+				return ipc.Operation{}, "plugin_not_ready"
+			}
+			op.State = "running"
+			return op, ""
+		}
+		if st.AuthURL != "" {
+			op.AuthURL = st.AuthURL
+			return op, ""
+		}
+		select {
+		case <-ctx.Done():
+			return ipc.Operation{}, "operation_timeout"
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *Server) Logout(ctx context.Context, v ipc.Logout) (string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.client == nil || v.Identity != s.ref {
+		return "unknown", "invalid_request"
+	}
+	s.snapshot.Store(&ipc.Identity{State: "auth_logout"})
+	s.cancel()
+	if s.client.Logout(ctx) != nil {
+		return "unknown", ""
+	}
+	st, err := s.client.StatusWithoutPeers(ctx)
+	if err != nil || st.BackendState != "NeedsLogin" {
+		return "unknown", ""
+	}
+	if s.server.Store.WriteState(bindingKey, nil) != nil {
+		return "unknown", ""
+	}
+	s.expected = ""
+	s.suffix = ""
+	return "confirmed", ""
+}
+func (s *Server) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.lock != nil {
+		defer s.lock.Close()
+	}
+	if s.server != nil {
+		return s.server.Close()
+	}
+	return nil
+}
+
+// OutboundNode returns the already started node and its confirmed binding.
+// Reading outbound state must never implicitly start a tsnet server.
+func (s *Server) OutboundNode() (*tsnet.Server, *local.Client, string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.Identity().Match {
+		return nil, nil, "", ""
+	}
+	return s.server, s.client, s.expected, s.suffix
+}
