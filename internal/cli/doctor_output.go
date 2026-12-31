@@ -54,7 +54,7 @@ func writeDoctor(ctx context.Context, out io.Writer, data []byte, interruption b
 		return reportedExit(ExitRuntime)
 	}
 	kind := st.Mode & unix.S_IFMT
-	if kind == unix.S_IFIFO || kind == unix.S_IFCHR && isDoctorTerminal(fd) {
+	if kind == unix.S_IFIFO || kind == unix.S_IFCHR && isTerminal(fd) {
 		// Open a separate file description. Setting O_NONBLOCK on a dup
 		// would also change the flags of the invoking shell.
 		private, err := platform.OpenPrivateOutputFD(fd)
@@ -109,7 +109,7 @@ func writeDoctor(ctx context.Context, out io.Writer, data []byte, interruption b
 	return nil
 }
 
-func isDoctorTerminal(fd int) bool {
+func isTerminal(fd int) bool {
 	_, err := unix.IoctlGetTermios(fd, platform.TerminalRequest)
 	return err == nil
 }

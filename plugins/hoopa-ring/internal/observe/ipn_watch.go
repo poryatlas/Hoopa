@@ -218,13 +218,16 @@ func (o *Observer) StatusProjection(now time.Time) ipc.StatusOverlay {
 }
 func (o *Observer) projectLocked(s ipc.Status, now time.Time) ipc.Status {
 	s.ObservationGeneration, s.EventSeq = o.generation, o.head
-	if o.status.BackendState != "unknown" {
+	enrolling := s.State == "needs_confirmation" || s.State == "auth_login"
+	if enrolling {
+		s.BackendState = s.State
+	} else if o.status.BackendState != "unknown" {
 		s.BackendState = o.status.BackendState
 	}
 	s.Connected, s.Control = o.status.Connected, age(o.status.Control, now, 30*time.Second)
 	s.Observation = age(o.status.Observation, now, 30*time.Second)
 	s.HomeDERP = o.status.HomeDERP
-	if o.status.KeyExpiry != nil || o.ready {
+	if !enrolling && (o.status.KeyExpiry != nil || o.ready) {
 		s.KeyExpiry = o.status.KeyExpiry
 	}
 	return compact(s)

@@ -305,3 +305,37 @@ func TestLoginDoesNotCacheURL(t *testing.T) {
 		t.Fatal("interactive URL lifetime")
 	}
 }
+
+func TestPendingConfirmationStatusAndLoginAdmission(t *testing.T) {
+	s, _ := fixture(t)
+	s.started = true
+	node := s.backend.(*fakeNode)
+	now := s.sample()
+	ms := uint64(now.UnixMilli())
+	expiry := ms + 60000
+	node.id = Identity{State: "needs_confirmation", TailnetID: "net-1", MagicDNSSuffix: "fixture.ts.net",
+		SelfStableID: "node-1", NodeKeyHash: strings.Repeat("a", 64), KeyExpiry: &expiry}
+	s.hooks.Status = func(time.Time) StatusOverlay {
+		return StatusOverlay{BackendState: "Running", KeyExpiryKnown: true}
+	}
+	s.transition = after(now, time.Minute)
+
+	st := s.status(now)
+	if st.State != "needs_confirmation" || st.BackendState != "needs_confirmation" || st.Match == nil || *st.Match || st.LoginRequired ||
+		st.TailnetID != node.id.TailnetID || st.MagicDNSSuffix != node.id.MagicDNSSuffix || st.SelfStableID != node.id.SelfStableID ||
+		st.NodeKeyHash != node.id.NodeKeyHash || st.KeyExpiry == nil || *st.KeyExpiry != expiry || st.Effective != (Capabilities{}) {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+	if _, code := s.validate(testPolicy(ms), now, ms); code != "needs_login" {
+		t.Fatalf("unconfirmed identity admitted to policy: %s", code)
+	}
+	a := attempt{"POST", "/v1/login", NewID(), NewID(), "", 0, 1, ms, ms}
+	body := marshal(Login{Identity: "fixture", Confirm: "net-1", Deadline: Deadline{60000, ms + 60000, ms}})
+	s.mu.Lock()
+	out := s.process(a, signed(s.boot, s.keys, a, body), body, nil, "", now)
+	s.mu.Unlock()
+	if out.status != 202 || !bytes.Contains(out.body, []byte(`"backend_state":"running"`)) || bytes.Contains(out.body, []byte("auth_url")) ||
+		out.sanitized != nil || out.exit || node.logins != 1 {
+		t.Fatalf("confirmation admission: status=%d, body=%s, calls=%d", out.status, out.body, node.logins)
+	}
+}

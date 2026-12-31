@@ -52,6 +52,14 @@ type PluginTransport interface {
 
 var _ PluginTransport = (*wire.Client)(nil)
 
+// LabClient lets the loopback lab delay completed RPCs while retaining
+// the production client's watch handshake and independent data channel.
+type LabClient interface {
+	PluginTransport
+	WatchClient
+	tunnelTransport
+}
+
 // serialControlClient orders control-UDS RPCs on a single *wire.Client so
 // concurrent callers (e.g., Relay session sampling, renewals, status reads,
 // and policy transitions) never deliver monotonic Ring-Seq or Ring-Resp-Seq
@@ -218,7 +226,7 @@ type Options struct {
 	OnBackgroundProbeTick          func(context.Context)
 	BackgroundProbeInterval        time.Duration
 	// LabTransport can delay authenticated replies in the isolated loopback lab.
-	LabTransport func(*wire.Client) PluginTransport
+	LabTransport func(LabClient) LabClient
 	// LabPlugin injects an in-process fake plugin transport for unit tests.
 	// Never populated by production daemon options, config, or HTTP.
 	LabPlugin func(ctx context.Context, instanceID string) (PluginTransport, func(), chan struct{}, error)
@@ -387,12 +395,9 @@ func NewManager(paths store.Paths, root *store.Root, opts Options) (*Manager, er
 		labRelayGuard := m.labURL != "" && sleepSupported
 		daemonSleepGuard := runtime.GOOS == "linux" && m.labURL == "" && sleepSupported
 		c, err := opts.Binary.launch(ctx, m.labURL != "", labRelayGuard, daemonSleepGuard)
-		if err == nil {
-			if m.labURL != "" && opts.LabTransport != nil {
-				c.PluginTransport = opts.LabTransport(c.PluginTransport.(*wire.Client))
-			} else if wc, ok := c.PluginTransport.(*wire.Client); ok {
-				c.PluginTransport = newSerialControlClient(wc)
-			}
+		if err == nil && m.labURL != "" && opts.LabTransport != nil {
+			// Hold replies outside the semaphore so Down can still preempt.
+			c.PluginTransport = opts.LabTransport(c.PluginTransport.(LabClient))
 		}
 		return c, err
 	}
@@ -1429,7 +1434,7 @@ func (b PluginBinary) launch(ctx context.Context, lab, labRelayGuard, daemonSlee
 	if err != nil {
 		return nil, err
 	}
-	c.PluginTransport = client
+	c.PluginTransport = newSerialControlClient(client)
 	return c, nil
 }
 

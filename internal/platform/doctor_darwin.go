@@ -105,6 +105,11 @@ func closeTrialSocket(fd int) {
 	_ = unix.SetsockoptLinger(fd, unix.SOL_SOCKET, unix.SO_LINGER, &unix.Linger{Onoff: 1, Linger: 0})
 }
 
+// FlushTerminalInput discards input queued before a confirmation prompt.
+func FlushTerminalInput(fd int) error {
+	return unix.IoctlSetPointerInt(fd, unix.TIOCFLUSH, unix.TCIFLUSH)
+}
+
 const (
 	TerminalRequest = unix.TIOCGETA
 	PipeAtomicWrite = 512

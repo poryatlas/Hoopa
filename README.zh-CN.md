@@ -256,6 +256,16 @@ hoopa deps check hoopa-ring --strict
   5. 周期性 IANA 时区/夏令时定时窗（`config/ring.yaml` 中的 `schedule.windows`）。
   双时钟休眠/唤醒保护会在主机休眠跨过截止时间或发生不可信时钟跳变时立即拒转发（`clock_untrusted`）；处于 `stopped` 时，普通代理请求绝不会触发静默冷唤醒。
 
+### Ring 首次登录
+
+守护进程运行且 Ring 未锁定时，如果工作区尚未绑定 Tailnet，也未配置 `node.tailnet_id`，可直接运行 `hoopa ring login` 入网。登录会按已启用的能力准备临时请求，没有已启用的能力时仅请求出站，有效期取 `2h` 和 `schedule.max_session` 中的较短值。若要指定能力和时长，可先运行 `hoopa ring up --mode outbound-only --for 1h`，收到 `needs_login` 后再运行 `hoopa ring login`。
+
+打开终端显示的一次性链接，在浏览器完成登录后，核对终端显示的 Tailnet StableID 和 MagicDNS 后缀，再确认绑定。等待确认时，Ring 处于 `needs_confirmation`，所有业务权限保持关闭，直到确认并成功提交原请求的策略。入网仍须在原来的五分钟内完成；若请求剩余时间更短，以较短者为准。输入 `y` 或 `yes` 确认。拒绝或按 Ctrl+C 会取消本次尝试，也可以运行 `hoopa ring login --cancel <operation-id>` 或 `hoopa ring down`。
+
+取消会停止本机的绑定流程。若浏览器已完成登录，下次运行 `hoopa ring login` 时可能仍会显示同一网络。若选错网络，请在等待确认时另开终端运行 `hoopa ring logout`，然后重新登录。
+
+没有 TTY 或使用 `--json` 时，登录命令会立即返回。在浏览器完成登录后，再次运行 `hoopa ring login` 或 `hoopa ring login --json` 查看候选网络，并运行 `hoopa ring login --confirm-tailnet <tailnet-id> --operation-id <operation-id>`，填入已核实的 StableID 和同一次响应中的 `operation_id`。常规状态只显示登录阶段和操作 ID。状态和日志均不记录一次性链接或认证密钥。入站 TCP Gate 仍需单独打开。
+
 ### 分层诊断、实时监控与隔离计量
 
 ```sh
@@ -263,7 +273,7 @@ hoopa route set daily --ring auto --ring-domain db.corp.internal
 hoopa apply --dry-run
 hoopa apply
 hoopa ring up --mode outbound-only --for 2h
-hoopa ring login --confirm-tailnet tn-example   # 仅首次入网遇到 needs_login 时执行
+hoopa ring login   # up 返回 needs_login 时执行
 hoopa ring status --require-ready --json
 hoopa ring peers --json
 hoopa ring ping build --method disco --samples 5 --json
@@ -305,7 +315,7 @@ Hoopa v1.0 正式退役 v0.3 的外部 `tailscaled` 编排（`config/tailscale.y
    ```
    对每一条检测到的旧宿主机共存路由显式提供 `--coexistence-route ROUTE=auto|off`，只要有任一路由转为 `auto` 即需显式提供 `--magic-dns-suffix <tailnet>.ts.net`（缺失时以退出码 3 返回 `ring_suffix_required`）。迁移绝不直接复制旧 `tailscaled.state`，v1.0 会在 `state/ring/node/` 中建立干净的新身份。
 4. **发布配置并完成首次入网**：
-   启动 v1.0 守护进程（`hoopa daemon run` 或 Linux 上的 `hoopa service start`），运行 `hoopa apply`，再显式执行 `hoopa ring up`（首次入网按提示运行 `hoopa ring login --confirm-tailnet <tailnet-id>`）。
+   启动 v1.0 守护进程（`hoopa daemon run` 或 Linux 上的 `hoopa service start`），运行 `hoopa apply`，再显式执行 `hoopa ring up`（若返回 `needs_login`，参见 [Ring 首次登录](#ring-首次登录)）。
 
 **已退役入口与只读历史兼容**：
 - `hoopa tailscale ...`、`hoopa gate ...` 及 `hoopa doctor --tailscale` 均 Fail-Closed 返回**退出码 `3`（`migration_required`）**并附带安全迁移提示。

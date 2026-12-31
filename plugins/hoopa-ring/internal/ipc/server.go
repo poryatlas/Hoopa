@@ -507,7 +507,11 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 			out.status = 202
 		case "POST /v1/login":
 			var v Login
-			if !decode(raw, &v) || !s.started || s.logout || s.effective != (Capabilities{}) || s.backend.Identity().State != "needs_login" {
+			if !decode(raw, &v) || !s.started || s.loggingIn || s.logout || s.effective != (Capabilities{}) {
+				break
+			}
+			state := s.backend.Identity().State
+			if state != "needs_login" && state != "needs_confirmation" {
 				break
 			}
 			end, valid := v.Deadline.bound(now, maxGrant)
@@ -515,12 +519,20 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 				code = "request_expired"
 				break
 			}
-			s.transition = s.transition.earlier(end)
-			s.cancel = cancel
+			if s.transition.mono.IsZero() {
+				s.transition = end
+			} else {
+				s.transition = s.transition.earlier(end)
+			}
+			loginCtx, cancelLogin := context.WithTimeout(ctx, s.transition.mono.Sub(now.Time))
+			defer cancelLogin()
+			s.loggingIn = true
+			s.cancel = cancelLogin
 			s.mu.Unlock()
-			op, errCode := s.backend.Login(ctx, v)
+			op, errCode := s.backend.Login(loginCtx, v)
 			s.mu.Lock()
-			if a.gen != s.gen || ctx.Err() != nil {
+			s.loggingIn = false
+			if a.gen != s.gen || loginCtx.Err() != nil {
 				errCode = "operation_timeout"
 			}
 			result, code = op, errCode

@@ -165,11 +165,13 @@ hoopa apply
 
 ```sh
 hoopa ring up --mode outbound-only --for 1h
-# On first enrollment, if needs_login (exit 6) is returned, confirm your Tailnet StableID:
-hoopa ring login --confirm-tailnet tn-example
+# If up returns needs_login (exit 6), complete the interactive sign-in:
+hoopa ring login
 hoopa ring status --require-ready --json
 hoopa ring peers --json
 ```
+
+Open the one-time URL from the terminal. After browser sign-in, verify and confirm the displayed Tailnet StableID and MagicDNS suffix to bind the workspace and apply the requested outbound policy. For direct login or login without a TTY, see [first-time Ring login](../README.md#first-time-ring-login).
 
 Test an authorized peer through `daily` (`ring: auto` or `hoopa select daily ring`) or `private-net` (`pinned`), then diagnose the end-to-end path with zero-payload L6 TCP verification (spacing repeat probes to the same peer by `>= 30s` per the active probe budget):
 
@@ -231,7 +233,7 @@ Follow all 4 steps in a maintenance window:
    ```
    Supply `--coexistence-route ROUTE=auto|off` for every detected legacy host-coexistence route and `--magic-dns-suffix <tailnet>.ts.net` whenever any route converts to `auto` (otherwise exit `3` `ring_suffix_required`). Any active or unverified legacy Serve exposure blocks migration with zero `--force` bypass.
 4. **Publish & enroll fresh Ring identity**:
-   Start the v1.0 daemon (`hoopa daemon run` or `hoopa service start` on Linux), run `hoopa apply --dry-run` and `hoopa apply`, then run `hoopa ring up` and `hoopa ring login --confirm-tailnet <tailnet-id>`. Historical `gate` events remain readable via `hoopa events list --scope-kind gate`.
+   Start the v1.0 daemon (`hoopa daemon run` or `hoopa service start` on Linux), run `hoopa apply --dry-run` and `hoopa apply`, then run `hoopa ring up`. If it returns `needs_login`, follow [first-time Ring login](../README.md#first-time-ring-login). Historical `gate` events remain readable via `hoopa events list --scope-kind gate`.
 
 If migration is interrupted or blocked, see [Recovery](RECOVERY.md#recover-an-interrupted-v03-migration).
 

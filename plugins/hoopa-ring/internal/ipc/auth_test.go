@@ -19,8 +19,12 @@ type fakeNode struct {
 func (n *fakeNode) Up(context.Context, Up) (Operation, string) {
 	return Operation{NewID(), n.id.State, ""}, ""
 }
-func (n *fakeNode) Login(context.Context, Login) (Operation, string) {
+func (n *fakeNode) Login(_ context.Context, v Login) (Operation, string) {
 	n.logins++
+	if n.id.State == "needs_confirmation" && v.AuthKey == "" && v.Confirm == n.id.TailnetID {
+		n.id.State, n.id.Match = "running", true
+		return Operation{ID: NewID(), State: "running"}, ""
+	}
 	return Operation{NewID(), "auth_login", "https://fixture.invalid/interactive"}, ""
 }
 func (n *fakeNode) Logout(context.Context, Logout) (string, string) { return "confirmed", "" }

@@ -26,7 +26,7 @@ Hoopa v1.0 **正式退役** v0.3 外部 `tailscaled` 编排（`config/tailscale.
 1. **在 v0.3 过渡版上封存并关闭旧暴露**：使用包含退役前 `hoopa gate close --all --seal-migration` 命令的 v0.3 过渡版执行 `hoopa gate close --all --seal-migration`，封存新 Gate 开放、移除 Hoopa 管理的 Serve 映射、独立核验 Serve 干净并写入一次性 `cleanup_receipt`；随后关闭旧自启并执行 `hoopa daemon stop --with-core`。
 2. **安装 v1.0 二进制**：保留旧二进制、私有配置与计量数据库备份。安装 v1.0 `hoopa`，运行 `hoopa deps install hoopa-ring` 安装伴生插件；若使用托管代理路由，核验官方 Mihomo `v1.19.36`（`hoopa deps check --scenario managed --strict`）。
 3. **离线预览并应用迁移**：在确认新旧守护进程均已停止后，先运行 `hoopa ring migrate --dry-run` 再运行 `hoopa ring migrate --apply`（对每个检测到的旧宿主机共存路由传入 `--coexistence-route ROUTE=auto|off`，凡转换到 `auto` 必须提供 `--magic-dns-suffix <tailnet>.ts.net`，缺失时以 `ring_suffix_required` 退出码 `3` 阻断）。v1.0 绝不直接复制旧 `tailscaled.state`，而是在 `state/ring/node/` 创建全新持久节点身份。
-4. **启动、发布并干净入网**：启动 v1.0 守护进程（`hoopa daemon run`，或 Linux 下 `hoopa service start`），执行 `hoopa apply`，再显式执行 `hoopa ring up` 并通过 `hoopa ring login --confirm-tailnet <tailnet-id>` 完成首次入网。
+4. **启动、发布并干净入网**：启动 v1.0 守护进程（`hoopa daemon run`，或 Linux 下 `hoopa service start`），执行 `hoopa apply`，再执行 `hoopa ring up` 请求 Ring 访问。若返回 `needs_login`，运行 `hoopa ring login`，在浏览器完成登录后确认 Tailnet。[Ring 首次登录](../README.zh-CN.md#ring-首次登录)
 
 ## 验证边界与正式发布前仍需验收
 

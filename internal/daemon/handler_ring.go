@@ -322,7 +322,8 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 		_, op := f["operation_id"]
 		_, key := f["auth_key"]
 		_, confirm := f["confirm_tailnet"]
-		if cancel != cmd.Cancel || cmd.Cancel != op || op && (cmd.Operation == "" || key || confirm) ||
+		if cancel != cmd.Cancel || cancel && (!op || key || confirm) ||
+			op && (cmd.Operation == "" || !cancel && (!confirm || key)) ||
 			key && (cmd.AuthKey == "" || len(cmd.AuthKey) > 16<<10 || strings.ContainsAny(cmd.AuthKey, "\r\n\x00")) ||
 			confirm && (cmd.ConfirmTailnet == "" || len(cmd.ConfirmTailnet) > 128) {
 			return cmd, empty, false
@@ -618,11 +619,14 @@ func (s *Server) dispatchRing(ctx context.Context, route string, cmd ringCommand
 		if cmd.Cancel {
 			result, err = s.ring.CancelLogin(ctx, cmd.ID, cmd.Operation)
 		} else {
-			result, err = s.ring.Login(ctx, cmd.ID, *cmd.Expected, cmd.AuthKey, cmd.ConfirmTailnet)
+			result, err = s.ring.Login(ctx, ring.LoginRequest{
+				ID: cmd.ID, Expected: *cmd.Expected, AuthKey: cmd.AuthKey,
+				ConfirmTailnet: cmd.ConfirmTailnet, OperationID: cmd.Operation,
+			})
 		}
 		if err == nil {
 			reply := ringSuccess(result)
-			if result.State == "pending" {
+			if result.State == "pending" || result.State == "needs_confirmation" {
 				reply.status = http.StatusAccepted
 			}
 			return reply
