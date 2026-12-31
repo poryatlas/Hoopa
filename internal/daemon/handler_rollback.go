@@ -6,10 +6,10 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/store"
-	"golang.org/x/sys/unix"
 )
 
 func (s *Server) handleApplyLast(w http.ResponseWriter, r *http.Request) {
@@ -136,6 +136,11 @@ func (s *Server) checkRollbackTarget(ctx context.Context, work *activation) (rol
 	if err != nil {
 		return target, lkgValidationError(err)
 	}
+	if compiler.HasRingProxy(target.bundle.YAML) {
+		if err := s.checkLegacyExposure(ctx); err != nil {
+			return target, err
+		}
+	}
 	if err := s.validateSnapshotPorts(target.bundle.Manifest); err != nil {
 		return target, err
 	}
@@ -227,13 +232,6 @@ func (s *Server) rollback(ctx context.Context) (applyResult, error) {
 			return zero, info
 		}
 	}
-	if err == nil {
-		release, fenceErr := s.fenceGateBeforeBind(ctx, nil, target.bundle.Manifest, 0, nil, false)
-		if fenceErr != nil {
-			return zero, fenceErr
-		}
-		defer release()
-	}
 	tx, err := s.beginRollback(ctx, work, lkgID, &target)
 	if err != nil {
 		return zero, err
@@ -259,7 +257,7 @@ func (s *Server) beginRollback(ctx context.Context, work *activation, lkgID stri
 	}
 	defer lock.Close()
 	if work.runtime != nil {
-		fd, err := core.OpenManagedPidfd(ctx, *work.runtime)
+		fd, err := core.OpenManagedProcess(ctx, *work.runtime)
 		switch {
 		case core.IsStaleProcess(err):
 			work.runtime, work.controllerConfirmed = nil, false
@@ -268,7 +266,7 @@ func (s *Server) beginRollback(ctx context.Context, work *activation, lkgID stri
 		case err != nil:
 			return zero, err
 		default:
-			unix.Close(fd)
+			fd.Close()
 		}
 	}
 	if err := ctx.Err(); err != nil {

@@ -461,3 +461,288 @@ func TestV2UnitDaemonProbeBudgetConcurrent(t *testing.T) {
 	}
 	v2ProbeWindow(t, s, id, 0, 0)
 }
+
+func TestProbeBudgetExplicitAndBackgroundIsolation(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+
+	b := NewRingProbeBudget(RingProbeBudgetOptions{Now: clock})
+
+	// 1. Disallowed eligibility / disabled active_probes yield ErrRingProbeDenied.
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStagePing, PeerID: "p1", ExplicitEligible: false,
+	}); !errors.Is(err, ErrRingProbeDenied) {
+		t.Fatalf("ineligible explicit got %v, want ErrRingProbeDenied", err)
+	}
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerBackground, Stage: RingProbeStagePing, PeerID: "p1", ExplicitEligible: true, ActiveProbesEnabled: false,
+	}); !errors.Is(err, ErrRingProbeDenied) {
+		t.Fatalf("background without active_probes got %v, want ErrRingProbeDenied", err)
+	}
+
+	// 2. Background is capped at 1 concurrent so 1 explicit slot is ALWAYS reserved.
+	bg1, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerBackground, Stage: RingProbeStagePing, PeerID: "p-bg1", ExplicitEligible: true, ActiveProbesEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var be *BudgetError
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerBackground, Stage: RingProbeStagePing, PeerID: "p-bg2", ExplicitEligible: true, ActiveProbesEnabled: true,
+	}); !errors.As(err, &be) || be.Code != "budget_exhausted" || be.RetryAfterMS == 0 {
+		t.Fatalf("second concurrent background probe should fail with BudgetError, got %v", err)
+	}
+
+	// Explicit probe on different peer succeeds immediately without waiting for bg1!
+	ex1, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStagePing, PeerID: "p-ex1", ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatalf("explicit slot starved by background: %v", err)
+	}
+	// A 2nd explicit probe preempts bg1 so background never starves explicit!
+	go func() {
+		<-bg1.Ctx.Done()
+		bg1.Release()
+	}()
+	ex2, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStagePing, PeerID: "p-ex2", ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatalf("second explicit probe did not preempt background: %v", err)
+	}
+	// Now 2 explicit probes hold both global slots -> 3rd explicit probe fails immediately with BudgetError!
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStagePing, PeerID: "p-ex3", ExplicitEligible: true,
+	}); !errors.As(err, &be) || be.Code != "budget_exhausted" {
+		t.Fatalf("3rd concurrent explicit probe should fail with budget_exhausted, got %v", err)
+	}
+	// Max 1 concurrent per peer.
+	ex2.Release()
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStageTCP, PeerID: "p-ex1", ExplicitEligible: true,
+	}); !errors.As(err, &be) || be.Code != "budget_exhausted" {
+		t.Fatalf("same-peer concurrent probe should fail with budget_exhausted, got %v", err)
+	}
+	ex1.Release()
+
+	// 3. Explicit per-peer 30s cooldown vs background per-peer 120s cooldown & 6/instance/60s cap.
+	advance(10 * time.Second)
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStagePing, PeerID: "p-ex1", ExplicitEligible: true,
+	}); !errors.As(err, &be) || be.RetryAfterMS < 19000 || be.RetryAfterMS > 20000 {
+		t.Fatalf("expected ~20s RetryAfterMS on explicit peer cooldown, got %v (%+v)", err, be)
+	}
+	advance(21 * time.Second)
+	eA2, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStagePing, PeerID: "p-ex1", ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatalf("explicit peer cooldown did not clear after 31s: %v", err)
+	}
+	eA2.Release()
+
+	// Background per-peer 120s cooldown on p-bg1 (only 31s elapsed -> ~89s remaining).
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerBackground, Stage: RingProbeStagePing, PeerID: "p-bg1", ExplicitEligible: true, ActiveProbesEnabled: true,
+	}); !errors.As(err, &be) || be.RetryAfterMS < 88000 || be.RetryAfterMS > 90000 {
+		t.Fatalf("background per-peer 120s cooldown failed: %v (%+v)", err, be)
+	}
+
+	// Background 6/instance/60s ceiling (p-bg1 already counted 31s ago -> 5 more allowed within 60s).
+	for i := range 5 {
+		l, err := b.Acquire(t.Context(), RingProbeRequest{
+			Trigger: RingProbeTriggerBackground, Stage: RingProbeStagePing, PeerID: fmt.Sprintf("p-burst-%d", i),
+			ExplicitEligible: true, ActiveProbesEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("bg burst %d failed: %v", i, err)
+		}
+		l.Release()
+	}
+	// 7th background probe within 60s MUST fail with BudgetError!
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerBackground, Stage: RingProbeStagePing, PeerID: "p-burst-over",
+		ExplicitEligible: true, ActiveProbesEnabled: true,
+	}); !errors.As(err, &be) || be.Code != "budget_exhausted" {
+		t.Fatalf("expected background 6/60s cap exhaustion, got %v", err)
+	}
+	// Exhausting background MUST NOT exhaust explicit!
+	exFresh, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStagePing, PeerID: "p-burst-over", ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatalf("background exhaustion affected explicit budget: %v", err)
+	}
+	exFresh.Release()
+
+	// 4. Standalone netcheck: explicit 1/60s vs background 1/300s independent counters.
+	advance(65 * time.Second)
+	nEx, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStageNetcheck, ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nEx.Release()
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStageNetcheck, ExplicitEligible: true,
+	}); !errors.As(err, &be) || be.RetryAfterMS < 59000 {
+		t.Fatalf("explicit standalone netcheck 60s limit failed: %v", err)
+	}
+	// Background standalone still available independently!
+	nBg, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerBackground, Stage: RingProbeStageNetcheck, ExplicitEligible: true, ActiveProbesEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("explicit netcheck blocked background netcheck: %v", err)
+	}
+	nBg.Release()
+	advance(61 * time.Second)
+	// Explicit netcheck refreshed after 60s, while background netcheck still needs ~239s!
+	nEx2, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStageNetcheck, ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatalf("explicit netcheck did not refresh after 61s: %v", err)
+	}
+	nEx2.Release()
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerBackground, Stage: RingProbeStageNetcheck, ExplicitEligible: true, ActiveProbesEnabled: true,
+	}); !errors.As(err, &be) || be.RetryAfterMS < 238000 {
+		t.Fatalf("background standalone netcheck 300s limit failed: %v (%+v)", err, be)
+	}
+}
+
+func TestProbeBudgetSharedDiagnosticRunIDAndPreemption(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+
+	var coreReserved int
+	b := NewRingProbeBudget(RingProbeBudgetOptions{
+		Now: clock,
+		ReserveCoreL6: func(context.Context) (func(), error) {
+			coreReserved++
+			return func() {}, nil
+		},
+	})
+
+	runID := b.IssueDiagnosticRunID()
+	if !ringDiagnosticRunIDRe.MatchString(runID) {
+		t.Fatalf("invalid issued diagnostic_run_id %q", runID)
+	}
+
+	// Paired L4 + L5 + L6 with same diagnostic_run_id share one 30s per-peer reservation!
+	l4, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStagePing, PeerID: "p1", DiagnosticRunID: runID, ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatalf("L4 acquire: %v", err)
+	}
+	l4.Release()
+
+	l5, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStageTCP, PeerID: "p1", DiagnosticRunID: runID, ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatalf("paired L5 acquire: %v", err)
+	}
+	l5.Release()
+
+	l6, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStageL6, PeerID: "p1", DiagnosticRunID: runID, ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatalf("paired L6 acquire: %v", err)
+	}
+	l6.Release()
+	if coreReserved != 1 {
+		t.Fatalf("expected L6 to reserve core budget once, got %d", coreReserved)
+	}
+
+	// Repeating L5 on the same diagnostic_run_id MUST fail with budget_exhausted!
+	var be *BudgetError
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStageTCP, PeerID: "p1", DiagnosticRunID: runID, ExplicitEligible: true,
+	}); !errors.As(err, &be) || be.Code != "budget_exhausted" {
+		t.Fatalf("duplicate L5 stage on same runID should fail, got %v", err)
+	}
+	// Using same runID for a different peer MUST fail!
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStageTCP, PeerID: "p2", DiagnosticRunID: runID, ExplicitEligible: true,
+	}); !errors.As(err, &be) || be.Code != "budget_exhausted" {
+		t.Fatalf("cross-peer reuse of runID should fail, got %v", err)
+	}
+
+	// CancelRun revokes a diagnostic_run_id so remaining unused stages fail!
+	advance(31 * time.Second)
+	runID2 := b.IssueDiagnosticRunID()
+	l4b, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStagePing, PeerID: "p1", DiagnosticRunID: runID2, ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.CancelRun(runID2)
+	select {
+	case <-l4b.Ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("CancelRun did not cancel active lease ctx")
+	}
+	l4b.Release()
+	if _, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStageTCP, PeerID: "p1", DiagnosticRunID: runID2, ExplicitEligible: true,
+	}); !errors.As(err, &be) || be.Code != "budget_exhausted" {
+		t.Fatalf("cancelled runID admitted L5: %v", err)
+	}
+
+	// Explicit probe preempts background probe holding the same peer!
+	advance(31 * time.Second)
+	bg, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerBackground, Stage: RingProbeStagePing, PeerID: "p-preempt",
+		ExplicitEligible: true, ActiveProbesEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		<-bg.Ctx.Done()
+		bg.Release()
+	}()
+	ex, err := b.Acquire(t.Context(), RingProbeRequest{
+		Trigger: RingProbeTriggerExplicit, Stage: RingProbeStagePing, PeerID: "p-preempt", ExplicitEligible: true,
+	})
+	if err != nil {
+		t.Fatalf("explicit probe failed to preempt background probe on same peer: %v", err)
+	}
+	ex.Release()
+}
+
+func TestProbeBudgetConcurrentRace(t *testing.T) {
+	b := NewRingProbeBudget(RingProbeBudgetOptions{})
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			trigger := RingProbeTriggerExplicit
+			if id%2 == 1 {
+				trigger = RingProbeTriggerBackground
+			}
+			lease, err := b.Acquire(t.Context(), RingProbeRequest{
+				Trigger: trigger, Stage: RingProbeStagePing, PeerID: fmt.Sprintf("peer-%d", id),
+				ExplicitEligible: true, ActiveProbesEnabled: true,
+			})
+			if err == nil {
+				time.Sleep(2 * time.Millisecond)
+				lease.Release()
+			}
+		}(i)
+	}
+	wg.Wait()
+}

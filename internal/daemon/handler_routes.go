@@ -347,11 +347,7 @@ func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	var ts map[string]any
-	if s.gate != nil {
-		ts = s.gate.StatusSummary(r.Context())
-	}
-	s.routeReadiness(r.Context(), view, consistent, ts)
+	s.routeReadiness(r.Context(), view, consistent, nil)
 	writeSuccess(w, map[string]any{"generation": view.state.Generation, "routes": view.routes})
 }
 
@@ -424,10 +420,6 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	for _, proxy := range config.Proxies {
 		types[proxy.Name] = proxy.Type
 	}
-	if userspace := view.bundle.Manifest.UserspaceSOCKSProxyName(); userspace != "" {
-		// The durable reject placeholder still represents a SOCKS5 node.
-		types[userspace] = "socks5"
-	}
 	keyword := strings.ToLower(query.Get("q"))
 	nodes := make([]nodeView, 0, len(group.All))
 	for i, candidate := range group.All {
@@ -436,7 +428,7 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		}
 		subscription, raw, _ := strings.Cut(candidate, "::")
 		nodeType := types[candidate]
-		if isTailscaleNode(candidate) {
+		if candidate == store.RingProxy {
 			subscription, raw = "", candidate
 		} else if childPool, isPool := strings.CutPrefix(candidate, "hoopa-pool::"); isPool {
 			subscription, raw, nodeType = "pool", childPool, "pool"

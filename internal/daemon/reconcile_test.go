@@ -500,14 +500,7 @@ func TestUnitDaemonRecoveryKeepsUnverifiedLiveIdentity(t *testing.T) {
 		env.Data.Routes[0].Status != "unavailable" || env.Data.Routes[0].Reason != "identity_unverified" {
 		t.Fatalf("live unverified route status overwritten: %+v", env.Data.Routes)
 	}
-	fd, err := platform.PidfdOpen(cmd.Process.Pid)
-	us1Must(t, err)
-	defer unix.Close(fd)
-	exited, err := platform.PidfdExited(fd)
-	us1Must(t, err)
-	if exited {
-		t.Fatal("unverified process was terminated")
-	}
+	assertDaemonProcessNotExited(t, cmd.Process.Pid)
 }
 
 func TestUnitDaemonApplyFreshnessLeavesStateUnchanged(t *testing.T) {
@@ -516,7 +509,7 @@ func TestUnitDaemonApplyFreshnessLeavesStateUnchanged(t *testing.T) {
 	us1Must(t, err)
 	defer config.Close()
 	cfg := store.DefaultConfig()
-	cfg.Core.Binary = "/bin/true"
+	cfg.Core.Binary = testTrueBinary(t)
 	us1Must(t, store.WriteConfig(config, cfg))
 	initialState, err := s.state.ReadFile(store.RuntimeStateFile)
 	us1Must(t, err)

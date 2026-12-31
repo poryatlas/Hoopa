@@ -408,7 +408,7 @@ func TestContractRegressionCanonicalSnapshot(t *testing.T) {
 }
 
 func TestContractRegressionCoreRuntimeDigests(t *testing.T) {
-	state, err := store.OpenRoot(filepath.Join(t.TempDir(), "state"), true)
+	state, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "state"), true)
 	opsMust(t, err)
 	defer state.Close()
 	for _, tc := range []struct {

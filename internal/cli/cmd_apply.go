@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,7 +32,7 @@ func (a App) applyCommand(inv Invocation, args []string) error {
 		}
 		result, err := compiler.DryRun(ctx, inv.Paths, listen, a.validateDryRun)
 		if err != nil {
-			return err
+			return applyError(err)
 		}
 		if inv.JSON {
 			return WriteSuccess(inv.Stdout, result)
@@ -44,23 +45,19 @@ func (a App) applyCommand(inv Invocation, args []string) error {
 	}
 	data, err := client.call(ctx, http.MethodPost, "/v1/apply", map[string]bool{"dry_run": false})
 	if err != nil {
-		return err
+		return applyError(err)
 	}
 	var result struct {
-		Readiness          map[string]store.RouteReadiness `json:"readiness"`
-		Action             string                          `json:"action"`
-		SnapshotID         string                          `json:"snapshot_id"`
-		Starts             int                             `json:"starts"`
-		Reloads            int                             `json:"reloads"`
-		GateReconcileError string                          `json:"gate_reconcile_error"`
+		Readiness  map[string]store.RouteReadiness `json:"readiness"`
+		Action     string                          `json:"action"`
+		SnapshotID string                          `json:"snapshot_id"`
+		Starts     int                             `json:"starts"`
+		Reloads    int                             `json:"reloads"`
 	}
 	if err := json.Unmarshal(data, &result); err != nil {
 		return err
 	}
 	message := fmt.Sprintf("%s %s (%d starts, %d reloads)", result.Action, result.SnapshotID, result.Starts, result.Reloads)
-	if result.GateReconcileError != "" {
-		message += "\nTailscale Gate reconciliation failed: " + result.GateReconcileError
-	}
 	if err := printControlResult(inv, data, message+readinessLines(result.Readiness)); err != nil {
 		return err
 	}
@@ -75,7 +72,10 @@ func printDryRun(w io.Writer, result compiler.DryRunResult) error {
 	fmt.Fprintf(&out, "Dry run %s (%d starts, %d reloads)\n", result.CandidateSnapshotID, result.Starts, result.Reloads)
 	fmt.Fprintf(&out, "Mihomo config SHA-256 %s\nRuntime input SHA-256 %s\n", result.MihomoConfigSHA256, result.RuntimeInputSHA256)
 	if result.PlannedExecMode == "restart" {
-		fmt.Fprintln(&out, "Mihomo restart required by native Tailscale outbound changes.")
+		fmt.Fprintln(&out, "Mihomo restart required by configuration changes.")
+	}
+	if result.RingReferenced {
+		fmt.Fprintln(&out, "Ring routes use a reject placeholder until live bridge publication.")
 	}
 	if result.EphemeralSecret {
 		fmt.Fprintln(&out, "Using an ephemeral controller secret for validation.")
@@ -102,5 +102,14 @@ func printDryRun(w io.Writer, result compiler.DryRunResult) error {
 		fmt.Fprintf(&out, "Changed %s (%s)\n", change.Name, strings.Join(change.Fields, ", "))
 	}
 	_, err := io.WriteString(w, out.String())
+	return err
+}
+
+func applyError(err error) error {
+	var config *store.RingConfigError
+	var info *store.ErrorInfo
+	if errors.As(err, &config) && config.Code == "ring_suffix_required" || errors.As(err, &info) && info.Details["reason"] == "ring_suffix_required" {
+		return &store.ErrorInfo{Code: "ring_suffix_required", ExitCode: ExitValidation, Message: err.Error()}
+	}
 	return err
 }

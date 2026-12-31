@@ -79,7 +79,7 @@ func dryRunStub(context.Context, *os.File, *os.File, *os.File) ([]byte, error) {
 
 func TestUnitApplyDryRunPathValidation(t *testing.T) {
 	t.Run("config_leaf", func(t *testing.T) {
-		f := newDryRunFixture(t, "/bin/true")
+		f := newDryRunFixture(t, testTrueBinary(t))
 		target := filepath.Join(t.TempDir(), "outside.yaml")
 		us3Write(t, target, "routes: []\n", 0o600)
 		dryRunMust(t, os.Symlink(target, filepath.Join(f.paths.ConfigDir, store.RoutesFile)))
@@ -89,7 +89,7 @@ func TestUnitApplyDryRunPathValidation(t *testing.T) {
 		}
 	})
 	t.Run("redirected_scratch_symlink", func(t *testing.T) {
-		f := newDryRunFixture(t, "/bin/true")
+		f := newDryRunFixture(t, testTrueBinary(t))
 		outside := t.TempDir()
 		dryRunMust(t, os.Symlink(outside, f.paths.TmpDir))
 		f.call(ExitValidation, "apply", "--dry-run")
@@ -115,7 +115,7 @@ func TestUnitApplyDryRunPathValidation(t *testing.T) {
 		}
 	})
 	t.Run("unsafe_TMPDIR", func(t *testing.T) {
-		f := newDryRunFixture(t, "/bin/true")
+		f := newDryRunFixture(t, testTrueBinary(t))
 		t.Setenv("TMPDIR", filepath.Join(f.paths.StateDir, "unsafe"))
 		unsafe := f.paths
 		unsafe.TmpDir = os.Getenv("TMPDIR")
@@ -134,7 +134,7 @@ func TestUnitApplyDryRunPathValidation(t *testing.T) {
 func TestUnitApplyRejectsUnsafeDaemonDiscovery(t *testing.T) {
 	for _, method := range []string{"discovery_symlink", "runtime_symlink", "discovery_permissions"} {
 		t.Run(method, func(t *testing.T) {
-			f := newDryRunFixture(t, "/bin/true")
+			f := newDryRunFixture(t, testTrueBinary(t))
 			f.app.validateDryRun = func(context.Context, *os.File, *os.File, *os.File) ([]byte, error) {
 				t.Error("unsafe discovery reached validation")
 				return nil, nil
@@ -168,7 +168,7 @@ func TestUnitApplyRejectsUnsafeDaemonDiscovery(t *testing.T) {
 }
 
 func TestUnitApplyDryRunDiffAndSharedLock(t *testing.T) {
-	f := newDryRunFixture(t, "/bin/true")
+	f := newDryRunFixture(t, testTrueBinary(t))
 	f.write("routes.yaml", `schema_version: v1
 routes:
   - {name: z-edit, type: rule-routed, listen_port: 20001, subscriptions: [fixture]}
@@ -265,7 +265,7 @@ routes:
 }
 
 func TestUnitApplyDryRunHTTPAndOfflineApply(t *testing.T) {
-	f := newDryRunFixture(t, "/bin/true")
+	f := newDryRunFixture(t, testTrueBinary(t))
 	f.call(ExitDaemonOffline, "apply", "--json")
 	f.call(ExitDaemonOffline, "rollback", "--json")
 	if _, err := os.Stat(f.paths.StateDir); !errors.Is(err, fs.ErrNotExist) {

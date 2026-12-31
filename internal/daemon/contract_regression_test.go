@@ -61,7 +61,7 @@ func newContractAPI(t *testing.T) *contractAPI {
 	us1Must(t, err)
 	t.Cleanup(func() { us1Must(t, config.Close()) })
 	f := &contractAPI{t: t, paths: paths, config: config, cfg: store.DefaultConfig(), ports: map[uint16]uint16{}}
-	f.cfg.Core.Binary = "/bin/true"
+	f.cfg.Core.Binary = testTrueBinary(t)
 	f.cfg.Probe.URL = "http://probe.invalid/generate_204"
 	f.main = contractRoute("main", 10808)
 	return f

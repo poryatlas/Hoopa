@@ -32,7 +32,6 @@ import (
 	"github.com/poryatlas/hoopa/internal/notify"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
-	"golang.org/x/sys/unix"
 )
 
 const us5V2IncidentType = "sub_refresh_failed"
@@ -1178,22 +1177,9 @@ func TestV2US5NotifyDeliveryDeepHistory(t *testing.T) {
 	us5V2AuditHome(t, f, nil)
 	us1Must(t, os.Chmod(f.paths.StateDir, 0500))
 	defer func() { us1Must(t, os.Chmod(f.paths.StateDir, 0700)) }()
-	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
-	us1Must(t, err)
-	defer unix.Close(fd)
-	const writes = unix.IN_MODIFY | unix.IN_ATTRIB | unix.IN_CLOSE_WRITE | unix.IN_CREATE | unix.IN_DELETE |
-		unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF
-	us1Must(t, filepath.WalkDir(f.home, func(path string, entry fs.DirEntry, err error) error {
-		if err == nil && entry.IsDir() {
-			_, err = unix.InotifyAddWatch(fd, path, writes)
-		}
-		return err
-	}))
+	assertNoMutations := watchHomeNoMutations(t, f.home)
 	assertOldest("offline_snapshot", "--offline")
-	var mutations [4096]byte
-	if n, err := unix.Read(fd, mutations[:]); !errors.Is(err, unix.EAGAIN) {
-		t.Fatalf("offline event lookup wrote under --home: inotify read %d bytes, error %v", n, err)
-	}
+	assertNoMutations("offline event lookup wrote under --home")
 	t.Logf("walked %d events over %d pages and found the oldest online and offline with zero filesystem mutations", count, pages)
 }
 

@@ -132,7 +132,7 @@ func TestV2ContractRegressionCLIAllFiveTrees(t *testing.T) {
 		opsMust(t, err)
 		t.Cleanup(func() { opsMust(t, config.Close()) })
 		cfg := store.DefaultConfig()
-		cfg.Core.Binary = "/bin/true"
+		cfg.Core.Binary = testTrueBinary(t)
 		opsMust(t, store.WriteConfig(config, cfg))
 		initializedAt := time.Now().UTC()
 		discovery, stop := crV2CLIStartDaemon(t, f.paths)
@@ -626,7 +626,7 @@ func TestV2ContractRegressionCLIPopulatedHealthStatus(t *testing.T) {
 	config, err := store.OpenRoot(f.paths.ConfigDir, true)
 	opsMust(t, err)
 	cfg := store.DefaultConfig()
-	cfg.Core.Binary = "/bin/true"
+	cfg.Core.Binary = testTrueBinary(t)
 	allowLoopback := true
 	cfg.Health = &store.HealthConfig{
 		Outage: &store.HealthOutageConfig{AllowLoopbackTargets: &allowLoopback, Targets: []string{first.URL, second.URL}},

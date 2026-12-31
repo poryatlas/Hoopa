@@ -12,6 +12,29 @@ import (
 	"time"
 )
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func testTrueBinary(t *testing.T) string {
+	t.Helper()
+	if path, err := exec.LookPath("true"); err == nil {
+		return path
+	}
+	for _, candidate := range []string{"/usr/bin/true", "/bin/true"} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	t.Fatal("resolve true binary: not found in PATH or standard locations")
+	return ""
+}
+
 func TestRunStartupLatencySC005(t *testing.T) {
 	thresholdEnforced := true
 	switch value := os.Getenv("HOOPA_ENFORCE_LATENCY"); value {
@@ -50,16 +73,17 @@ func TestRunStartupLatencySC005(t *testing.T) {
 		}
 		return elapsed
 	}
-	wrappedArgs := []string{"--home", home, "run", "domestic", "--", "/bin/true"}
+	trueBin := testTrueBinary(t)
+	wrappedArgs := []string{"--home", home, "run", "domestic", "--", trueBin}
 	for range 5 {
-		run("/bin/true")
+		run(trueBin)
 		run(binary, wrappedArgs...)
 	}
 
 	const samples = 100
 	var baseline, hoopa, paired [samples]time.Duration
 	for i := range samples {
-		baseline[i] = run("/bin/true")
+		baseline[i] = run(trueBin)
 		hoopa[i] = run(binary, wrappedArgs...)
 		paired[i] = hoopa[i] - baseline[i]
 	}
@@ -100,9 +124,10 @@ func TestV3StartupProfiles(t *testing.T) {
 		t.Fatalf("setup: %v %s", err, out)
 	}
 	v3WriteCustomProfiles(t, filepath.Join(home, "config"))
+	trueBin := testTrueBinary(t)
 	for _, target := range []string{"generic", "node", "custom-env", "custom-node", "resolve"} {
 		t.Run(target, func(t *testing.T) {
-			args := []string{"--home", home, "run", "local", "--target", target, "--", "/bin/true"}
+			args := []string{"--home", home, "run", "local", "--target", target, "--", trueBin}
 			if target == "resolve" {
 				args = []string{"--home", home, "env", "resolve", "local"}
 			}
@@ -117,7 +142,7 @@ func TestV3StartupProfiles(t *testing.T) {
 			const samples = 100
 			paired := make([]time.Duration, 0, samples)
 			for i := -5; i < samples; i++ {
-				baseline := elapsed("/bin/true")
+				baseline := elapsed(trueBin)
 				d := elapsed(binary, args...) - baseline
 				if i >= 0 {
 					paired = append(paired, d)

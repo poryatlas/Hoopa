@@ -22,7 +22,8 @@ import (
 )
 
 const (
-	routeUsage        = "hoopa route <add|update|remove|list|show|default> [args...]"
+	routeUsage        = "hoopa route <add|set|update|remove|list|show|default> [args...]"
+	routeSetUsage     = "hoopa route set <name> --ring auto|off [--ring-domain NAME]... [--clear-ring-domains]"
 	routeAddUsage     = "hoopa route add <name> --type <external|rule-routed|pinned> [flags]"
 	routeDefaultUsage = "hoopa route default [set <name> | clear | show]"
 )
@@ -56,7 +57,7 @@ func routeCommand(inv Invocation, args []string) error {
 		if len(args) != 1 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 			return commandUsage("a single route name is required", "hoopa route "+op+" <name>")
 		}
-	case "add", "update":
+	case "add", "update", "set":
 		if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 			return commandUsage("a route name is required", "hoopa route "+op+" <name> [flags]")
 		}
@@ -84,9 +85,6 @@ func routeCommand(inv Invocation, args []string) error {
 		return showRoute(inv, lock, file.Routes[index])
 	case "remove":
 		file.Routes = slices.Delete(file.Routes, index, index+1)
-		if err := validateTailscaleRouteEdit(inv, lock, cfg, file.Routes); err != nil {
-			return err
-		}
 		clearedDefault := cfg.DefaultRoute == name
 		retireLock, err := inv.Paths.LockSubRetireContext(context.Background(), true)
 		if err != nil {
@@ -164,18 +162,6 @@ func routeIndex(routes []route.Route, name string) int {
 	return slices.IndexFunc(routes, func(declared route.Route) bool { return declared.Name == name })
 }
 
-func validateTailscaleRouteEdit(inv Invocation, lock *store.ConfigLock, cfg store.Config, routes []route.Route) error {
-	tsCfg, configured, err := store.LoadTailscaleConfig(lock.Root())
-	if err != nil || !configured {
-		return err
-	}
-	pools, err := route.LoadPools(lock)
-	if err != nil {
-		return err
-	}
-	return validateTailscaleConfigCrossRefs(inv.Paths, lock.Root(), cfg, routes, pools.Pools, tsCfg)
-}
-
 func openDiskRuntime(paths store.Paths) (route.DiskRuntime, error) {
 	root, err := store.OpenRoot(paths.StateDir, false)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -194,7 +180,14 @@ func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file ro
 	} else {
 		candidate = file.Routes[index]
 	}
-	if err := parseRouteEdit(&candidate, op, args); err != nil {
+	changed := true
+	if op == "set" {
+		if err := parseRingRoute(&candidate, args); err != nil {
+			return err
+		}
+		old := file.Routes[index]
+		changed = old.Ring != candidate.Ring || !slices.Equal(old.RingDomains, candidate.RingDomains)
+	} else if err := parseRouteEdit(&candidate, op, args); err != nil {
 		return err
 	}
 	if add {
@@ -211,11 +204,7 @@ func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file ro
 	if err != nil {
 		return err
 	}
-	tsCfg, configured, err := store.LoadTailscaleConfig(lock.Root())
-	if err != nil {
-		return err
-	}
-	if err := route.ValidateRoutesWithTailscale(file.Routes, cfg, listen, subscriptions, tsCfg); err != nil {
+	if err := route.ValidateRoutes(file.Routes, cfg, listen, subscriptions); err != nil {
 		return err
 	}
 	poolsFile, err := route.LoadPools(lock)
@@ -227,17 +216,12 @@ func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file ro
 			return fmt.Errorf("%w: route name %q collides with pool %q", store.ErrValidation, name, name)
 		}
 	}
-	if candidate.DefaultTarget != "" && candidate.DefaultTarget != "DIRECT" && candidate.DefaultTarget != "REJECT" && candidate.DefaultTarget != "PROXY" {
+	if candidate.DefaultTarget != "" && candidate.DefaultTarget != store.RingTarget && candidate.DefaultTarget != "DIRECT" && candidate.DefaultTarget != "REJECT" && candidate.DefaultTarget != "PROXY" {
 		if !slices.ContainsFunc(poolsFile.Pools, func(p route.Pool) bool { return p.Name == candidate.DefaultTarget }) {
 			if slices.ContainsFunc(file.Routes, func(r route.Route) bool { return r.Name == candidate.DefaultTarget }) {
 				return fmt.Errorf("%w: route %q default_target cannot target route %q; declare an internal pool instead", store.ErrValidation, name, candidate.DefaultTarget)
 			}
 			return fmt.Errorf("%w: route %q default_target references undeclared pool %q", store.ErrValidation, name, candidate.DefaultTarget)
-		}
-	}
-	if configured {
-		if err := validateTailscaleConfigCrossRefs(inv.Paths, lock.Root(), cfg, file.Routes, poolsFile.Pools, tsCfg); err != nil {
-			return err
 		}
 	}
 	disk, err := openDiskRuntime(inv.Paths)
@@ -255,13 +239,22 @@ func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file ro
 			return err
 		}
 	}
-	if err := saveRoutes(lock.Root(), file); err != nil {
-		return err
+	if changed {
+		if err := saveRoutes(lock.Root(), file); err != nil {
+			return err
+		}
 	}
 	if err := lock.Close(); err != nil {
 		return err
 	}
 	if inv.JSON {
+		if op == "set" || add && candidate.IsRingPinned() {
+			mode := candidate.Ring
+			if add {
+				mode = candidate.Target
+			}
+			return WriteSuccess(inv.Stdout, map[string]any{"route": name, "ring": mode, "changed": changed})
+		}
 		return WriteSuccess(inv.Stdout, map[string]any{"route": candidate})
 	}
 	verb := "Updated"
@@ -274,6 +267,9 @@ func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file ro
 
 func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 	flags := commandFlags("route " + op)
+	if op == "add" {
+		flags.StringVar(&candidate.Target, "target", "", "exclusive pinned target")
+	}
 	typ := flags.String("type", string(candidate.Type), "route type")
 	port := flags.String("port", strconv.Itoa(int(candidate.ListenPort)), "managed listen port")
 	flags.StringVar(&candidate.ProxyURL, "url", candidate.ProxyURL, "external proxy URL")
@@ -288,7 +284,7 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 	strategyLazy := flags.String("strategy-lazy", "", "lazy probing (true|false)")
 	ruleModeFlag := flags.String("rule-mode", candidate.RuleMode, "custom, hybrid, subscription, or rules (rule-routed only)")
 	ruleSourceFlag := flags.String("rule-source", candidate.RuleSource, "subscription providing inline rules")
-	defaultTargetFlag := flags.String("default-target", candidate.DefaultTarget, "default target for rule_mode rules (DIRECT|REJECT|PROXY|<pool>)")
+	defaultTargetFlag := flags.String("default-target", candidate.DefaultTarget, "default target for rule_mode rules (DIRECT|REJECT|PROXY|ring|<pool>)")
 	var clearStrategyOpts, clearRuleSource, clearDefaultTarget, clearTiers bool
 	if op == "update" {
 		flags.BoolVar(&clearStrategyOpts, "clear-strategy-options", false, "clear strategy_options")
@@ -310,7 +306,6 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 		wipe  bool
 	}{
 		{flag: "sub", clear: "clear-subs", dest: &candidate.Subscriptions},
-		{flag: "tailscale", clear: "clear-tailscale", dest: &candidate.Tailscale},
 		{flag: "include", clear: "clear-include", dest: &candidate.Filter.Include},
 		{flag: "exclude", clear: "clear-exclude", dest: &candidate.Filter.Exclude},
 		{flag: "node", clear: "clear-nodes", dest: &candidate.Filter.Nodes},
@@ -330,6 +325,9 @@ func parseRouteEdit(candidate *route.Route, op string, args []string) error {
 	synopsis := "hoopa route " + op + " <name> [flags]"
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return commandUsage("invalid route flags or arguments", synopsis)
+	}
+	if flagPresent(flags, "target") && (candidate.Target != store.RingTarget || *typ != "pinned" || !flagPresent(flags, "port") || duplicateRingFlags(args, "type", "target", "port", "bind", "desc")) {
+		return commandUsage("expected a pinned Ring target with a port", routeAddUsage)
 	}
 	if op == "add" && *typ == "" {
 		return commandUsage("--type is required", routeAddUsage)
@@ -814,4 +812,25 @@ func routeDefault(inv Invocation, args []string) error {
 		_, err = fmt.Fprintln(inv.Stdout, cfg.DefaultRoute)
 	}
 	return err
+}
+
+func parseRingRoute(r *route.Route, args []string) error {
+	flags := commandFlags("route set")
+	mode := flags.String("ring", "", "auto or off")
+	clear := flags.Bool("clear-ring-domains", false, "remove exact names")
+	var domains []string
+	flags.Func("ring-domain", "exact name", func(d string) error { domains = append(domains, d); return nil })
+	if flags.Parse(args) != nil || flags.NArg() != 0 || duplicateRingFlags(args, "ring", "clear-ring-domains") || (*mode != "auto" && *mode != "off") || len(domains) > 0 && (*clear || *mode == "off") {
+		return commandUsage("invalid Ring route options", routeSetUsage)
+	}
+	r.Ring = *mode
+	if *mode == "off" || *clear || domains != nil {
+		r.RingDomains = domains
+	}
+	normalized, err := r.NormalizedRingDomains()
+	if err != nil {
+		return err
+	}
+	r.RingDomains = normalized
+	return r.Validate()
 }

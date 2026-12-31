@@ -1,0 +1,696 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/poryatlas/hoopa/internal/daemon"
+	"github.com/poryatlas/hoopa/internal/ring/wire"
+	"github.com/poryatlas/hoopa/internal/store"
+)
+
+func ringSynopsis(op string) string {
+	switch op {
+	case "migrate":
+		return ringMigrateUsage
+	case "up":
+		return "hoopa ring up [--mode stopped|outbound-only|inbound-only|relay-only|bidirectional | --outbound=BOOL --inbound=BOOL --relay=BOOL] [--for DUR]"
+	case "mode":
+		return "hoopa ring mode stopped|outbound-only|inbound-only|relay-only|bidirectional [--for DUR]"
+	case "outbound", "inbound":
+		return "hoopa ring " + op + " enable [--for DUR] | disable"
+	case "relay":
+		return "hoopa ring relay enable [--for DUR] | disable | on [--for DUR] | off | status"
+	case "open":
+		return "hoopa ring open (NAME | --preset NAME | --name NAME) [--target ADDR:PORT --port PORT] [--ttl DUR | --for DUR] [--allow-peer ID]... [--allow-tag TAG]..."
+	case "list":
+		return "hoopa ring list"
+	case "extend":
+		return "hoopa ring extend (NAME | --lease-id ID) (--ttl DUR | --for DUR) [--lease-id ID] [--revision REV]"
+	case "close":
+		return "hoopa ring close (NAME [--lease-id ID] [--revision REV] | --lease-id ID [--revision REV] | --all)"
+	case "audit":
+		return "hoopa ring audit"
+	case "status":
+		return "hoopa ring status [--offline] [--require-ready]"
+	case "watch":
+		return "hoopa ring watch [--peer PEER] [--since CURSOR]"
+	case "peers":
+		return "hoopa ring peers"
+	case "ping":
+		return "hoopa ring ping PEER [--method disco|tsmp] [--samples N | --count N]"
+	case "netcheck":
+		return "hoopa ring netcheck [--standalone | --active] [--timeout DUR]"
+	case "doctor":
+		return "hoopa ring doctor [--offline | --peer PEER [--port PORT [--route ROUTE]]]"
+	case "history":
+		return "hoopa ring history [--peer PEER] [--since DUR|RFC3339] [--limit N]"
+	case "logs":
+		return "hoopa ring logs [--lines N]"
+	case "login":
+		return "hoopa ring login [--auth-key-stdin] [--confirm-tailnet ID] | --cancel OPERATION"
+	case "down", "logout", "lockdown", "unlock":
+		return "hoopa ring " + op
+	}
+	return "hoopa ring <up|down|mode|outbound|inbound|relay|lockdown|unlock|open|list|extend|close|audit|status|watch|peers|ping|netcheck|doctor|history|logs|login|logout|migrate> [flags]"
+}
+
+func duplicateRingFlags(args []string, names ...string) bool {
+	seen := map[string]bool{}
+	for _, arg := range args {
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if len(names) != 0 && !slices.Contains(names, name) {
+			continue
+		}
+		if seen[name] {
+			return true
+		}
+		seen[name] = true
+	}
+	return false
+}
+
+func (a App) reportRing(err error) int {
+	info := describeError(err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		info.Code = "request_timeout"
+	}
+	info.Message = store.Redact(info.Message)
+	if info.Details == nil {
+		info.Details = map[string]any{}
+	}
+	if writeJSON(a.Stdout, envelope{SchemaVersion: "v2", Error: &info}) != nil {
+		return ExitRuntime
+	}
+	return info.ExitCode
+}
+
+func (a App) ringCommand(inv Invocation, args []string) error {
+	if len(args) == 0 {
+		return commandUsage("a Ring operation is required", ringSynopsis(""))
+	}
+	op, args := args[0], args[1:]
+	flags := commandFlags("ring " + op)
+	invalid := commandUsage("invalid Ring command or arguments", ringSynopsis(op))
+	var offline, ready, stdin bool
+	var mode, duration, confirm, cancelID string
+	bits := map[string]string{}
+	body := map[string]any{}
+	var enable bool
+	switch op {
+	case "migrate":
+		return a.ringMigrate(inv, args)
+	case "open", "list", "extend", "close", "audit":
+		return a.ringGateCommand(inv, op, args)
+	case "watch", "peers", "ping", "netcheck", "doctor", "history", "logs":
+		return a.ringDiagCommand(inv, op, args)
+	case "up":
+		flags.StringVar(&mode, "mode", "", "capability shortcut")
+		flags.StringVar(&duration, "for", "", "session duration")
+		for _, name := range []string{"outbound", "inbound", "relay"} {
+			flags.Func(name, "true or false", func(value string) error {
+				if value != "true" && value != "false" {
+					return invalid
+				}
+				bits[name] = value
+				return nil
+			})
+		}
+	case "mode":
+		if len(args) == 0 {
+			return invalid
+		}
+		mode, args = args[0], args[1:]
+		flags.StringVar(&duration, "for", "", "session duration")
+	case "outbound", "inbound", "relay":
+		if len(args) == 0 {
+			return invalid
+		}
+		action := args[0]
+		args = args[1:]
+		switch {
+		case action == "enable" || action == "disable":
+			enable = action == "enable"
+			body["capability"], body["enabled"] = op, enable
+			op = "capabilities"
+		case op == "relay" && (action == "on" || action == "off"):
+			enable = action == "on"
+			op += "/" + action
+		case op == "relay" && action == "status":
+			op = "relay/status"
+		default:
+			return invalid
+		}
+		if enable {
+			flags.StringVar(&duration, "for", "", "capability duration")
+		}
+	case "status":
+		flags.BoolVar(&offline, "offline", false, "local intent only")
+		flags.BoolVar(&ready, "require-ready", false, "require confirmed readiness")
+	case "login":
+		flags.BoolVar(&stdin, "auth-key-stdin", false, "read one key")
+		flags.StringVar(&confirm, "confirm-tailnet", "", "confirm stable ID")
+		flags.StringVar(&cancelID, "cancel", "", "cancel a pending operation")
+	case "down", "logout", "lockdown", "unlock":
+	default:
+		return invalid
+	}
+	if duplicateRingFlags(args) || flags.Parse(args) != nil || flags.NArg() != 0 {
+		return invalid
+	}
+	zero := mode == "stopped"
+	if op == "mode" || flagPresent(flags, "mode") {
+		if !slices.Contains([]string{"stopped", "outbound-only", "inbound-only", "relay-only", "bidirectional"}, mode) || len(bits) > 0 {
+			return invalid
+		}
+		body["mode"] = mode
+	}
+	if len(bits) > 0 {
+		if len(bits) != 3 {
+			return invalid
+		}
+		v := wire.Capabilities{Outbound: bits["outbound"] == "true", Inbound: bits["inbound"] == "true", Relay: bits["relay"] == "true"}
+		body["capabilities"] = v
+		zero = v == (wire.Capabilities{})
+	}
+	if flagPresent(flags, "for") {
+		d, err := time.ParseDuration(duration)
+		if zero || err != nil || d < time.Minute || d > 12*time.Hour || d%time.Second != 0 {
+			return invalid
+		}
+		body["for"] = duration
+	}
+	if flagPresent(flags, "confirm-tailnet") {
+		if confirm == "" || len(confirm) > 128 || strings.HasPrefix(confirm, "-") {
+			return invalid
+		}
+		body["confirm_tailnet"] = confirm
+	}
+	if flagPresent(flags, "cancel") {
+		if stdin || confirm != "" || cancelID == "" || strings.HasPrefix(cancelID, "-") {
+			return invalid
+		}
+		body["cancel"], body["operation_id"] = true, cancelID
+	}
+	if stdin {
+		if inv.Stdin == nil {
+			return invalid
+		}
+		raw, err := io.ReadAll(io.LimitReader(inv.Stdin, (16<<10)+3))
+		defer clear(raw)
+		key := bytes.TrimSuffix(bytes.TrimSuffix(raw, []byte("\n")), []byte("\r"))
+		if err != nil || len(key) == 0 || len(key) > 16<<10 || bytes.ContainsAny(key, "\r\n\x00") || !utf8.Valid(key) {
+			return invalid
+		}
+		body["auth_key"] = string(key)
+	}
+	ctx, cancel := inv.v2CommandContext(30 * time.Second)
+	defer cancel()
+	var data json.RawMessage
+	var err error
+	if offline {
+		local, e := daemon.OfflineRingStatus(ctx, inv.Paths)
+		if e != nil {
+			return e
+		}
+		data, err = json.Marshal(local)
+	} else {
+		client, e := a.openControlClientV2(inv.Paths)
+		if e != nil {
+			return e
+		}
+		if op == "status" || op == "relay/status" {
+			data, err = client.callRing(ctx, op, nil)
+		} else {
+			var request [16]byte
+			rand.Read(request[:])
+			body["request_id"] = hex.EncodeToString(request[:])
+			if (op == "up" || op == "mode") && !zero || enable || op == "unlock" || op == "login" && cancelID == "" {
+				status, e := client.callRing(ctx, "status", nil)
+				if e != nil {
+					return e
+				}
+				var snapshot struct {
+					Generation *uint64 `json:"auth_generation"`
+				}
+				if json.Unmarshal(status, &snapshot) != nil || snapshot.Generation == nil {
+					return errors.New("missing Ring authorization generation")
+				}
+				body["expected_auth_generation"] = *snapshot.Generation
+			}
+			data, err = client.callRing(ctx, op, body)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if ready {
+		if err := requireRingReady(data); err != nil {
+			return err
+		}
+	}
+	if inv.JSON {
+		return writeJSON(inv.Stdout, envelope{SchemaVersion: "v2", OK: true, Data: data})
+	}
+	if op == "status" {
+		return renderRingStatusHuman(inv.Stdout, data)
+	}
+	var out bytes.Buffer
+	if err := json.Indent(&out, data, "", "  "); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(inv.Stdout, out.String())
+	return err
+}
+
+func requireRingReady(data json.RawMessage) error {
+	var s struct {
+		Phase      string
+		StopReason string `json:"stop_reason"`
+		Lockdown   *bool
+		Desired    wire.Capabilities
+		Effective  *wire.Capabilities
+		Plugin     struct {
+			Match *bool `json:"identity_match"`
+		}
+		Bridge struct {
+			State    string
+			Verified *bool
+		}
+	}
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	code := "capability_disabled"
+	switch {
+	case s.Lockdown != nil && *s.Lockdown:
+		code = "lockdown"
+	case s.StopReason == "clock_untrusted":
+		code = "clock_untrusted"
+	case s.Phase == "needs_login" || s.Phase == "auth_login":
+		code = "needs_login"
+	case s.Effective == nil:
+		code = "netstack_unavailable"
+	case s.Phase == "ready" && s.Lockdown != nil && s.Desired != (wire.Capabilities{}) && *s.Effective == s.Desired && s.Plugin.Match != nil && *s.Plugin.Match:
+		if !s.Desired.Outbound || s.Bridge.State == "ready" && s.Bridge.Verified != nil && *s.Bridge.Verified {
+			return nil
+		}
+		code = "route_unavailable"
+	}
+	return &store.ErrorInfo{Code: code, ExitCode: ExitRouteUnavailable, Message: "Ring is not ready (" + code + ")"}
+}
+
+func validCLIRingDuration(raw string) bool {
+	if raw == "" || strings.HasPrefix(raw, "-") {
+		return false
+	}
+	d, err := time.ParseDuration(raw)
+	return err == nil && d >= time.Minute && d <= 12*time.Hour && d%time.Second == 0
+}
+
+func newRingRequestID() string {
+	var request [16]byte
+	rand.Read(request[:])
+	return hex.EncodeToString(request[:])
+}
+
+func ringCurrentGeneration(ctx context.Context, client *controlClient) (uint64, error) {
+	status, err := client.callRing(ctx, "status", nil)
+	if err != nil {
+		return 0, err
+	}
+	var snapshot struct {
+		Generation *uint64 `json:"auth_generation"`
+	}
+	if json.Unmarshal(status, &snapshot) != nil || snapshot.Generation == nil {
+		return 0, errors.New("missing Ring authorization generation")
+	}
+	return *snapshot.Generation, nil
+}
+
+type ringLeaseEntry struct {
+	Name          string `json:"name"`
+	LeaseID       string `json:"lease_id"`
+	LeaseRevision uint64 `json:"lease_revision"`
+}
+
+func lookupRingLease(ctx context.Context, client *controlClient, name, leaseID string) (ringLeaseEntry, error) {
+	raw, err := client.callRing(ctx, "inbound/list", nil)
+	if err != nil {
+		return ringLeaseEntry{}, err
+	}
+	var list struct {
+		Leases []ringLeaseEntry `json:"leases"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return ringLeaseEntry{}, errors.New("invalid Ring inbound list response")
+	}
+	for _, l := range list.Leases {
+		if leaseID != "" {
+			if l.LeaseID == leaseID && (name == "" || l.Name == name) {
+				return l, nil
+			}
+			continue
+		}
+		if name != "" && l.Name == name {
+			return l, nil
+		}
+	}
+	return ringLeaseEntry{}, &store.ErrorInfo{Code: "lease_not_found", ExitCode: ExitValidation, Message: "Gate lease not found"}
+}
+
+func parsePositiveUint64Flag(raw string) (uint64, bool) {
+	if raw == "" || strings.HasPrefix(raw, "-") || strings.HasPrefix(raw, "+") {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(raw, 10, 64)
+	return n, err == nil && n > 0 && strconv.FormatUint(n, 10) == raw
+}
+
+func parsePortFlag(raw string) (uint16, bool) {
+	if raw == "" || strings.HasPrefix(raw, "-") || strings.HasPrefix(raw, "+") {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(raw, 10, 16)
+	return uint16(n), err == nil && n >= 1 && n <= 65535 && strconv.FormatUint(n, 10) == raw
+}
+
+func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
+	invalid := commandUsage("invalid Ring "+op+" arguments", ringSynopsis(op))
+	ctx, cancel := inv.v2CommandContext(30 * time.Second)
+	defer cancel()
+
+	var data json.RawMessage
+	var err error
+	switch op {
+	case "list", "audit":
+		if len(args) != 0 {
+			return invalid
+		}
+		client, e := a.openControlClientV2(inv.Paths)
+		if e != nil {
+			return e
+		}
+		endpoint := "audit"
+		if op == "list" {
+			endpoint = "inbound/list"
+		}
+		data, err = client.callRing(ctx, endpoint, nil)
+
+	case "open":
+		var posName string
+		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+			posName, args = args[0], args[1:]
+		}
+		flags := commandFlags("ring open")
+		var preset, nameFlag, target, portStr, listenPortStr, ttlStr, forStr string
+		var allowPeers, allowTags []string
+		flags.StringVar(&preset, "preset", "", "configured preset name")
+		flags.StringVar(&nameFlag, "name", "", "ad hoc gate name")
+		flags.StringVar(&target, "target", "", "loopback target address")
+		flags.StringVar(&portStr, "port", "", "Tailnet listen port")
+		flags.StringVar(&listenPortStr, "listen-port", "", "Tailnet listen port")
+		flags.StringVar(&ttlStr, "ttl", "", "lease duration")
+		flags.StringVar(&forStr, "for", "", "lease duration")
+		flags.Func("allow-peer", "authorized peer stable ID", func(value string) error {
+			if value == "" {
+				return invalid
+			}
+			allowPeers = append(allowPeers, value)
+			return nil
+		})
+		flags.Func("allow-tag", "authorized Tailnet tag", func(value string) error {
+			if value == "" {
+				return invalid
+			}
+			allowTags = append(allowTags, value)
+			return nil
+		})
+		if duplicateRingFlags(args, "preset", "name", "target", "port", "listen-port", "ttl", "for") || flags.Parse(args) != nil {
+			return invalid
+		}
+		if flags.NArg() > 1 || (flags.NArg() == 1 && posName != "") {
+			return invalid
+		}
+		if flags.NArg() == 1 {
+			posName = flags.Arg(0)
+		}
+		hasPreset := flagPresent(flags, "preset")
+		hasNameFlag := flagPresent(flags, "name")
+		nameSources := 0
+		if posName != "" {
+			nameSources++
+		}
+		if hasPreset {
+			nameSources++
+		}
+		if hasNameFlag {
+			nameSources++
+		}
+		if nameSources != 1 {
+			return invalid
+		}
+		gateName := posName
+		if hasPreset {
+			gateName = preset
+		} else if hasNameFlag {
+			gateName = nameFlag
+		}
+		if gateName == "" || strings.HasPrefix(gateName, "-") {
+			return invalid
+		}
+		hasTarget := flagPresent(flags, "target")
+		hasPort := flagPresent(flags, "port")
+		hasListenPort := flagPresent(flags, "listen-port")
+		if hasPort && hasListenPort {
+			return invalid
+		}
+		if hasPreset && (hasTarget || hasPort || hasListenPort) {
+			return invalid
+		}
+		if hasTarget != (hasPort || hasListenPort) {
+			return invalid
+		}
+		hasTTL := flagPresent(flags, "ttl")
+		hasFor := flagPresent(flags, "for")
+		if hasTTL && hasFor {
+			return invalid
+		}
+		body := map[string]any{"name": gateName}
+		if hasTarget {
+			if target == "" || strings.HasPrefix(target, "-") {
+				return invalid
+			}
+			rawPort := portStr
+			if hasListenPort {
+				rawPort = listenPortStr
+			}
+			port, ok := parsePortFlag(rawPort)
+			if !ok {
+				return invalid
+			}
+			body["target"] = target
+			body["port"] = port
+		}
+		if hasTTL || hasFor {
+			dur := ttlStr
+			if hasFor {
+				dur = forStr
+			}
+			if !validCLIRingDuration(dur) {
+				return invalid
+			}
+			body["ttl"] = dur
+		}
+		if len(allowPeers) > 0 {
+			body["allow_peers"] = allowPeers
+		}
+		if len(allowTags) > 0 {
+			body["allow_tags"] = allowTags
+		}
+		client, e := a.openControlClientV2(inv.Paths)
+		if e != nil {
+			return e
+		}
+		gen, e := ringCurrentGeneration(ctx, client)
+		if e != nil {
+			return e
+		}
+		body["request_id"] = newRingRequestID()
+		body["expected_auth_generation"] = gen
+		data, err = client.callRing(ctx, "inbound/open", body)
+
+	case "extend":
+		var posName string
+		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+			posName, args = args[0], args[1:]
+		}
+		flags := commandFlags("ring extend")
+		var leaseID, ttlStr, forStr, revStr string
+		flags.StringVar(&leaseID, "lease-id", "", "immutable lease ID")
+		flags.StringVar(&ttlStr, "ttl", "", "new remaining duration")
+		flags.StringVar(&forStr, "for", "", "new remaining duration")
+		flags.StringVar(&revStr, "revision", "", "expected lease revision")
+		if duplicateRingFlags(args) || flags.Parse(args) != nil {
+			return invalid
+		}
+		if flags.NArg() > 1 || (flags.NArg() == 1 && posName != "") {
+			return invalid
+		}
+		if flags.NArg() == 1 {
+			posName = flags.Arg(0)
+		}
+		hasLeaseID := flagPresent(flags, "lease-id")
+		hasTTL := flagPresent(flags, "ttl")
+		hasFor := flagPresent(flags, "for")
+		hasRev := flagPresent(flags, "revision")
+		if (posName == "" && !hasLeaseID) || (hasLeaseID && (leaseID == "" || strings.HasPrefix(leaseID, "-"))) || hasTTL == hasFor {
+			return invalid
+		}
+		dur := ttlStr
+		if hasFor {
+			dur = forStr
+		}
+		if !validCLIRingDuration(dur) {
+			return invalid
+		}
+		var rev uint64
+		if hasRev {
+			var ok bool
+			rev, ok = parsePositiveUint64Flag(revStr)
+			if !ok {
+				return invalid
+			}
+		}
+		client, e := a.openControlClientV2(inv.Paths)
+		if e != nil {
+			return e
+		}
+		// Resolve missing lease_id and/or live lease_revision via GET /v2/ring/inbound/list,
+		// ALWAYS preserving any explicitly supplied immutable --lease-id.
+		if !hasRev || leaseID == "" {
+			matched, e := lookupRingLease(ctx, client, posName, leaseID)
+			if e != nil {
+				return e
+			}
+			if leaseID == "" {
+				leaseID = matched.LeaseID
+			}
+			if posName == "" {
+				posName = matched.Name
+			}
+			if !hasRev {
+				rev = matched.LeaseRevision
+			}
+		}
+		gen, e := ringCurrentGeneration(ctx, client)
+		if e != nil {
+			return e
+		}
+		body := map[string]any{
+			"request_id":               newRingRequestID(),
+			"expected_auth_generation": gen,
+			"lease_id":                 leaseID,
+			"expected_lease_revision":  rev,
+			"ttl":                      dur,
+		}
+		if posName != "" {
+			body["name"] = posName
+		}
+		data, err = client.callRing(ctx, "inbound/extend", body)
+
+	case "close":
+		var posName string
+		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+			posName, args = args[0], args[1:]
+		}
+		flags := commandFlags("ring close")
+		var leaseID, revStr string
+		var closeAll bool
+		flags.StringVar(&leaseID, "lease-id", "", "immutable lease ID")
+		flags.StringVar(&revStr, "revision", "", "expected lease revision")
+		flags.BoolVar(&closeAll, "all", false, "close all active Gates")
+		if duplicateRingFlags(args) || flags.Parse(args) != nil {
+			return invalid
+		}
+		if flags.NArg() > 1 || (flags.NArg() == 1 && posName != "") {
+			return invalid
+		}
+		if flags.NArg() == 1 {
+			posName = flags.Arg(0)
+		}
+		hasAll := flagPresent(flags, "all")
+		hasLeaseID := flagPresent(flags, "lease-id")
+		hasRev := flagPresent(flags, "revision")
+		if hasAll {
+			if !closeAll || posName != "" || hasLeaseID || hasRev {
+				return invalid
+			}
+		} else {
+			if (posName == "" && !hasLeaseID) || (hasLeaseID && (leaseID == "" || strings.HasPrefix(leaseID, "-"))) {
+				return invalid
+			}
+		}
+		var rev uint64
+		if hasRev {
+			var ok bool
+			rev, ok = parsePositiveUint64Flag(revStr)
+			if !ok {
+				return invalid
+			}
+		}
+		client, e := a.openControlClientV2(inv.Paths)
+		if e != nil {
+			return e
+		}
+		body := map[string]any{"request_id": newRingRequestID()}
+		if closeAll {
+			body["all"] = true
+		} else {
+			if leaseID == "" {
+				matched, e := lookupRingLease(ctx, client, posName, "")
+				if e != nil {
+					return e
+				}
+				leaseID = matched.LeaseID
+			}
+			body["lease_id"] = leaseID
+			if posName != "" {
+				body["name"] = posName
+			}
+			if hasRev {
+				body["expected_lease_revision"] = rev
+			}
+		}
+		data, err = client.callRing(ctx, "inbound/close", body)
+	}
+	if err != nil {
+		return err
+	}
+	if inv.JSON {
+		return writeJSON(inv.Stdout, envelope{SchemaVersion: "v2", OK: true, Data: data})
+	}
+	if op == "status" {
+		return renderRingStatusHuman(inv.Stdout, data)
+	}
+	var out bytes.Buffer
+	if err := json.Indent(&out, data, "", "  "); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(inv.Stdout, out.String())
+	return err
+}

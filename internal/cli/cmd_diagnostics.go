@@ -24,7 +24,6 @@ type supportSummary struct {
 	VerifiedAt         *time.Time      `json:"verified_at,omitempty"`
 	Readiness          map[string]int  `json:"readiness,omitempty"`
 	Notify             *notify.Health  `json:"notify,omitempty"`
-	CleanupPending     bool            `json:"cleanup_pending,omitempty"`
 }
 
 func (a App) diagnosticsCommand(inv Invocation, args []string) error {
@@ -81,9 +80,6 @@ func (a App) diagnosticsCommand(inv Invocation, args []string) error {
 	if summary.Readiness != nil {
 		fmt.Fprintf(inv.Stdout, "Local route readiness %v\n", summary.Readiness)
 	}
-	if summary.CleanupPending {
-		fmt.Fprintln(inv.Stdout, "Gate cleanup requires attention")
-	}
 	printNotifyHealth(inv.Stdout, summary.Notify)
 	return nil
 }
@@ -95,7 +91,6 @@ func (s *supportSummary) addStatus(raw []byte) {
 		Routes   []struct {
 			Readiness store.RouteReadiness `json:"readiness"`
 		} `json:"routes"`
-		Tailscale statusTailscaleSummary `json:"tailscale"`
 	}
 	if json.Unmarshal(raw, &v) != nil {
 		return
@@ -110,10 +105,5 @@ func (s *supportSummary) addStatus(raw []byte) {
 			state = "unknown"
 		}
 		s.Readiness[state]++
-	}
-	for _, adv := range v.Tailscale.Advisories {
-		if adv == "gate_cleanup_failed" || adv == "gate_cleanup_overdue" {
-			s.CleanupPending = true
-		}
 	}
 }

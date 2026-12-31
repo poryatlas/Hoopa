@@ -253,6 +253,9 @@ func (s *Server) putSelectorGroup(ctx context.Context, runtime *core.CoreRuntime
 	}
 	rpc, cancel := context.WithTimeout(ctx, selectorWait)
 	defer cancel()
+	if node == store.RingTarget && strings.HasPrefix(groupName, "hoopa-route::") {
+		node = store.RingProxy
+	}
 	var result core.MutationResult
 	var putErr error
 	if s.opts.putSelector != nil {
@@ -287,10 +290,17 @@ func (s *Server) putSelectorGroup(ctx context.Context, runtime *core.CoreRuntime
 func (s *Server) readGroup(ctx context.Context, client *core.Client, group string) (core.Group, error) {
 	rpc, cancel := context.WithTimeout(ctx, selectorWait)
 	defer cancel()
+	var reply core.Group
+	var err error
 	if s.opts.getSelector != nil {
-		return s.opts.getSelector(rpc, client, group)
+		reply, err = s.opts.getSelector(rpc, client, group)
+	} else {
+		reply, err = client.GetGroup(rpc, group)
 	}
-	return client.GetGroup(rpc, group)
+	if strings.HasPrefix(group, "hoopa-route::") && reply.Now == store.RingProxy {
+		reply.Now = store.RingTarget
+	}
+	return reply, err
 }
 
 func (s *Server) replaySelections(ctx context.Context, work *activation, routes []store.SnapshotRoute, names []string, selections ManualSelections, pools ...[]store.SnapshotPool) error {

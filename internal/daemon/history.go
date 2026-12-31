@@ -5,7 +5,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"reflect"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/compiler"
@@ -13,7 +12,6 @@ import (
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"github.com/poryatlas/hoopa/internal/sub"
-	"github.com/poryatlas/hoopa/internal/tailscale"
 )
 
 // Only IDs in the committed index may be selected. Content-addressed storage
@@ -204,13 +202,7 @@ func checkRestorePorts(ctx context.Context, work *activation, manifest store.Run
 }
 
 func (s *Server) checkRestoreLimits(manifest store.RuntimeSnapshot) error {
-	if err := s.checkSnapshotBreakers(manifest); err != nil {
-		return err
-	}
-	if s.gate != nil {
-		return s.gate.CheckRestoreLeases(manifest)
-	}
-	return nil
+	return s.checkSnapshotBreakers(manifest)
 }
 
 func (s *Server) checkSnapshotBreakers(manifest store.RuntimeSnapshot) error {
@@ -281,45 +273,8 @@ func (s *Server) checkRestoreReferences(lock *store.ConfigLock, bundle store.Sna
 			}
 		}
 	}
-	ts, _, err := store.LoadTailscaleConfig(lock.Root())
-	if err != nil {
-		return restoreFailure("tailscale_unavailable")
-	}
-	if listen := ts.ReservedOutboundListen(); listen != "" {
-		reserved, err := store.ParseLoopbackAddrPort(listen)
-		if err != nil {
-			return restoreFailure("outbound_changed")
-		}
-		for _, ep := range manifestEndpoints(manifest) {
-			if ep.Port == reserved.Port() {
-				return restoreFailure("port_conflict")
-			}
-		}
-	}
-	if proxy := ts.Userspace.Network.ControlProxy; ts.EffectiveMode() == "userspace" && proxy.Mode == "route" {
-		published := store.RuntimeState{Routes: routesFromManifest(manifest)}
-		if tailscale.ExternalControlProxyPort(ts, desired.Routes) != 0 {
-			if err := tailscale.ValidateExternalControlProxyPublication(ts, desired.Routes, published, store.GateRuntimeState{}, bundle); err != nil {
-				return restoreFailure("control_proxy_conflict")
-			}
-		} else if !tailscale.PublishedControlProxyEligible(proxy.Route, published.Routes[proxy.Route], bundle) {
-			return restoreFailure("control_proxy_conflict")
-		}
-	}
-	declared := ts.DeclaredOutbounds()
-	for _, out := range manifest.TailscaleOutbounds {
-		d, ok := declared[out.Name]
-		if !ok || d.Kind != out.Kind || d.ProxyName != out.ProxyName {
-			return restoreFailure("outbound_changed")
-		}
-		if out.Kind == "userspace-socks5" {
-			proof, err := tailscale.UserspaceOutboundCommit(ts, manifest.SnapshotID)
-			if err != nil || proof == nil || d.ConfigSHA256 != out.ConfigSHA256 || !reflect.DeepEqual(proof, entry.UserspaceOutbound) {
-				return restoreFailure("outbound_changed")
-			}
-		} else if d.Extra == nil || compiler.NativeTailscaleOutboundChanged(*d.Extra, out) {
-			return restoreFailure("outbound_changed")
-		}
+	if len(manifest.TailscaleOutbounds) > 0 {
+		return restoreFailure("outbound_changed")
 	}
 	return nil
 }

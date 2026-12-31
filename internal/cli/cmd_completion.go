@@ -76,44 +76,41 @@ func completionCommand(inv Invocation, args []string) error {
 }
 
 var completionVerbs = map[string]string{
-	"completion":            "bash zsh fish",
-	"config":                "init show set",
-	"deps":                  "check list install update use rollback prune",
-	"telemetry":             "check backup restore",
-	"rollback":              "list diff previous",
-	"route":                 "add update remove list show default",
-	"route default":         "set clear show",
-	"pool":                  "add update remove list show",
-	"sub":                   "add list show update validate remove",
-	"tailscale":             "show mode coexistence userspace outbound login logout status logs",
-	"tailscale mode":        "set",
-	"tailscale mode set":    "disabled host userspace",
-	"tailscale coexistence": "set",
-	"tailscale userspace":   "set",
-	"tailscale outbound":    "add update remove list show",
-	"gate":                  "open list status audit reap extend close login logout logs",
-	"policy":                "whitelist blacklist reject rule ruleset gfwlist override test",
-	"policy whitelist":      "add remove list",
-	"policy blacklist":      "add remove list",
-	"policy reject":         "add remove list",
-	"policy rule":           "add remove move list",
-	"policy ruleset":        "add update remove list show refresh",
-	"policy gfwlist":        "enable disable status update refresh",
-	"policy override":       "show validate set clear",
-	"env":                   "init resolve show on switch off status",
-	"env init":              "bash zsh fish pwsh",
-	"daemon":                "run status stop",
-	"service":               "render install enable disable start stop restart status uninstall",
-	"service render":        "systemd",
-	"conns":                 "list close close-all",
-	"core":                  "start stop restart status logs geodata",
-	"core geodata":          "check download refresh",
-	"usage":                 "summary by-route by-pool by-sub by-process by-domain by-node",
-	"quota":                 "list show",
-	"health":                "status check",
-	"events":                "list show",
-	"notify":                "channels test replay",
-	"breaker":               "list reset",
+	"completion":       "bash zsh fish",
+	"config":           "init show set",
+	"deps":             "check list install update use rollback prune",
+	"telemetry":        "check backup restore",
+	"rollback":         "list diff previous",
+	"route":            "add update remove list show default",
+	"route default":    "set clear show",
+	"pool":             "add update remove list show",
+	"sub":              "add list show update validate remove",
+	"ring":             "up down mode outbound inbound relay lockdown unlock login logout open list extend close audit status watch peers ping netcheck doctor history logs migrate",
+	"ring outbound":    "enable disable",
+	"ring inbound":     "enable disable",
+	"ring relay":       "enable disable on off status",
+	"policy":           "whitelist blacklist reject rule ruleset gfwlist override test",
+	"policy whitelist": "add remove list",
+	"policy blacklist": "add remove list",
+	"policy reject":    "add remove list",
+	"policy rule":      "add remove move list",
+	"policy ruleset":   "add update remove list show refresh",
+	"policy gfwlist":   "enable disable status update refresh",
+	"policy override":  "show validate set clear",
+	"env":              "init resolve show on switch off status",
+	"env init":         "bash zsh fish pwsh",
+	"daemon":           "run status stop",
+	"service":          "render install enable disable start stop restart status uninstall",
+	"service render":   "systemd",
+	"conns":            "list close close-all",
+	"core":             "start stop restart status logs geodata",
+	"core geodata":     "check download refresh",
+	"usage":            "summary by-route by-pool by-sub by-process by-domain by-node",
+	"quota":            "list show",
+	"health":           "status check",
+	"events":           "list show",
+	"notify":           "channels test replay",
+	"breaker":          "list reset",
 }
 
 func completionMatches(paths store.Paths, words []string) []string {
@@ -179,7 +176,7 @@ func completionCandidates(paths store.Paths, args []string, wantFlags bool) []st
 	command := strings.Join(args, " ")
 	switch command {
 	case "deps install", "deps use", "deps update", "deps rollback", "deps prune":
-		return []string{"mihomo", "tailscale"}
+		return []string{"mihomo", "hoopa-ring"}
 	case "pick", "nodes", "best", "select", "delay":
 		return completionNames(paths, "group")
 	case "run", "route update", "route show", "route remove", "route default set", "env resolve", "env show", "env on", "env switch":
@@ -221,7 +218,7 @@ func completionFlags(args []string) []string {
 	flags := []string{"--home", "--json", "--help", "--version"}
 	flags = append(flags, completionFlagPattern.FindAllString(helpSynopsis(args)+commandDetails(args), -1)...)
 	if len(args) >= 2 && (args[0] == "route" || args[0] == "pool") && (args[1] == "add" || args[1] == "update") {
-		flags = append(flags, "--sub", "--tailscale", "--strategy", "--include", "--exclude", "--node", "--desc", "--empty-policy")
+		flags = append(flags, "--sub", "--strategy", "--include", "--exclude", "--node", "--desc", "--empty-policy")
 		if args[0] == "route" {
 			flags = append(flags, "--type", "--port", "--url", "--bind", "--no-proxy", "--rule-mode", "--rule-source", "--tier", "--default-target")
 		} else {

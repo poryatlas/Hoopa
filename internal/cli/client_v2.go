@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
@@ -102,13 +106,19 @@ func (a App) openReadClient(paths store.Paths, requireLocalUID bool) (*controlCl
 		return nil, store.ControlError("validation_failed", "Daemon discovery has a different user identity", map[string]any{"reason": "uid_mismatch"})
 	}
 	identity := discoveryIdentity(discovery)
-	openPidfd := a.OpenDaemonPidfd
-	if openPidfd == nil {
-		openPidfd = platform.OpenVerifiedPidfd
-	}
-	fd, pidErr := openPidfd(identity)
-	if pidErr == nil && fd >= 0 {
-		_ = unix.Close(fd)
+	var pidErr error
+	if a.OpenDaemonPidfd != nil {
+		var fd int
+		fd, pidErr = a.OpenDaemonPidfd(identity)
+		if pidErr == nil && fd >= 0 {
+			_ = unix.Close(fd)
+		}
+	} else {
+		var h *platform.ProcessHandle
+		h, pidErr = platform.OpenProcessHandle(identity)
+		if pidErr == nil {
+			_ = h.Close()
+		}
 	}
 	if errors.Is(pidErr, platform.ErrLiveProcessIdentityMismatch) {
 		return nil, fmt.Errorf("%w: %w", ErrPeerIdentityMismatch, pidErr)
@@ -223,4 +233,95 @@ func (a App) CallV2LiveOnly(
 		return nil, err
 	}
 	return client.callV2(ctx, method, path, input)
+}
+
+// Ring has an independent v2 envelope and accepts 201 for Gate open and 202 for pending login.
+// Preserve daemon-provided exit codes and uint64 generation values.
+func (c *controlClient) callRing(ctx context.Context, op string, input any) (json.RawMessage, error) {
+	baseOp, _, _ := strings.Cut(op, "?")
+	method := http.MethodPost
+	switch baseOp {
+	case "status", "inbound/list", "audit", "relay/status", "peers", "history", "logs":
+		method = http.MethodGet
+	case "mode", "capabilities":
+		method = http.MethodPut
+	}
+	if method != http.MethodGet {
+		switch body := input.(type) {
+		case nil:
+			input = map[string]any{"request_id": newRingRequestID()}
+		case map[string]any:
+			if id, ok := body["request_id"].(string); !ok || id == "" {
+				cloned := maps.Clone(body)
+				cloned["request_id"] = newRingRequestID()
+				input = cloned
+			}
+		}
+	}
+	res, err := c.request(ctx, method, "/v2/ring/"+op, input)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	var e struct {
+		Version string           `json:"schema_version"`
+		OK      bool             `json:"ok"`
+		Data    json.RawMessage  `json:"data"`
+		Error   *store.ErrorInfo `json:"error"`
+	}
+	dec := json.NewDecoder(io.LimitReader(res.Body, 1<<20))
+	dec.UseNumber()
+	invalid := errors.New("invalid Ring response")
+	if dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || e.Version != "v2" {
+		return nil, invalid
+	}
+	if !e.OK && e.Error != nil && e.Error.Code != "" && e.Error.ExitCode > 0 && res.StatusCode >= 400 {
+		return nil, e.Error
+	}
+	okStatus := res.StatusCode == http.StatusOK ||
+		(baseOp == "login" && res.StatusCode == http.StatusAccepted) ||
+		(baseOp == "inbound/open" && res.StatusCode == http.StatusCreated)
+	if !e.OK || e.Error != nil || len(e.Data) == 0 || e.Data[0] != '{' || !okStatus {
+		return nil, invalid
+	}
+	return e.Data, nil
+}
+
+// openRingWatch initiates an authenticated NDJSON streaming GET /v2/ring/watch
+// request. Initial errors are decoded from the standard v2 JSON error envelope.
+func (c *controlClient) openRingWatch(ctx context.Context, peer, since string) (*http.Response, error) {
+	q := url.Values{}
+	if peer != "" {
+		q.Set("peer", peer)
+	}
+	if since != "" {
+		q.Set("since", since)
+	}
+	path := "/v2/ring/watch"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	res, err := c.request(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		defer res.Body.Close()
+		var e struct {
+			Version string           `json:"schema_version"`
+			OK      bool             `json:"ok"`
+			Error   *store.ErrorInfo `json:"error"`
+		}
+		dec := json.NewDecoder(io.LimitReader(res.Body, 64<<10))
+		dec.UseNumber()
+		if dec.Decode(&e) == nil && e.Version == "v2" && !e.OK && e.Error != nil && e.Error.Code != "" && e.Error.ExitCode > 0 {
+			return nil, e.Error
+		}
+		return nil, errors.New("invalid Ring watch response")
+	}
+	if ct := res.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/x-ndjson") {
+		_ = res.Body.Close()
+		return nil, errors.New("unexpected Ring watch content type")
+	}
+	return res, nil
 }

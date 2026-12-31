@@ -130,6 +130,14 @@ func decodeConnectionRows(ctx context.Context, data []byte) ([]doctor.Connection
 	return rows, nil
 }
 
+func isTruncatedJSONError(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var syntax *json.SyntaxError
+	return errors.As(err, &syntax) && syntax.Error() == "unexpected end of JSON input"
+}
+
 // Scan the envelope, data object and connections array as they arrive.
 // Keep complete wire bytes for normal envelope validation. At a size or
 // row cutoff only validate the completed prefix, never return partial rows.
@@ -144,7 +152,7 @@ func readConnectionBody(ctx context.Context, src io.Reader, limit int64) ([]byte
 	var end int64 // end of the last complete field, row or container delimiter
 	depth, rows := 0, 0
 	stopped := func(err error) ([]byte, error) {
-		if input.N == 0 && (err == nil || err == io.EOF || err == io.ErrUnexpectedEOF) {
+		if input.N == 0 && isTruncatedJSONError(err) {
 			// Look one byte ahead to distinguish exact EOF from truncation.
 			var extra [1]byte
 			if _, readErr := io.ReadFull(src, extra[:]); readErr == nil {

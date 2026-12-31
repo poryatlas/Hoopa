@@ -19,7 +19,6 @@ import (
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
-	"golang.org/x/sys/unix"
 )
 
 type PeerVerifyFunc = core.PeerVerifyFunc
@@ -61,6 +60,7 @@ func readControlDiscovery(paths store.Paths) (store.DaemonDiscovery, error) {
 
 func discoveryIdentity(discovery store.DaemonDiscovery) platform.ProcessIdentity {
 	return platform.ProcessIdentity{
+		Platform: store.ProcessPlatform(discovery.Platform), BootSession: discovery.BootSession, StartTime: discovery.StartTime,
 		CoreIdentity: route.CoreIdentity{BootID: discovery.BootID, PID: discovery.PID, Starttime: discovery.Starttime},
 		UID:          discovery.UID, ExeDev: discovery.ExeDev, ExeIno: discovery.ExeIno,
 	}
@@ -75,14 +75,14 @@ func EffectiveDaemonListen(paths store.Paths) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	fd, err := platform.OpenVerifiedPidfd(discoveryIdentity(discovery))
+	fd, err := platform.OpenProcessHandle(discoveryIdentity(discovery))
 	if core.IsStaleProcess(err) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	unix.Close(fd)
+	fd.Close()
 	return discovery.Listen, nil
 }
 

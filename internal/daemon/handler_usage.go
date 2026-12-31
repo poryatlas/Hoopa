@@ -11,7 +11,6 @@ import (
 	"github.com/poryatlas/hoopa/internal/meter"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/store"
-	"golang.org/x/sys/unix"
 )
 
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
@@ -41,9 +40,9 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		opts.CoreStopped = err == nil && runtime == nil
 		opts.LiveCollectorInterrupted = s.collectorInterrupted.Load() || err != nil
 		if runtime != nil {
-			fd, err := platform.OpenVerifiedPidfd(runtime.ProcessIdentity)
+			fd, err := platform.OpenProcessHandle(runtime.ProcessIdentity)
 			if err == nil {
-				_ = unix.Close(fd)
+				_ = fd.Close()
 			} else {
 				opts.CoreStopped = core.IsStaleProcess(err)
 				opts.LiveCollectorInterrupted = true

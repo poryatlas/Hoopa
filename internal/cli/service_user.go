@@ -11,11 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/store"
 	"golang.org/x/sys/unix"
 )
@@ -60,9 +62,21 @@ func systemdQuery(name string, args ...string) (string, error) {
 	return strings.TrimSpace(string(data)), err
 }
 
+func checkUserServicePlatform(goos string) error {
+	if goos == "linux" {
+		return nil
+	}
+	return fmt.Errorf("%w: systemd --user services are supported on Linux only; on %s run hoopa daemon run in the foreground", store.ErrValidation, goos)
+}
+
 func userService(paths store.Paths, action string, dry bool) (serviceReport, error) {
 	r := serviceReport{Action: action, DryRun: dry, Manager: "unknown", Active: "unknown", Enabled: "unknown", Linger: "unknown",
 		Hint: "Enable for user-manager startup. Staying up after SSH logout depends on linger and host policy. Hoopa never enables linger."}
+	if err := checkUserServicePlatform(runtime.GOOS); err != nil {
+		r.Manager = "unsupported"
+		r.Hint = "Run hoopa daemon run in the foreground on macOS/non-Linux hosts."
+		return r, err
+	}
 	base, err := os.UserConfigDir()
 	if err != nil || !filepath.IsAbs(base) {
 		return r, fmt.Errorf("%w: missing user configuration directory", store.ErrValidation)
@@ -211,7 +225,7 @@ func openUserDirectory(path string, create bool) (int, error) {
 	if !filepath.IsAbs(path) {
 		return -1, store.ErrValidation
 	}
-	flags := unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_PATH
+	flags := unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW | platform.PathOpenFlag
 	fd, err := unix.Open("/", flags, 0)
 	if err != nil {
 		return -1, err

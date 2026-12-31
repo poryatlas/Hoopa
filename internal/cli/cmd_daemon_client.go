@@ -1,20 +1,16 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/daemon"
-	"github.com/poryatlas/hoopa/internal/doctor"
 	"github.com/poryatlas/hoopa/internal/notify"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/store"
-	"golang.org/x/sys/unix"
 )
 
 func (a App) daemonCommand(inv Invocation, args []string) error {
@@ -48,11 +44,11 @@ func (a App) daemonCommand(inv Invocation, args []string) error {
 		return err
 	}
 
-	pidfd, err := platform.OpenVerifiedPidfd(client.identity)
+	handle, err := platform.OpenProcessHandle(client.identity)
 	if err != nil {
 		return daemonOffline()
 	}
-	defer unix.Close(pidfd)
+	defer handle.Close()
 
 	var coreData json.RawMessage
 	if *withCore {
@@ -70,11 +66,12 @@ func (a App) daemonCommand(inv Invocation, args []string) error {
 	if err != nil {
 		return err
 	}
-	wait := a.WaitProcessExit
-	if wait == nil {
-		wait = platform.PollPidfd
+	if a.WaitProcessExit != nil {
+		err = a.WaitProcessExit(ctx, handle.FD())
+	} else {
+		err = handle.Wait(ctx)
 	}
-	if err := wait(ctx, pidfd); err != nil {
+	if err != nil {
 		return fmt.Errorf("wait for daemon exit: %w", err)
 	}
 	if *withCore {
@@ -103,18 +100,6 @@ func (a App) daemonCommand(inv Invocation, args []string) error {
 
 const statusUsage = "hoopa status [--offline] [--require-ready [--route <name>]]"
 
-type statusTailscaleSummary struct {
-	Mode                    string        `json:"mode"`
-	ProviderState           string        `json:"provider_state"`
-	OutboundActive          bool          `json:"outbound_active"`
-	ActiveGateLeases        *int          `json:"active_gate_leases"`
-	OverdueGateLeases       int           `json:"overdue_gate_leases,omitempty"`
-	CleanupFailedGateLeases int           `json:"cleanup_failed_gate_leases,omitempty"`
-	EarliestGateExpiry      *time.Time    `json:"earliest_gate_expiry"`
-	Advisories              []string      `json:"advisories,omitempty"`
-	GateCleanup             *doctor.Check `json:"gate_cleanup,omitempty"`
-}
-
 func (a App) statusCommand(inv Invocation, args []string) error {
 	flags := commandFlags("status")
 	offline := flags.Bool("offline", false, "read disk status")
@@ -128,30 +113,6 @@ func (a App) statusCommand(inv Invocation, args []string) error {
 		data, err := daemon.ReadOfflineStatus(inv.Paths)
 		if err != nil {
 			return err
-		}
-		report, err := doctor.EvaluateTailscale(context.Background(), inv.Paths, doctor.TailscaleOptions{Offline: true})
-		if err != nil {
-			return err
-		}
-		if report != nil {
-			ts := statusTailscaleSummary{
-				Mode: report.Mode, ProviderState: report.ProviderState, OutboundActive: report.Node.OutboundActive,
-				ActiveGateLeases: doctor.ActiveGateLeaseCount(report), EarliestGateExpiry: report.EarliestGateExpiry,
-				CleanupFailedGateLeases: report.CleanupFailedGateLeases,
-			}
-			for _, lease := range report.Leases {
-				if !lease.ExpiresAt.After(time.Now()) {
-					ts.OverdueGateLeases++
-				}
-			}
-			if ts.ActiveGateLeases == nil {
-				ts.Advisories = []string{doctor.GateStateUnavailable}
-			}
-			ts.GateCleanup = doctor.GateCleanupCheck(report.Advisories, report.Leases)
-			if ts.GateCleanup != nil {
-				ts.Advisories = append(ts.Advisories, ts.GateCleanup.Reason)
-			}
-			data["tailscale"] = ts
 		}
 		raw, err := json.Marshal(data)
 		if err != nil {
@@ -205,7 +166,6 @@ func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) (retErr 
 			NodeCount     int    `json:"node_count"`
 			HasValidCache bool   `json:"has_valid_cache"`
 		} `json:"subscriptions_summary"`
-		Tailscale *statusTailscaleSummary `json:"tailscale,omitempty"`
 	}
 	if err := json.Unmarshal(data, &summary); err != nil {
 		return err
@@ -226,22 +186,8 @@ func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) (retErr 
 			retErr = requireReady(rows, inv.readyRoute)
 		}()
 	}
-	var cleanup *doctor.Check
-	if ts := summary.Tailscale; ts != nil {
-		cleanup = ts.GateCleanup
-		if cleanup == nil {
-			advisories := ts.Advisories
-			if ts.CleanupFailedGateLeases > 0 && !slices.Contains(advisories, doctor.GateCleanupFailed) {
-				advisories = append(advisories, doctor.GateCleanupFailed)
-			}
-			cleanup = doctor.GateCleanupCheck(advisories, nil)
-		}
-	}
 	if inv.JSON {
-		if cleanup == nil || summary.Tailscale.GateCleanup != nil {
-			return WriteSuccess(inv.Stdout, data)
-		}
-		return writeStatusCleanupJSON(inv, data, cleanup)
+		return WriteSuccess(inv.Stdout, data)
 	}
 	var out strings.Builder
 	if summary.Daemon.State == "running" {
@@ -283,44 +229,6 @@ func printStatus(inv Invocation, data json.RawMessage, daemonOnly bool) (retErr 
 			fmt.Fprintf(&out, "  %s (%s, %s)\n", sub.Name, sub.LastStatus, cache)
 		}
 	}
-	if ts := summary.Tailscale; ts != nil {
-		if ts.ActiveGateLeases == nil || slices.Contains(ts.Advisories, doctor.GateStateUnavailable) {
-			fmt.Fprintf(&out, "Tailscale %s (%s, outbound=%v, active_gates=unknown, %s)\n",
-				ts.Mode, ts.ProviderState, ts.OutboundActive, doctor.GateStateUnavailable)
-		} else if !daemonOnly || cleanup != nil {
-			fmt.Fprintf(&out, "Tailscale %s (%s, outbound=%v, active_gates=%d",
-				ts.Mode, ts.ProviderState, ts.OutboundActive, *ts.ActiveGateLeases)
-			if ts.OverdueGateLeases > 0 {
-				fmt.Fprintf(&out, ", overdue_gates=%d", ts.OverdueGateLeases)
-			}
-			if ts.CleanupFailedGateLeases > 0 {
-				fmt.Fprintf(&out, ", cleanup_failed_gates=%d", ts.CleanupFailedGateLeases)
-			}
-			fmt.Fprintln(&out, ")")
-		}
-		printGateCleanupWarning(&out, cleanup)
-	}
 	_, err := fmt.Fprint(inv.Stdout, out.String())
 	return err
-}
-
-func writeStatusCleanupJSON(inv Invocation, data json.RawMessage, cleanup *doctor.Check) error {
-	// Retain the rest of the status payload, including fields newer daemons add.
-	var status, provider map[string]json.RawMessage
-	if err := json.Unmarshal(data, &status); err != nil {
-		return err
-	}
-	if err := json.Unmarshal(status["tailscale"], &provider); err != nil {
-		return err
-	}
-	check, err := json.Marshal(cleanup)
-	if err != nil {
-		return err
-	}
-	provider["gate_cleanup"] = check
-	status["tailscale"], err = json.Marshal(provider)
-	if err != nil {
-		return err
-	}
-	return WriteSuccess(inv.Stdout, status)
 }

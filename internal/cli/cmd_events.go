@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	eventsListSynopsis = "hoopa events [list] [--type <event-type>] [--severity info|warning|critical] [--scope-kind route|subscription|pool|core|gate] [--scope <name>] [--state open|resolved|superseded|completed] [--after-seq <N>] [--limit <1..500>] [--offline] [--json]"
+	eventsListSynopsis = "hoopa events [list] [--type <event-type>] [--severity info|warning|critical] [--scope-kind route|subscription|pool|core|gate|ring|ring_peer|all] [--scope <name>] [--state open|resolved|superseded|completed] [--after-seq <N>] [--limit <1..500>] [--offline] [--json]"
 	eventsShowSynopsis = "hoopa events show <event-id> [--offline] [--json]"
 )
 
@@ -74,12 +74,16 @@ func (a App) eventsCommand(inv Invocation, args []string) error {
 		if invalid {
 			return commandUsage("Invalid events filter or pagination value", synopsis)
 		}
+		rawScopeKind := opts.ScopeKind
+		if rawScopeKind == "all" {
+			opts.ScopeKind = ""
+		}
 		if _, err := notify.QueryEvents(ctx, nil, opts); err != nil {
 			return err
 		}
 		query := url.Values{"limit": {strconv.Itoa(opts.Limit)}, "after_seq": {strconv.FormatUint(opts.AfterSeq, 10)}}
 		for name, value := range map[string]string{
-			"type": opts.Type, "severity": opts.Severity, "scope_kind": opts.ScopeKind,
+			"type": opts.Type, "severity": opts.Severity, "scope_kind": rawScopeKind,
 			"scope_name": opts.ScopeName, "state": opts.State,
 		} {
 			if value != "" {

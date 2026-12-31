@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"maps"
 	"net"
 	"net/http"
@@ -20,16 +19,28 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/buildinfo"
 	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/doctor"
 	"github.com/poryatlas/hoopa/internal/meter"
 	"github.com/poryatlas/hoopa/internal/notify"
 	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/ring"
+	"github.com/poryatlas/hoopa/internal/ring/wire"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
-	"github.com/poryatlas/hoopa/internal/tailscale"
 	"golang.org/x/sys/unix"
 )
 
 type Options struct {
+	// Lab overrides require the in-package harness and never come from config or HTTP.
+	RingLabControlURL, RingLabControlCAPEM, RingPluginBinary string
+	RingSkipCatalogPin                                       bool
+	RingSleepMonitor                                         platform.SleepMonitor
+	ringLab                                                  bool
+	onRingServer                                             func(*Server)
+	ringL6DialTimeout                                        time.Duration
+	beforeRingL6Dial                                         func(ctx context.Context, host string, port uint16, runID string)
+	afterRingL6Connect                                       func(ctx context.Context, runID string)
+
 	Listen                    string
 	PeerVerify                core.PeerVerifyFunc
 	ValidateExec              core.ValidateExecFunc
@@ -59,22 +70,42 @@ type Options struct {
 }
 
 type Server struct {
-	startupReport *startupReport
-	paths         store.Paths
-	opts          Options
-	daemonLock    *store.DaemonLock
-	state         *store.Root
-	discovery     store.DaemonDiscovery
-	shutdown      shutdownCoord
+	ring                 *ring.Manager
+	ringRequests         ringRequestCache
+	ringJournal          *RingEventJournal
+	ringEventWG          sync.WaitGroup
+	ringCounters         meter.RingCounters
+	ringCounterMu        sync.Mutex
+	ringCounterInst      string
+	ringCounterSeq       uint64
+	ringCounterState     map[meter.RingCounterKey]meter.RingCounts
+	ringCounterTotals    map[meter.RingCounterKey]meter.RingCounts
+	ringMeterExclMu      sync.Mutex
+	ringMeterExcl        ringMeterExclusion
+	ringDiagMu           sync.Mutex
+	ringProbeBudget      *RingProbeBudget
+	ringIncidents        *doctor.IncidentTracker
+	ringNetchecks        []wire.NetcheckResponse
+	ringDERPHistory      map[uint64]map[uint16][]ringDERPSample
+	ringLastPolicyDenial *doctor.PolicyDenialEvidence
+	ringLastACLReject    *doctor.ACLRejectEvidence
+	ringPeerIPs          map[string]ringPeerIPRef
+	startupReport        *startupReport
+	paths                store.Paths
+	opts                 Options
+	daemonLock           *store.DaemonLock
+	state                *store.Root
+	discovery            store.DaemonDiscovery
+	shutdown             shutdownCoord
 
 	// Lock order: daemon flock, runtimeMu, config flock, probeBudgetMu.
-	runtimeMu           sync.Mutex
-	gatePrebind         chan struct{} // guarded by runtimeMu
-	current             store.RuntimeState
-	coreBinary          string
-	pendingStateDirSync bool
-	unconfirmedW1TxID   string
-	txDispatches        map[string]dispatchCounts
+	runtimeMu             sync.Mutex
+	current               store.RuntimeState
+	lastReconciledRingSHA string
+	coreBinary            string
+	pendingStateDirSync   bool
+	unconfirmedW1TxID     string
+	txDispatches          map[string]dispatchCounts
 
 	coreMutationEpoch     atomic.Uint64
 	selectionEpoch        atomic.Uint64
@@ -115,7 +146,6 @@ type Server struct {
 	publishTrigger       chan struct{}
 	telemetryBarrier     chan struct{}
 	publishedRuntime     atomic.Pointer[store.RuntimeState]
-	publishedGateCore    atomic.Pointer[gateCorePublication]
 	meteringReconciler   *meter.Reconciler
 	collectorInterrupted atomic.Bool
 	collectorWake        chan struct{}
@@ -128,10 +158,6 @@ type Server struct {
 	guardrailMu        sync.Mutex
 	lastGuardrailEval  time.Time
 	reportedLargeConns map[string]time.Time
-
-	gate                 *tailscale.Manager
-	gateEvents           gateEventQueue
-	coreSOCKSFingerprint atomic.Pointer[string] // sampled by read-only route views
 }
 
 type shutdownCoord struct {
@@ -233,11 +259,6 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
 	s := &Server{paths: paths, opts: opts, daemonLock: lock, state: lock.Root()}
-	gateAdapter := daemonGateAdapter{server: s}
-	s.gate = tailscale.NewManager(paths, s.state, gateAdapter, gateAdapter)
-	defer s.gate.CloseMihomoSOCKS()
-	// Expired mappings are revoked even if the rest of startup fails.
-	_ = s.cleanupExpiredGatesOnBoot(ctx)
 	s.probeBudgetCond = sync.NewCond(&s.probeBudgetMu)
 	s.shutdown.requested = make(chan struct{})
 	s.shutdown.stopDone = make(chan struct{})
@@ -251,15 +272,11 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 	s.probeRPCContext = probeRPCContext
 	defer stopProbeRPCs()
 
-	reservedCtx, cancelReserved := context.WithTimeout(ctx, 5*time.Second)
-	reservedErr := s.gate.RevokeReservedBeforeBind(reservedCtx, true)
-	cancelReserved()
-	if reservedErr != nil && !gateOwnershipUnavailable(reservedErr) {
-		return fmt.Errorf("revoke Gates targeting reserved startup endpoints: %w", reservedErr)
-	}
-
 	listen, err := s.startup(ctx)
 	if err != nil {
+		return err
+	}
+	if _, err := store.ParseLoopbackAddrPort(listen); err != nil {
 		return err
 	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", listen)
@@ -280,8 +297,41 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, s.stopTelemetry()) }()
+	// Restoring a core can publish the bridge before the first HTTP call.
+	// Install its manager first. Missing/corrupt safety records fence only Ring.
+	options, err := s.ringOptions()
+	if err != nil {
+		return err
+	}
+	s.ringJournal = NewRingEventJournal(s)
+	s.ensureRingDiagnostics()
+	var managerErr error
+	mgr, managerErr := ring.NewManager(paths, s.state, options)
+	s.ringCounterMu.Lock()
+	s.ring = mgr
+	s.ringCounterMu.Unlock()
+	if errors.Is(managerErr, wire.ErrInvalidRequest) {
+		return managerErr
+	}
+	ringClosed := false
+	if s.ring != nil {
+		s.ring.ObserveHub().SetStatusProvider(func(now time.Time) ring.PublicStatus {
+			return s.ringPublicStatus(context.Background(), now)
+		})
+		defer func() {
+			if !ringClosed {
+				_ = s.ring.Shutdown(context.Background())
+			}
+			s.ringEventWG.Wait()
+		}()
+		_, _ = s.ring.LegacyExposure(ctx)
+		_ = s.ringJournal.Replay(ctx)
+		s.initReconciledRingDigest()
+	}
+	if opts.ringLab && opts.onRingServer != nil {
+		opts.onRingServer(s)
+	}
 	s.restoreCoreOnStartup(ctx)
-	s.startGateEventReplay()
 	if err := runtime.WriteJSONAtomic(store.DaemonDiscoveryFile, s.discovery); err != nil {
 		return errors.Join(err, s.removeDiscovery(runtime))
 	}
@@ -295,16 +345,6 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 	}
 	served := make(chan error, 1)
 	go func() { served <- httpServer.Serve(listener) }()
-	gateBootCtx, cancelGateBoot := s.shutdown.preflight(ctx)
-	var gateStartup sync.WaitGroup
-	gateStartup.Add(1)
-	go func() {
-		defer gateStartup.Done()
-		if gateErr := s.gate.StartupReconcile(gateBootCtx); gateErr != nil && gateBootCtx.Err() == nil {
-			log.Printf("Tailscale Gate startup: %s", s.gate.Redact(gateErr.Error()))
-		}
-	}()
-	s.gate.StartScheduler(gateBootCtx)
 
 	select {
 	case <-s.shutdown.requested:
@@ -315,20 +355,15 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 		}
 	}
 	s.shutdown.drain()
-	cancelGateBoot()
-	gateStartup.Wait()
+	var ringErr error
+	if s.ring != nil {
+		ringErr = s.ring.Shutdown(context.Background())
+		ringClosed = true
+	}
+	s.ringEventWG.Wait()
 	s.shutdown.mutatingWG.Wait()
 	s.shutdown.v2WG.Wait()
 
-	gateCtx, gateCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	gateErr := s.gate.Shutdown(gateCtx)
-	gateCancel()
-	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	eventErr := s.flushGateEvents(flushCtx)
-	flushCancel()
-	if eventErr != nil {
-		log.Printf("Tailscale Gate shutdown event flush: %s", store.RedactPrivateURLs(eventErr.Error()))
-	}
 	var coreErr error
 	if s.shutdown.stopWithCore {
 		coreCtx, coreCancel := context.WithTimeout(context.Background(), s.opts.SettlementTimeout)
@@ -339,9 +374,8 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 		s.runtimeMu.Unlock()
 		coreCancel()
 	}
-	if gateErr != nil {
-		info := controlError(gateErr)
-		s.shutdown.stopErr = store.ControlError("gate_cleanup_failed", s.gate.Redact(info.Message), info.Details)
+	if ringErr != nil {
+		s.shutdown.stopErr = store.ControlError("revocation_unconfirmed", "Could not verify Ring shutdown", nil)
 	} else {
 		s.shutdown.stopErr = coreErr
 	}
@@ -357,17 +391,7 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 		_ = httpServer.Close()
 	}
 	telemetryErr := s.stopTelemetry()
-	return errors.Join(err, shutdownErr, gateErr, coreErr, eventErr, telemetryErr, s.SealProbeBudget())
-}
-
-func (s *Server) cleanupExpiredGatesOnBoot(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	err := s.gate.ReconcileExpiredOnBoot(ctx)
-	if err != nil {
-		log.Printf("Tailscale Gate startup cleanup: %s", s.gate.Redact(err.Error()))
-	}
-	return err
+	return errors.Join(err, shutdownErr, ringErr, coreErr, telemetryErr, s.SealProbeBudget())
 }
 
 func makeDiscovery(paths store.Paths, listen string) (store.DaemonDiscovery, error) {
@@ -388,11 +412,14 @@ func makeDiscovery(paths store.Paths, listen string) (store.DaemonDiscovery, err
 	if err != nil {
 		return store.DaemonDiscovery{}, err
 	}
-	return store.DaemonDiscovery{
+	id := platform.NativeProcessIdentity(pid, os.Geteuid(), bootID, start, dev, ino)
+	d := store.DaemonDiscovery{
 		SchemaVersion: store.SchemaVersion, APIVersion: "v1", StateDir: paths.StateDir, ConfigDir: paths.ConfigDir,
-		BootID: bootID, UID: os.Geteuid(), PID: pid, Starttime: start, ExeDev: dev, ExeIno: ino,
+		Platform: id.Platform, BootSession: id.BootSession, StartTime: id.StartTime,
+		BootID: id.BootID, UID: id.UID, PID: id.PID, Starttime: id.Starttime, ExeDev: id.ExeDev, ExeIno: id.ExeIno,
 		Listen: listen, Token: token, StartedAt: time.Now().UTC(),
-	}, nil
+	}
+	return d, nil
 }
 
 func (s *Server) removeDiscovery(runtime *store.Root) error {
@@ -403,7 +430,9 @@ func (s *Server) removeDiscovery(runtime *store.Root) error {
 	if err != nil {
 		return err
 	}
-	if disk.PID != s.discovery.PID || disk.Starttime != s.discovery.Starttime || disk.Token != s.discovery.Token {
+	if disk.PID != s.discovery.PID || disk.Starttime != s.discovery.Starttime ||
+		disk.StartTime != s.discovery.StartTime || disk.Platform != s.discovery.Platform ||
+		disk.BootSession != s.discovery.BootSession || disk.BootID != s.discovery.BootID || disk.Token != s.discovery.Token {
 		return nil
 	}
 	return runtime.RemoveFile(store.DaemonDiscoveryFile)
@@ -444,17 +473,16 @@ func (s *Server) handler() http.Handler {
 	api.HandleFunc("GET /v1/core/logs", s.handleCoreLogs)
 	api.HandleFunc("GET /v1/breakers", s.handleBreakers)
 	api.HandleFunc("POST /v1/breakers/{target}/reset", s.handleBreakerReset)
-	api.HandleFunc("/v1/gate/status", v2GetHandler(s.handleGateStatus))
-	api.HandleFunc("GET /v1/gate/audit", s.handleGateAudit)
-	api.HandleFunc("POST /v1/gate/reap", s.handleGateAudit)
-	api.HandleFunc("POST /v1/gate/open", s.handleGateOpen)
-	api.HandleFunc("POST /v1/gate/extend", s.handleGateExtend)
-	api.HandleFunc("POST /v1/gate/close", s.handleGateClose)
-	api.HandleFunc("POST /v1/gate/login", s.handleGateLogin)
-	api.HandleFunc("POST /v1/gate/logout", s.handleGateLogout)
-	api.HandleFunc("/v1/gate/logs", v2GetHandler(s.handleGateLogs))
 	protected := s.authorize(api)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v2/ring/") || r.URL.Path == "/v2/ring" {
+			s.handleRing(w, r)
+			return
+		}
+		if isRetiredGateOrTailscalePath(r.URL.Path) {
+			s.handleRetiredGateOrTailscale(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/v1/") {
 			protected.ServeHTTP(w, r)
 			return
@@ -492,10 +520,9 @@ func (s *Server) handleStopDaemon(w http.ResponseWriter, r *http.Request) {
 		}
 		<-s.shutdown.stopDone
 	}
-	data, err := redactGateResponse(map[string]any{
+	prepareResponse(map[string]any{
 		"stopping": true, "core_preserved": !s.shutdown.stopWithCore, "pid": s.discovery.PID, "starttime": s.discovery.Starttime,
-	}, s.shutdown.stopErr, s.gateResponseSecrets(r.Context()))
-	prepareResponse(data, err).write(w)
+	}, s.shutdown.stopErr).write(w)
 }
 
 func (s *Server) mutation(w http.ResponseWriter, r *http.Request, op func(context.Context) (any, error)) {
@@ -535,7 +562,7 @@ func (s *Server) connectionMutationResponse(ctx context.Context, op func(context
 			s.runtimeMu.Unlock()
 			return prepareResponse(nil, txDiskError(err, "tx_finalization_failed"))
 		}
-		if tx == nil && s.gatePrebind == nil {
+		if tx == nil {
 			data, err := op(ctx)
 			s.runtimeMu.Unlock()
 			return prepareResponse(data, err)
@@ -563,17 +590,6 @@ func (s *Server) runtimeResponse(ctx context.Context, op func(context.Context) (
 	ctx, cancel := s.shutdown.preflight(ctx)
 	defer cancel()
 	s.runtimeMu.Lock()
-	// A receipt request can wait for the current WAL owner to finish its
-	// Gate reservation. Mutations still return a conflict during prebind.
-	for duringDrain != nil && s.gatePrebind != nil && admitted && ctx.Err() == nil {
-		done := s.gatePrebind
-		s.runtimeMu.Unlock()
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
-		s.runtimeMu.Lock()
-	}
 	if !admitted || s.shutdown.preflightCtx.Err() != nil {
 		if duringDrain != nil {
 			res := prepareResponse(duringDrain())
@@ -587,42 +603,14 @@ func (s *Server) runtimeResponse(ctx context.Context, op func(context.Context) (
 		s.runtimeMu.Unlock()
 		return prepareResponse(nil, err)
 	}
-	if s.gatePrebind != nil {
-		s.runtimeMu.Unlock()
-		return prepareResponse(nil, gatePrebindInProgress())
-	}
 	before := s.publishedRuntime.Load()
 	data, err := op(ctx)
 	runtimeChanged := before != s.publishedRuntime.Load()
 	authSeq, coreKey = s.nextEpochSeq(), s.outageCoreComponent()
 	s.runtimeMu.Unlock()
-	// A committed apply owns its Gate reconciliation until the mutation returns.
-	// Gate CLI calls run with runtimeMu released and with their own deadline.
-	gateReconciled := false
-	switch result := data.(type) {
-	case applyResult:
-		if result.gatePublication != nil {
-			result.GateReconcileError = s.reconcileGateAfterApply(ctx, result.gatePublication, result.SnapshotID)
-			data = result
-			gateReconciled = true
-		}
-		if err == nil && result.SnapshotID != "" {
-			result.Readiness = s.publicationReadiness(ctx, result)
-			data = result
-		}
-	case coreStartResult:
-		if result.gatePublication != nil {
-			s.reconcileGateAfterApply(ctx, result.gatePublication, result.SnapshotID)
-			gateReconciled = true
-		}
-	}
-	if runtimeChanged && !gateReconciled && s.gate != nil {
-		reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		err := s.gate.RevokeUnavailableRoutes(reconcileCtx, (daemonGateAdapter{server: s}).PublishedRoutes())
-		cancel()
-		if err != nil {
-			log.Printf("Tailscale Gate after route publication: %s", s.gate.Redact(err.Error()))
-		}
+	if result, ok := data.(applyResult); ok && err == nil && result.SnapshotID != "" {
+		result.Readiness = s.publicationReadiness(ctx, result)
+		data = result
 	}
 	if s.telemetry != nil && (runtimeChanged || (err == nil && duringDrain == nil) || s.hasPendingSettlementHandoffs()) {
 		s.onRuntimeMutationSettled(s.shutdown.preflightCtx, finishEpoch)
@@ -768,13 +756,6 @@ func (s *Server) publishMemory(state store.RuntimeState) {
 	s.current = state
 	published := state
 	published.Routes = maps.Clone(state.Routes)
-	gateCore := &gateCorePublication{snapshot: &published}
-	if published.ActiveSnapshotID != "" && s.state != nil {
-		if runtime, err := core.ReadRuntime(s.state); err == nil && runtime != nil {
-			gateCore.identity = runtime.ProcessIdentity
-		}
-	}
-	s.publishedGateCore.Store(gateCore)
 	s.publishedRuntime.Store(&published)
 	s.probeBudgetMu.Lock()
 	defer s.probeBudgetMu.Unlock()

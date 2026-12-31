@@ -1621,15 +1621,12 @@ func TestV2UnitHealthOutageDaemonListenerLossWhileWaitingForRetirementLock(t *te
 	done := startOutageRequest(t, s)
 	// A second descriptor proves CommitFence passed the pre-lock listener
 	// check and reached the contended lock, even with a slow race build.
-	const fdDir = "/proc/self/fd"
 	lockPath := filepath.Join(s.paths.ConfigDir, ".sub-retire.lock")
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		fds, err := os.ReadDir(fdDir)
-		us1Must(t, err)
 		opened := 0
-		for _, fd := range fds {
-			if path, err := os.Readlink(filepath.Join(fdDir, fd.Name())); err == nil && path == lockPath {
+		for _, path := range openDaemonFDPaths(t) {
+			if path == lockPath {
 				opened++
 			}
 		}

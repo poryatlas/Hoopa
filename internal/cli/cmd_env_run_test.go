@@ -42,6 +42,9 @@ func us3NewCLI(t *testing.T, home string) *us3CLI {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if paths.Root != "" {
+		home = paths.Root
+	}
 	f := &us3CLI{t: t, home: home, paths: paths}
 	f.app = App{Stdout: &f.stdout, Stderr: &f.stderr}
 	return f
@@ -770,7 +773,7 @@ func TestUS3EnvAndRunManagedGuards(t *testing.T) {
 
 func us3BuildHoopa(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	binary := filepath.Join(dir, "hoopa user's ‘’‚‛ bin")
 	cmd := exec.CommandContext(t.Context(), "go", "build", "-mod=vendor", "-o", binary, "./cmd/hoopa")
 	cmd.Dir = "../.."
@@ -814,7 +817,14 @@ func TestUS3EnvAndRunNative(t *testing.T) {
 		var executable string
 		switch shell {
 		case "bash", "zsh":
-			executable = "/bin/" + shell
+			if found, err := exec.LookPath(shell); err == nil {
+				executable, err = filepath.Abs(found)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				executable = "/bin/" + shell
+			}
 		default:
 			found, err := exec.LookPath(shell)
 			if err != nil {
@@ -841,7 +851,7 @@ func TestUS3EnvAndRunNative(t *testing.T) {
 }
 
 func us3RawHelp(t *testing.T, binary string) {
-	cwd := t.TempDir()
+	cwd := canonicalTempDir(t)
 	home := "home with an apostrophe's"
 	for _, mode := range []string{"xdg", "flag", "env"} {
 		t.Run(mode, func(t *testing.T) {
@@ -872,7 +882,7 @@ func us3RawHelp(t *testing.T, binary string) {
 }
 
 func us3NativeShell(t *testing.T, binary, shell, executable, mode string) {
-	cwd := t.TempDir()
+	cwd := canonicalTempDir(t)
 	home := "home with quote's"
 	f := us3NewCLI(t, filepath.Join(cwd, home))
 	a := f.addFixtureRoute(t)

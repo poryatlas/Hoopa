@@ -22,7 +22,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/platform"
@@ -114,7 +113,7 @@ func us6AssertAPIError(t *testing.T, w *httptest.ResponseRecorder, status int, c
 }
 
 func TestUnitHomeRedirectionAndPermissions(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	envHome := filepath.Join(base, "environment")
 	xdgHome := filepath.Join(base, "xdg")
 	t.Setenv("HOOPA_HOME", envHome)
@@ -158,7 +157,7 @@ func TestUnitHomeRedirectionAndPermissions(t *testing.T) {
 	scratch, err := store.OpenRoot(paths.TmpDir, true)
 	us1Must(t, err)
 	defer scratch.Close()
-	bin, _, err := core.OpenMihomoBinary("/bin/true")
+	bin, _, err := core.OpenMihomoBinary(testTrueBinary(t))
 	us1Must(t, err)
 	defer bin.Close()
 	geo := []byte{0x0a, 0x04, 0x0a, 0x02, 'c', 'n'}
@@ -996,8 +995,10 @@ func us6RunControlHelper(args []string) int {
 
 func us6StartControlProcess(t *testing.T, f *us2Fixture, fault string) *us5DaemonProcess {
 	t.Helper()
+	exe, err := os.Executable()
+	us1Must(t, err)
 	p := &us5DaemonProcess{
-		cmd: exec.Command("/proc/self/exe", "_us6-control", f.home, fault), done: make(chan struct{}),
+		cmd: exec.Command(exe, "_us6-control", f.home, fault), done: make(chan struct{}),
 	}
 	var stderr bytes.Buffer
 	p.cmd.Stderr = &stderr
@@ -1143,10 +1144,7 @@ func us6SinkReadinessAndParentDeath(t *testing.T, cli string) {
 		f := us2New(t, cli)
 		// Reap the detached child from this test harness after its worker
 		// daemon is killed. This also verifies that the sink actually exits.
-		var old int32
-		us1Must(t, unix.Prctl(unix.PR_GET_CHILD_SUBREAPER, uintptr(unsafe.Pointer(&old)), 0, 0, 0))
-		us1Must(t, unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0))
-		defer func() { us1Must(t, unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, uintptr(old), 0, 0, 0)) }()
+		defer enableTestChildSubreaper(t)()
 		release := us6HoldSinkLock(t, f.state)
 		defer release()
 		p := us6StartControlProcess(t, f, "normal")

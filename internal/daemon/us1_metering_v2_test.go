@@ -29,7 +29,6 @@ import (
 	"github.com/poryatlas/hoopa/internal/policy"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
-	"golang.org/x/sys/unix"
 )
 
 func TestV2US1MeteringMihomoScenarioA(t *testing.T) {
@@ -912,17 +911,7 @@ func v2MihomoAssertOfflineReadOnly(t *testing.T, f *us1Fixture, commitSeq uint64
 	t.Helper()
 	us1Must(t, os.Chmod(f.paths.StateDir, 0500))
 	defer func() { us1Must(t, os.Chmod(f.paths.StateDir, 0700)) }()
-	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
-	us1Must(t, err)
-	defer unix.Close(fd)
-	const writes = unix.IN_MODIFY | unix.IN_ATTRIB | unix.IN_CLOSE_WRITE | unix.IN_CREATE | unix.IN_DELETE |
-		unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF
-	us1Must(t, filepath.WalkDir(f.home, func(path string, entry os.DirEntry, err error) error {
-		if err == nil && entry.IsDir() {
-			_, err = unix.InotifyAddWatch(fd, path, writes)
-		}
-		return err
-	}))
+	assertNoMutations := watchHomeNoMutations(t, f.home)
 	raw := f.cliJSON(0, "usage", "by-route", "--offline").Data
 	var report meter.UsageResponse
 	us1Must(t, json.Unmarshal(raw, &report))
@@ -931,9 +920,5 @@ func v2MihomoAssertOfflineReadOnly(t *testing.T, f *us1Fixture, commitSeq uint64
 	}
 	v2MihomoAssertExternal(t, raw)
 	v2MihomoAssertCounts(t, report, want)
-	var events [4096]byte
-	n, err := unix.Read(fd, events[:])
-	if !errors.Is(err, unix.EAGAIN) {
-		t.Fatalf("offline CLI filesystem mutation watch: read %d bytes, err=%v, events=%x", n, err, events[:max(n, 0)])
-	}
+	assertNoMutations("offline CLI filesystem mutation watch")
 }

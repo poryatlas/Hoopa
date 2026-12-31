@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const selectUsage = "hoopa select [route-or-pool] <node-or-index|auto>"
+const selectUsage = "hoopa select [route-or-pool] <node-or-index|auto|ring>"
 
 func (a App) selectCommand(inv Invocation, args []string) error {
 	if len(args) != 1 && len(args) != 2 {
@@ -54,10 +54,14 @@ func (a App) selectCommand(inv Invocation, args []string) error {
 	}
 	display := node
 	var reply struct {
-		Now string `json:"now"`
+		Now    string `json:"now"`
+		Synced bool   `json:"selection_synced"`
 	}
 	if json.Unmarshal(data, &reply) == nil && reply.Now != "" {
 		display = reply.Now
+	}
+	if node == "ring" && (reply.Now != "ring" || !reply.Synced) {
+		return errors.New("Ring selection was not confirmed")
 	}
 	return printControlResult(inv, data, fmt.Sprintf("%s selected %s", name, opsCell(display)))
 }

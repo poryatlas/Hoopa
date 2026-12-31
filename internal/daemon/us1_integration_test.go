@@ -52,12 +52,6 @@ func TestMain(m *testing.M) {
 			os.Exit(0)
 		case "_us6-control":
 			os.Exit(us6RunControlHelper(os.Args[2:]))
-		case "_gate-daemon-fixture":
-			if err := runGateDaemonTestProcess(os.Args[2], os.Args[3]); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
-			}
-			os.Exit(0)
 		case "-t":
 			if len(os.Args) == 6 && os.Args[2] == "-d" && os.Args[3] == "/proc/self/fd/3" && os.Args[4] == "-f" && os.Args[5] == "/proc/self/fd/4" {
 				if _, err := os.ReadFile(os.Args[5]); err != nil {
@@ -73,7 +67,7 @@ func TestMain(m *testing.M) {
 			}
 		case "_us1-probe-readonly":
 			runtime.LockOSThread()
-			if err := platform.DropCapabilitiesAndLockNoNewPrivs(); err != nil {
+			if err := dropProbeCapabilities(); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
@@ -615,13 +609,7 @@ func (f *us1Fixture) assertRestrictedCore() {
 	if values["NoNewPrivs"] != "1" {
 		f.t.Fatalf("NoNewPrivs: %q", values["NoNewPrivs"])
 	}
-	for _, mask := range []string{"CapEff", "CapPrm"} {
-		caps, err := strconv.ParseUint(values[mask], 16, 64)
-		us1Must(f.t, err)
-		if caps&(1<<unix.CAP_DAC_OVERRIDE) != 0 {
-			f.t.Fatalf("CAP_DAC_OVERRIDE retained in %s", mask)
-		}
-	}
+	assertRestrictedCoreCapabilities(f.t, values)
 	env, err := os.ReadFile(filepath.Join(proc, "environ"))
 	us1Must(f.t, err)
 	if bytes.Contains(env, []byte("CLASH_CONFIG_STRING=")) {

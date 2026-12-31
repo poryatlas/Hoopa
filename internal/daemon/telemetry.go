@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -12,9 +14,9 @@ import (
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/meter"
 	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/ring"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
-	"golang.org/x/sys/unix"
 )
 
 const telemetryBarrierTimeout = 5 * time.Second
@@ -109,13 +111,13 @@ type meteringCheckpoint struct {
 }
 
 func (s *Server) collectConnections(ctx context.Context, reconciler *meter.Reconciler, runtime *core.CoreRuntimeState, cfg store.EffectiveMeteringConfig, lastCommitted *meteringCheckpoint) error {
-	fd, err := platform.OpenVerifiedPidfd(runtime.ProcessIdentity)
+	fd, err := platform.OpenProcessHandle(runtime.ProcessIdentity)
 	if err != nil {
 		// A stale record is an unexpected loss. Keep the segment so a replacement
 		// sample can disclose the unverified tail.
 		return err
 	}
-	_ = unix.Close(fd)
+	_ = fd.Close()
 	client, err := s.controller(runtime)
 	if err != nil {
 		return err
@@ -327,11 +329,24 @@ func (s *Server) commitConnectionsSample(parentCtx context.Context, reconciler *
 		ProvenanceKnown: pin.known, MeteringCfg: current.EffectiveMetering(),
 		HealthRefreshConfig: &refreshCfg, IncidentSink: s.incidentSink(),
 	}
+	var ringConns []meter.ObservedConnection
 	resolveCtx, stopResolve := context.WithTimeout(ctx, 250*time.Millisecond)
 	for _, connection := range sample.Connections {
-		input.Connections = append(input.Connections, pin.attributeConnection(resolveCtx, connection))
+		obs := pin.attributeConnection(resolveCtx, connection)
+		if obs.TrafficClass == "ring" {
+			ringConns = append(ringConns, obs)
+			continue
+		}
+		input.Connections = append(input.Connections, obs)
 	}
 	stopResolve()
+
+	// Subtract cumulative Ring traffic observed through hoopa-ring-default from
+	// Mihomo core totals BEFORE RecordTickAggregatesTx so Ring bytes never
+	// enter usage_hourly/usage_daily/usage_pool_*, core_unattributed_*, or
+	// markQuotaCoverageTx (incomplete_coverage).
+	ringExclNext, adjUp, adjDown := s.prepareRingMeterExclusion(runtime.ProcessIdentity, sample.UploadTotal, sample.DownloadTotal, ringConns)
+	input.UploadTotal, input.DownloadTotal = adjUp, adjDown
 
 	if err := s.enterTelemetryBarrier(ctx); err != nil {
 		return 0, err
@@ -391,6 +406,8 @@ func (s *Server) commitConnectionsSample(parentCtx context.Context, reconciler *
 	if err := reconciler.IngestTick(ctx, input); err != nil {
 		return 0, err
 	}
+	s.commitRingMeterExclusion(ringExclNext)
+	s.observeRingOutboundCounters(s.ringCounterInstance(runtime), pin.active, ringExclNext)
 	s.collectorInterrupted.Store(false)
 	s.leaveTelemetryBarrier()
 	barrierHeld = false
@@ -417,17 +434,15 @@ func (pin meteringPublication) attributeConnection(ctx context.Context, c core.V
 	if out.ProcessName == "" {
 		out.ProcessName = meteringProcess(ctx, meta)
 	}
+	if slices.Contains(c.Chains, store.RingProxy) {
+		out.TrafficClass, out.NodeName = "ring", store.RingProxy
+		return out
+	}
 	if slices.Contains(c.Chains, "DIRECT") {
 		out.TrafficClass, out.NodeName = "direct", "DIRECT"
 		return out
 	}
 	for _, node := range c.Chains {
-		// The compiler reserves these unnamespaced proxy names for declared
-		// local outbounds. Their usage belongs to the route and pool.
-		if isTailscaleNode(node) {
-			out.TrafficClass, out.NodeName = "proxied", node
-			break
-		}
 		if sub := pin.nodes[node]; sub.registrationID != "" {
 			out.TrafficClass, out.NodeName = "proxied", node
 			out.SubscriptionName, out.RegistrationID = sub.name, sub.registrationID
@@ -437,8 +452,228 @@ func (pin meteringPublication) attributeConnection(ctx context.Context, c core.V
 	return out
 }
 
-func isTailscaleNode(name string) bool {
-	return strings.HasPrefix(name, "hoopa-ts-") && store.ValidateTailscaleProxyName(name) == nil
+type ringConnKey struct{ id, start string }
+
+type ringConnBytes struct{ up, down uint64 }
+
+type ringMeterExclusion struct {
+	initialized   bool
+	core          platform.ProcessIdentity
+	excludedUp    uint64
+	excludedDown  uint64
+	prevSampleUp  uint64
+	prevSampleDn  uint64
+	prevAdjUp     uint64
+	prevAdjDn     uint64
+	live          map[ringConnKey]ringConnBytes
+	byRoute       map[string]ringConnBytes
+	totalSessions uint64
+}
+
+func (s *Server) prepareRingMeterExclusion(coreID platform.ProcessIdentity, sampleUp, sampleDown uint64, ringConns []meter.ObservedConnection) (ringMeterExclusion, uint64, uint64) {
+	s.ringMeterExclMu.Lock()
+	cur := s.ringMeterExcl
+	s.ringMeterExclMu.Unlock()
+
+	if !cur.initialized || cur.core != coreID {
+		cur = ringMeterExclusion{
+			initialized: true,
+			core:        coreID,
+			live:        make(map[ringConnKey]ringConnBytes),
+			byRoute:     make(map[string]ringConnBytes),
+		}
+	}
+	next := ringMeterExclusion{
+		initialized:   true,
+		core:          coreID,
+		excludedUp:    cur.excludedUp,
+		excludedDown:  cur.excludedDown,
+		prevSampleUp:  sampleUp,
+		prevSampleDn:  sampleDown,
+		live:          make(map[ringConnKey]ringConnBytes, len(ringConns)),
+		byRoute:       maps.Clone(cur.byRoute),
+		totalSessions: cur.totalSessions,
+	}
+	if next.byRoute == nil {
+		next.byRoute = make(map[string]ringConnBytes)
+	}
+
+	var deltaUp, deltaDown uint64
+	for _, rc := range ringConns {
+		key := ringConnKey{id: rc.ConnID, start: rc.ConnStart}
+		prev, existed := cur.live[key]
+		if !existed {
+			next.totalSessions++
+		}
+		var du, dd uint64
+		if rc.Upload > prev.up {
+			du = rc.Upload - prev.up
+		}
+		if rc.Download > prev.down {
+			dd = rc.Download - prev.down
+		}
+		next.live[key] = ringConnBytes{up: max(rc.Upload, prev.up), down: max(rc.Download, prev.down)}
+		deltaUp += du
+		deltaDown += dd
+		routeAlias := rc.RouteName
+		if routeAlias == "" {
+			routeAlias = store.RingProxy
+		}
+		rb := next.byRoute[routeAlias]
+		rb.up += du
+		rb.down += dd
+		next.byRoute[routeAlias] = rb
+	}
+
+	next.excludedUp += deltaUp
+	next.excludedDown += deltaDown
+
+	adjUp := uint64(0)
+	if sampleUp > next.excludedUp {
+		adjUp = sampleUp - next.excludedUp
+	}
+	if cur.prevAdjUp > 0 && adjUp < cur.prevAdjUp && sampleUp >= cur.prevSampleUp {
+		// Guard against Mihomo per-connection snapshot skew ahead of global totals.
+		adjUp = cur.prevAdjUp
+		if sampleUp >= adjUp {
+			next.excludedUp = sampleUp - adjUp
+		}
+	}
+	adjDown := uint64(0)
+	if sampleDown > next.excludedDown {
+		adjDown = sampleDown - next.excludedDown
+	}
+	if cur.prevAdjDn > 0 && adjDown < cur.prevAdjDn && sampleDown >= cur.prevSampleDn {
+		adjDown = cur.prevAdjDn
+		if sampleDown >= adjDown {
+			next.excludedDown = sampleDown - adjDown
+		}
+	}
+	next.prevAdjUp = adjUp
+	next.prevAdjDn = adjDown
+	return next, adjUp, adjDown
+}
+
+func (s *Server) commitRingMeterExclusion(next ringMeterExclusion) {
+	s.ringMeterExclMu.Lock()
+	s.ringMeterExcl = next
+	s.ringMeterExclMu.Unlock()
+}
+
+func (s *Server) ringCounterInstance(runtime *core.CoreRuntimeState) string {
+	s.ringCounterMu.Lock()
+	mgr := s.ring
+	s.ringCounterMu.Unlock()
+	if mgr != nil {
+		if id := mgr.Snapshot().InstanceID; id != "" {
+			return id
+		}
+	}
+	if runtime != nil {
+		return fmt.Sprintf("core:%s:%d:%d", runtime.BootID, runtime.PID, runtime.Starttime)
+	}
+	return "ring-local"
+}
+
+func (s *Server) observeRingCountersUpdate(instance string, mutate func(state map[meter.RingCounterKey]meter.RingCounts)) map[meter.RingCounterKey]meter.RingCounts {
+	if instance == "" {
+		return nil
+	}
+	s.ringCounterMu.Lock()
+	defer s.ringCounterMu.Unlock()
+	if s.ringCounterInst != instance || s.ringCounterState == nil {
+		s.ringCounterInst = instance
+		s.ringCounterSeq = 0
+		s.ringCounterState = make(map[meter.RingCounterKey]meter.RingCounts)
+		s.ringCounterTotals = make(map[meter.RingCounterKey]meter.RingCounts)
+	}
+	mutate(s.ringCounterState)
+	s.ringCounterSeq++
+	deltas := s.ringCounters.Observe(instance, s.ringCounterSeq, s.ringCounterState)
+	for k, d := range deltas {
+		cur := s.ringCounterTotals[k]
+		cur.Bytes += d.Bytes
+		cur.Packets += d.Packets
+		cur.Sessions += d.Sessions
+		s.ringCounterTotals[k] = cur
+	}
+	return deltas
+}
+
+func (s *Server) observeRingOutboundCounters(instance string, active *store.RuntimeState, excl ringMeterExclusion) {
+	s.observeRingCountersUpdate(instance, func(state map[meter.RingCounterKey]meter.RingCounts) {
+		state[meter.RingCounterKey{Scope: "outbound", Alias: store.RingProxy, Direction: "tx"}] = meter.RingCounts{Bytes: excl.excludedUp, Sessions: excl.totalSessions}
+		state[meter.RingCounterKey{Scope: "outbound", Alias: store.RingProxy, Direction: "rx"}] = meter.RingCounts{Bytes: excl.excludedDown, Sessions: excl.totalSessions}
+		if active != nil {
+			for routeName := range active.Routes {
+				rb := excl.byRoute[routeName]
+				state[meter.RingCounterKey{Scope: "outbound", Alias: routeName, Direction: "tx"}] = meter.RingCounts{Bytes: rb.up}
+				state[meter.RingCounterKey{Scope: "outbound", Alias: routeName, Direction: "rx"}] = meter.RingCounts{Bytes: rb.down}
+			}
+		}
+		for routeName, rb := range excl.byRoute {
+			state[meter.RingCounterKey{Scope: "outbound", Alias: routeName, Direction: "tx"}] = meter.RingCounts{Bytes: rb.up}
+			state[meter.RingCounterKey{Scope: "outbound", Alias: routeName, Direction: "rx"}] = meter.RingCounts{Bytes: rb.down}
+		}
+	})
+}
+
+func (s *Server) observeRingGateCounters(instance string, gate ring.GateDTO) {
+	if instance == "" || gate.LeaseID == "" {
+		return
+	}
+	s.observeRingCountersUpdate(instance, func(state map[meter.RingCounterKey]meter.RingCounts) {
+		txKey := meter.RingCounterKey{Scope: "gate", Alias: gate.Name, Session: gate.LeaseID, Direction: "tx"}
+		rxKey := meter.RingCounterKey{Scope: "gate", Alias: gate.Name, Session: gate.LeaseID, Direction: "rx"}
+		state[txKey] = meter.RingCounts{Bytes: gate.Counts.AppTXBytes, Sessions: gate.Counts.Allowed}
+		state[rxKey] = meter.RingCounts{Bytes: gate.Counts.AppRXBytes, Sessions: gate.Counts.Allowed}
+	})
+}
+
+func (s *Server) observeRingRelayCounters(instance string, relay *ring.RelayStatusDTO) {
+	if instance == "" || relay == nil {
+		return
+	}
+	s.observeRingCountersUpdate(instance, func(state map[meter.RingCounterKey]meter.RingCounts) {
+		txKey := meter.RingCounterKey{Scope: "relay", Alias: "relay", Direction: "tx"}
+		cur := state[txKey]
+		if relay.OverlayBytesTXDelta != nil {
+			cur.Bytes += *relay.OverlayBytesTXDelta
+		}
+		if relay.PacketsTXDelta != nil {
+			cur.Packets += *relay.PacketsTXDelta
+		}
+		if relay.ActiveCount != nil {
+			cur.Sessions += *relay.ActiveCount
+		}
+		state[txKey] = cur
+		if dd := relay.DirectionalDeltas; dd != nil {
+			abKey := meter.RingCounterKey{Scope: "relay", Alias: "relay", Direction: "a_to_b"}
+			ab := state[abKey]
+			if dd.ClientAToBOverlayBytesTXDelta != nil {
+				ab.Bytes += *dd.ClientAToBOverlayBytesTXDelta
+			}
+			if dd.ClientAToBPacketsTXDelta != nil {
+				ab.Packets += *dd.ClientAToBPacketsTXDelta
+			}
+			state[abKey] = ab
+			baKey := meter.RingCounterKey{Scope: "relay", Alias: "relay", Direction: "b_to_a"}
+			ba := state[baKey]
+			if dd.ClientBToAOverlayBytesTXDelta != nil {
+				ba.Bytes += *dd.ClientBToAOverlayBytesTXDelta
+			}
+			if dd.ClientBToAPacketsTXDelta != nil {
+				ba.Packets += *dd.ClientBToAPacketsTXDelta
+			}
+			state[baKey] = ba
+		}
+	})
+}
+
+func (s *Server) ringCounterSnapshot() map[meter.RingCounterKey]meter.RingCounts {
+	s.ringCounterMu.Lock()
+	defer s.ringCounterMu.Unlock()
+	return maps.Clone(s.ringCounterTotals)
 }
 
 func extractExplicitPool(chains []string) string {
@@ -636,9 +871,9 @@ func routeInventoryCoreReason(health string, runtime *core.CoreRuntimeState) (st
 	if runtime == nil {
 		return "core_stopped", nil
 	}
-	fd, err := platform.OpenVerifiedPidfd(runtime.ProcessIdentity)
+	fd, err := platform.OpenProcessHandle(runtime.ProcessIdentity)
 	if err == nil {
-		unix.Close(fd)
+		fd.Close()
 		return "", nil
 	}
 	if !core.IsStaleProcess(err) {

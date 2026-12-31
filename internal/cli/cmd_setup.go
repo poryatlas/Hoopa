@@ -15,11 +15,12 @@ import (
 
 	"github.com/poryatlas/hoopa/internal/deps"
 	"github.com/poryatlas/hoopa/internal/envfmt"
+	"github.com/poryatlas/hoopa/internal/ring"
 	"github.com/poryatlas/hoopa/internal/store"
 	"golang.org/x/sys/unix"
 )
 
-const setupUsage = "hoopa setup [--interactive] [--scenario auto|external|managed|gate|outbound|host] [--install-deps] [--shell bash|zsh|fish] [--service] [--dry-run]"
+const setupUsage = "hoopa setup [--interactive] [--scenario auto|external|managed] [--install-deps] [--shell bash|zsh|fish] [--service] [--dry-run]"
 
 type setupOptions struct {
 	Scenario string `json:"scenario"`
@@ -44,7 +45,7 @@ func promptSetup(inv Invocation, opts *setupOptions) error {
 		dest   *string
 		choice *bool
 	}{
-		{"Scenario (auto/external/managed/gate/outbound/host)", &opts.Scenario, nil},
+		{"Scenario (auto/external/managed)", &opts.Scenario, nil},
 		{"Install required official packages and select them (yes/no)", nil, &opts.Install},
 		{"Shell integration (bash/zsh/fish, empty to skip)", &opts.Shell, nil},
 		{"Install the systemd user unit without starting it (yes/no)", nil, &opts.Service},
@@ -113,7 +114,7 @@ func setupCommand(inv Invocation, args []string) error {
 	var packages []deps.Result
 	if opts.Install {
 		for _, b := range report.Binaries {
-			if !b.Required || b.Name == "tailscaled" {
+			if !b.Required {
 				continue
 			}
 			result, err := deps.Manage(ctx, inv.Paths, deps.Request{Action: "install", Tool: b.Name, DryRun: opts.DryRun})
@@ -130,12 +131,17 @@ func setupCommand(inv Invocation, args []string) error {
 		}
 	}
 	created := false
+	ringStateInitialized := false
 	if !opts.DryRun {
 		err := inv.Paths.InitConfig()
 		if err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 		created = err == nil
+		ringStateInitialized, err = initFreshRingState(ctx, inv.Paths)
+		if err != nil {
+			return err
+		}
 		if opts.Shell != "" {
 			if err := setupShell(inv.Paths, opts.Shell, false); err != nil {
 				return err
@@ -154,12 +160,17 @@ func setupCommand(inv Invocation, args []string) error {
 		"auto":     "Review hoopa config show and hoopa deps check before declaring routes.",
 		"external": "Add an external route with hoopa route add NAME --type external --url URL.",
 		"managed":  "Declare a route, then review hoopa apply --dry-run before publishing.",
-		"gate":     "Configure userspace mode, start the daemon, then run hoopa tailscale login.",
-		"outbound": "Enable userspace outbound, add a pinned route, apply, then run hoopa tailscale login.",
-		"host":     "Check operator access before selecting host mode.",
 	}[opts.Scenario]
 	if inv.JSON {
-		return WriteSuccess(inv.Stdout, map[string]any{"options": opts, "config_created": created, "dependencies": report, "packages": packages, "unit": unit, "next": next})
+		return WriteSuccess(inv.Stdout, map[string]any{
+			"options":                opts,
+			"config_created":         created,
+			"ring_state_initialized": ringStateInitialized,
+			"dependencies":           report,
+			"packages":               packages,
+			"unit":                   unit,
+			"next":                   next,
+		})
 	}
 	fmt.Fprintf(inv.Stdout, "Setup dry_run=%t config_created=%t (preserve existing config) scenario=%s dependencies_ready=%t shell=%q\n", opts.DryRun, created, opts.Scenario, report.Ready, opts.Shell)
 	for _, p := range packages {
@@ -177,6 +188,63 @@ func setupCommand(inv Invocation, args []string) error {
 	return err
 }
 
+// initFreshRingState initializes durable Ring safety state only for a
+// confirmed clean workspace with no existing state/ring directory and no
+// legacy v0.3 Tailscale/Gate traces, preserving both existing Ring state and
+// the legacy migration interlock.
+func initFreshRingState(ctx context.Context, paths store.Paths) (bool, error) {
+	if _, err := os.Lstat(paths.RingStateDir()); err == nil {
+		return false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	lock, err := paths.LockConfigContext(ctx, false)
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+	if _, err := os.Lstat(paths.RingStateDir()); err == nil {
+		return false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	for _, legacyPath := range []string{
+		filepath.Join(paths.ConfigDir, store.TailscaleFile),
+		filepath.Join(paths.StateDir, "tailscale"),
+		filepath.Join(paths.StateDir, store.GateStateFile),
+		filepath.Join(paths.StateDir, "gates"),
+		filepath.Join(paths.StateDir, "gate-pending"),
+		filepath.Join(paths.RuntimeDir, "tailscale-gate.sock"),
+	} {
+		if _, err := os.Lstat(legacyPath); err == nil || !errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+	}
+	report, err := ring.ScanLegacyWorkspace(ctx, ring.ScanOptions{Paths: paths})
+	if err != nil {
+		return false, err
+	}
+	if !report.Ready || report.LegacyPresent == nil || *report.LegacyPresent || len(report.Blockers) != 0 {
+		return false, nil
+	}
+	state, err := store.OpenRoot(paths.StateDir, true)
+	if err != nil {
+		return false, err
+	}
+	defer state.Close()
+	ringStore, err := store.InitializeRingState(state)
+	if errors.Is(err, fs.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := ringStore.Close(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Append one complete marked block under flock. Never rewrite, source, or
 // change the mode of an existing startup file.
 func setupShell(paths store.Paths, shell string, dry bool) error {
@@ -188,7 +256,11 @@ func setupShell(paths store.Paths, shell string, dry bool) error {
 			dir = os.Getenv("ZDOTDIR")
 		}
 	case "fish":
-		dir, err = os.UserConfigDir()
+		if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+			dir, err = xdg, nil
+		} else {
+			dir, err = os.UserConfigDir()
+		}
 		name = "fish/conf.d/hoopa.fish"
 	default:
 		return commandUsage("Unknown shell", setupUsage)
