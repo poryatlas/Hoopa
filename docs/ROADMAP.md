@@ -15,7 +15,7 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 | **v0.2.1** | Practical Daily-Use Readiness (Subscription Compatibility, GFWList, Route Failover & Rule Modes) | Linux SSH |
 | **v0.2.2** | Multi-Target Routing, Named Outbound Pools, Controlled Rule-Sets & Traffic Guardrails | Linux SSH |
 | **v0.3** | Extensible Profiles, Layered Diagnostics & Userspace Tailscale | Linux SSH |
-| **v1.0** | Linux SSH stability and Mihomo migration | Linux SSH |
+| **v1.0** | Hoopa Ring Optional Plugin, Strict Security Controls, Diagnostics & Linux/macOS Dual-Platform Parity | Linux (`amd64`/`arm64`) & macOS (`arm64`/`amd64`) |
 | **Future** | Optional platforms, frontends and integrations | Based on demand |
 
 ---
@@ -150,7 +150,7 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
   - Guide first use with `setup`, `config set` and user units. Add bounded verified history, runtime undo and opt-in cold restoration.
   - Audit Gate mappings and retry cleanup, report delivery health and deduplicate replay, and check, back up and restore telemetry offline. Follow the [migration](LINUX-SSH.md) and [recovery](RECOVERY.md) guides before release.
 
-> **Scope decisions**: Cross-route AI model catalog/streaming `diff` is intentionally outside Hoopa's network control-plane boundary. Interactive UI clients (`hoopa-ring.nvim`, standalone TUI) are decoupled from v0.3 so the standalone CLI ships clean and battle-tested first.
+> **Scope decisions**: Cross-route AI model catalog/streaming `diff` is intentionally outside Hoopa's network control-plane boundary. Interactive UI clients (`hoopa.nvim`, standalone TUI) are decoupled from v0.3 so the standalone CLI ships clean and battle-tested first.
 
 ### Exit Criteria
 - Updating a route port or upstream in Hoopa propagates automatically to all saved `exec` / `--launch` invocations (built-in and custom `env.profiles`) with zero edits to external configs.
@@ -160,33 +160,41 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 
 ---
 
-## v1.0 — Linux SSH Stability and Mihomo Migration
+## v1.0 — Hoopa Ring Optional Plugin, Security Controls, Diagnostics & Linux/macOS Parity
 
-Make it possible to move an existing Linux SSH workstation to Hoopa while keeping a working rollback path.
+Deliver dual-platform Linux (`amd64`, `arm64`) and macOS (`arm64`, `amd64`) native support while replacing v0.3's external `tailscaled` orchestration with the optional, on-demand `hoopa-ring` companion plugin (`hoopa ring`).
 
 ### Deliverables
-- Import subscriptions, local allowlists and blocklists, GFWList settings and preferences from existing Mihomo profiles and management scripts.
-- Allow both setups to run side by side on separate ports during the transition and provide a one-step rollback.
+- **Optional On-Demand `hoopa-ring` Companion Plugin & Dynamic Routing**:
+  - Keep core `hoopa` lean with zero Tailnet dependencies (`0` `tailscale.com` packages in root closure); install release-matched `hoopa-ring` on demand via `hoopa deps install hoopa-ring` over private bidirectional-HMAC UDS IPC.
+  - Unified `hoopa ring` CLI, `config/ring.yaml` v2, and authenticated loopback `/v2/ring/*` Control API supporting automatic `rule-routed` (`ring: auto` + `ring_domains`), selector-switched (`hoopa select <route> ring`), and dedicated `pinned` (`target: ring`) routes with zero Mihomo reloads on Ring toggles and strict Fail-Closed netstack-only Peer TCP dialing.
+- **Three-Switch Security Controls, Bounded Gates & Opt-In Private Peer Relay**:
+  - Independent default-off `outbound`, `inbound`, and `relay` switches with persistent `lockdown`/`unlock`, five-level lifecycle precedence, recurring timezone/DST schedule windows, idle auto-stop suppression, and dual-clock sleep/wake safety.
+  - Time-bounded loopback TCP inbound Gates (`hoopa ring open|list|extend|close|audit`) with 3-layer `WhoIs` allowlists, CAS revision guards, and reserved proxy/control port exclusions, plus opt-in private Peer Relay with 3-way revocation proofs and mandatory pre-sleep barrier.
+- **Continuous Diagnostics, SQLite v1→v2 Telemetry & Safe v0.3 Migration**:
+  - Six-state path classification, 15 deterministic root-cause rules, layered L0–L6 + Relay `hoopa ring doctor`, bounded multi-frame `/v2/ring/watch`, redacted alerts, and isolated `ring` / `ring_peer` telemetry with zero double-counting.
+  - Mandatory legacy Serve cleanup interlock (`hoopa ring migrate --dry-run` / `--apply` with verified transition receipt and zero `--force` bypass), followed by clean retirement of legacy `hoopa tailscale` / `hoopa gate` / external `tailscaled` orchestration.
+- **Native Linux & macOS Dual-Architecture Parity**:
+  - Native `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `darwin/amd64` support with official checksum-verified Mihomo (`debug/elf` and thin `debug/macho`), zero-CGO `libproc`/`kqueue`/APFS safety primitives, foreground `hoopa daemon run`, and verified controlled restart/LKG rollback on macOS.
+  - Side-by-side Mihomo workstation migration and rollback path on Linux SSH.
 
 ### Exit Criteria
-- Verify `env`, `run`, multi-route switching, metering, health alerts, `doctor` and userspace Tailscale on Linux SSH.
-- With the old scripts stopped, verify subscription refresh, recovery after a failed update and daily multi-route use. Confirm that the previous setup can be restored.
+- Offline dual-module Go `1.27.4` gate (`scripts/offline-gate.sh`), SC-001 footprint checks (`scripts/bench-footprint.sh`), isolated multi-process Tier 2 tests, and native Tier 3 verification pass across claimed Linux (`amd64`/`arm64`) and macOS (`arm64`/`amd64`) targets (unverified targets remain labeled preview/unverified).
+- Opted-in Tier 4 live Tailnet validation (including 3-node Peer Relay) is reported separately from offline/isolated tiers.
 
 ---
 
 ## Future — Optional Extensions
 
-### Native macOS and Windows support
+### Native Windows support
 
-Evaluate each platform independently as demand for local use grows. Both ports are unscheduled and outside the v1.0 acceptance criteria. This roadmap supersedes earlier platform schedules in feature specs.
-
-Before declaring support, verify permissions, process execution, local control channels, routing and Tailscale on the target OS. The [PRD](PRD.md#cross-platform-support-matrix) describes the platform requirements.
+Evaluate native Windows support independently as demand grows. It remains unscheduled and outside the v1.0 acceptance criteria. Before declaring support, verify permissions, process execution, local control channels, routing, and Ring isolation natively on Windows. The [PRD](PRD.md#cross-platform-support-matrix) describes the platform requirements.
 
 ### Frontends and integrations
 
 Optional clients use the existing local Control API and leave routing decisions to Hoopa.
 
-- **Neovim Route-Control Client (`hoopa-ring.nvim`)**: Thin optional Lua client under `clients/nvim/` (`lazy.nvim` `subdir`-ready) with splits for routes, groups/nodes (cancelable latency probes), active connections, usage/quota summaries, Tailscale gates, logs, fuzzy search, and register yanking.
+- **Neovim Route-Control Client (`hoopa.nvim`)**: Thin optional Lua client under `clients/nvim/` (`lazy.nvim` `subdir`-ready) with splits for routes, groups/nodes (cancelable latency probes), active connections, usage/quota summaries, Ring status/Gates, logs, fuzzy search, and register yanking.
 - **Standalone Lean Go TUI**: Keyboard-first multi-pane terminal UI for Neovim-less SSH hosts (no mouse-selection hijacking, narrow-pane layout, ASCII fallback).
 - **Lightweight Web Console**: Optional embedded static Web UI accessible via SSH port forwarding or a temporary Tailscale Gate for remote visual dashboards.
 - **Additional Notification Integrations**: Native OS desktop notifications and additional webhook templates as workflows evolve.
