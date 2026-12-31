@@ -14,7 +14,7 @@
 
 **Finding**. [env resolve and show](../../internal/cli/cmd_env.go) and [run](../../internal/cli/cmd_run.go) share [Resolver.Resolve](../../internal/route/resolver.go). Managed endpoints come from published state with transaction, selector taint, ownership and generation checks. The daemon may be stopped while the core survives. External declarations have name reservation and type guards. Resolution alone does not test the network.
 
-[envfmt](../../internal/envfmt/show.go) already emits Cursor/Node and Pi extras, Docker, shell, dotenv/IDE and an ACP command/args template. Only the ACP template already calls `run` on each launch. `ChildEnvironment` currently replaces the eight proxy variables and `HOOPA_ROUTE`. [Linux exec](../../internal/platform/exec_linux.go) preserves stdio and exit semantics.
+[envfmt](../../internal/envfmt/show.go) already emits Cursor/Node and Pi extras, Docker, shell, dotenv/IDE and an ACP command/args template. Only the ACP template already calls `run` on each launch. `ChildEnvironment` currently replaces the eight proxy variables and `HOOPA_ROUTE`. [Unix exec](../../internal/platform/exec_unix.go) preserves stdio and exit semantics.
 
 **Decision**. Add explicit profiles to `run` and a reusable launch form to `env show`. Keep original targets and static output. Reuse the ACP invocation builder's absolute executable and optional home root. XDG callers must preserve their environment. ACP transport and agent-specific proxy settings can share one argv. Use standard proxy variables for Codex and Claude until client-specific behavior is demonstrated. Profile-specific extras are Hoopa's injection contract. Actual support by each installed client remains Tier 3 evidence.
 
