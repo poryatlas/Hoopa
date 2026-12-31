@@ -68,7 +68,11 @@ func TestUnitLogReaderRequiresPrivatePaths(t *testing.T) {
 			case "sticky_file":
 				geoTestMust(t, os.Chmod(filepath.Join(path, logDir, logFile), store.PrivateFileMode|os.ModeSticky))
 			case "setgid_file":
-				geoTestMust(t, os.Chmod(filepath.Join(path, logDir, logFile), store.PrivateFileMode|os.ModeSetgid))
+				// Under Darwin /private/tmp, new files inherit group wheel (gid 0),
+				// which silently drops S_ISGID on chmod unless owned by the caller's GID.
+				p := filepath.Join(path, logDir, logFile)
+				geoTestMust(t, os.Chown(p, -1, os.Getegid()))
+				geoTestMust(t, os.Chmod(p, store.PrivateFileMode|os.ModeSetgid))
 			case "setuid_file":
 				geoTestMust(t, os.Chmod(filepath.Join(path, logDir, logFile), store.PrivateFileMode|os.ModeSetuid))
 			case "sticky_backup":

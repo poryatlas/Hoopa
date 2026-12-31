@@ -168,7 +168,7 @@ func startPersistentRing(t *testing.T, m *Manager, first *retryTestPluginStatefu
 
 func TestManagerBoundedRestartRetries(t *testing.T) {
 	const ringYAML = "schema_version: v2\nmode: outbound-only\nnode: {tailnet_id: tn, magic_dns_suffix: lab.ts.net}\n"
-	backoffs := []time.Duration{25 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond}
+	backoffs := []time.Duration{30 * time.Millisecond, 90 * time.Millisecond, 270 * time.Millisecond}
 	m, initial := newRetryFixture(t, ringYAML, backoffs)
 	startPersistentRing(t, m, initial)
 

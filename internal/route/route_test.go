@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -479,7 +480,11 @@ func TestUnitRouteSelectorTaintStableGeneration(t *testing.T) {
 	if got, err := proc.IsTainted("hoopa-route::managed"); got || err != nil {
 		t.Fatalf("dead PID taint: %t, %v", got, err)
 	}
-	taint.Starttime++
+	if runtime.GOOS == "darwin" {
+		taint.StartTime++
+	} else {
+		taint.Starttime++
+	}
 	writeRouteJSON(t, root, "selector-taint.json", taint)
 	proc.Alive = func(route.CoreIdentity) (bool, error) {
 		t.Fatal("taint from previous PID identity should be ignored")
@@ -506,12 +511,15 @@ func TestUnitRouteSelectorTaintStableGeneration(t *testing.T) {
 
 func TestUnitRouteResolverInvalidVisibilityArrays(t *testing.T) {
 	declared := route.Route{Name: "managed", Type: route.Pinned}
+	taintRecord := map[string]any{"boot_id": "fixture", "pid": 12345, "starttime": 500}
+	if runtime.GOOS == "darwin" {
+		taintRecord = map[string]any{"boot_session": "fixture", "pid": 12345, "start_time": 500}
+	}
 	for _, tc := range []struct {
 		file, field, reason string
 		record              map[string]any
 	}{
-		{"selector-taint.json", "tainted_groups", "selector_write_unconfirmed",
-			map[string]any{"boot_id": "fixture", "pid": 12345, "starttime": 500}},
+		{"selector-taint.json", "tainted_groups", "selector_write_unconfirmed", taintRecord},
 		{store.ApplyTxFile, "affected_routes", "apply_in_progress",
 			map[string]any{"tx_id": "fixture", "candidate_route_names": []string{}}},
 		{store.ApplyTxFile, "candidate_route_names", "apply_in_progress",

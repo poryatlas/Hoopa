@@ -176,39 +176,27 @@ func RunTrial(ctx context.Context, t Trial, watch func(context.Context, int) err
 	return result, cause
 }
 
-// TrialPort holds a non-listening, exclusive IPv4 bind for a negative control.
+// TrialPort holds an exclusive IPv4 reservation for a negative control whose
+// endpoint actively refuses TCP connections while reserved.
 type TrialPort struct {
 	fd       int
+	peer     net.Conn
 	endpoint netip.AddrPort
-}
-
-func ReserveTrialPort() (*TrialPort, error) {
-	fd, err := trialSocket()
-	if err != nil {
-		return nil, err
-	}
-	addr := [4]byte{127, 0, 0, 1}
-	if err := unix.Bind(fd, &unix.SockaddrInet4{Addr: addr}); err != nil {
-		unix.Close(fd)
-		return nil, err
-	}
-	bound, err := unix.Getsockname(fd)
-	a, ok := bound.(*unix.SockaddrInet4)
-	if err != nil || !ok || a.Port == 0 || a.Addr != addr {
-		unix.Close(fd)
-		return nil, unix.EADDRNOTAVAIL
-	}
-	return &TrialPort{fd: fd, endpoint: netip.AddrPortFrom(netip.AddrFrom4(addr), uint16(a.Port))}, nil
 }
 
 func (p *TrialPort) Endpoint() netip.AddrPort { return p.endpoint }
 
 func (p *TrialPort) Close() error {
-	if p.fd < 0 {
-		return nil
+	var err error
+	if p.fd >= 0 {
+		closeTrialSocket(p.fd)
+		err = unix.Close(p.fd)
+		p.fd = -1
 	}
-	err := unix.Close(p.fd)
-	p.fd = -1
+	if p.peer != nil {
+		err = errors.Join(err, p.peer.Close())
+		p.peer = nil
+	}
 	return err
 }
 

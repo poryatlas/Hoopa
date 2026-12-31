@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -299,8 +300,19 @@ func TestUnitStorePinnedStaging(t *testing.T) {
 	if _, err := root.OpenPinnedSubdirFD("."); !errors.Is(err, ErrValidation) {
 		t.Fatalf("pinned unrelated directory: %v", err)
 	}
+	if runtime.GOOS == "darwin" {
+		// APFS requires write permission on a directory being renamed.
+		if err := home.SetDirMode(PrivateDirMode); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := root.Rename("mihomo-home", "original-home"); err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "darwin" {
+		if err := home.SetDirMode(ReadOnlyDirMode); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := root.Rename("mihomo.yaml", "original.yaml"); err != nil {
 		t.Fatal(err)

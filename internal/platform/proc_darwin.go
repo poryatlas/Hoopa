@@ -232,6 +232,31 @@ func TCPListenConflict(endpoint netip.AddrPort) (bool, error) {
 	return TCPListenConflictContext(context.Background(), endpoint)
 }
 
+func bindListenConflict(family int, sa unix.Sockaddr, v6Only *int) (bool, error) {
+	fd, err := unix.Socket(family, unix.SOCK_STREAM, unix.IPPROTO_TCP)
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(fd)
+	unix.CloseOnExec(fd)
+	// SO_REUSEADDR (without SO_REUSEPORT) ignores TIME_WAIT residues left by a
+	// just-stopped core while still failing with EADDRINUSE against an active
+	// listener bound to the same address.
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		return false, err
+	}
+	if v6Only != nil {
+		if err := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, *v6Only); err != nil {
+			return false, err
+		}
+	}
+	err = unix.Bind(fd, sa)
+	if errors.Is(err, unix.EADDRINUSE) {
+		return true, nil
+	}
+	return false, err
+}
+
 func TCPListenConflictContext(ctx context.Context, endpoint netip.AddrPort) (bool, error) {
 	if !loopbackEndpoint(endpoint) {
 		return false, unix.EINVAL
@@ -239,27 +264,28 @@ func TCPListenConflictContext(ctx context.Context, endpoint netip.AddrPort) (boo
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	// No SO_REUSEADDR or SO_REUSEPORT. Ask the kernel about conflicts,
-	// including wildcards and dual-stack listeners that cover this address.
-	family := unix.AF_INET6
-	var sa unix.Sockaddr
+	port := int(endpoint.Port())
 	if endpoint.Addr().Is4() {
-		family = unix.AF_INET
-		sa = &unix.SockaddrInet4{Port: int(endpoint.Port()), Addr: endpoint.Addr().As4()}
-	} else {
-		sa = &unix.SockaddrInet6{Port: int(endpoint.Port()), Addr: endpoint.Addr().As16()}
+		if busy, err := bindListenConflict(unix.AF_INET, &unix.SockaddrInet4{Port: port, Addr: endpoint.Addr().As4()}, nil); busy || err != nil {
+			return busy, errors.Join(err, ctx.Err())
+		}
+		if busy, err := bindListenConflict(unix.AF_INET, &unix.SockaddrInet4{Port: port}, nil); busy || err != nil {
+			return busy, errors.Join(err, ctx.Err())
+		}
+		v6Dual := 0
+		if busy, err := bindListenConflict(unix.AF_INET6, &unix.SockaddrInet6{Port: port}, &v6Dual); busy || err != nil {
+			return busy, errors.Join(err, ctx.Err())
+		}
+		return false, ctx.Err()
 	}
-	fd, err := unix.Socket(family, unix.SOCK_STREAM, unix.IPPROTO_TCP)
-	if err != nil {
-		return false, err
+	v6Only := 1
+	if busy, err := bindListenConflict(unix.AF_INET6, &unix.SockaddrInet6{Port: port, Addr: endpoint.Addr().As16()}, &v6Only); busy || err != nil {
+		return busy, errors.Join(err, ctx.Err())
 	}
-	defer unix.Close(fd)
-	unix.CloseOnExec(fd)
-	err = unix.Bind(fd, sa)
-	if errors.Is(err, unix.EADDRINUSE) {
-		return true, nil
+	if busy, err := bindListenConflict(unix.AF_INET6, &unix.SockaddrInet6{Port: port}, &v6Only); busy || err != nil {
+		return busy, errors.Join(err, ctx.Err())
 	}
-	return false, errors.Join(err, ctx.Err())
+	return false, ctx.Err()
 }
 
 func VerifyTCPListenerContext(ctx context.Context, id ProcessIdentity, endpoint netip.AddrPort) (bool, error) {

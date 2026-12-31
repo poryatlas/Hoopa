@@ -57,7 +57,7 @@ func writeDoctor(ctx context.Context, out io.Writer, data []byte, interruption b
 	if kind == unix.S_IFIFO || kind == unix.S_IFCHR && isDoctorTerminal(fd) {
 		// Open a separate file description. Setting O_NONBLOCK on a dup
 		// would also change the flags of the invoking shell.
-		private, err := unix.Open(platform.DescriptorPath(fd), unix.O_WRONLY|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
+		private, err := platform.OpenPrivateOutputFD(fd)
 		if err == nil {
 			defer unix.Close(private)
 			fd = private
@@ -80,7 +80,7 @@ func writeDoctor(ctx context.Context, out io.Writer, data []byte, interruption b
 			return reportedExit(ExitRuntime)
 		}
 		if ready > 0 {
-			block := data[:min(4096, len(data))]
+			block := data[:min(platform.PipeAtomicWrite, len(data))]
 			var n int
 			if kind == unix.S_IFSOCK {
 				n, err = unix.SendmsgN(fd, block, nil, nil, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)

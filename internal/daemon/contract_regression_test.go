@@ -167,9 +167,65 @@ func (f *contractAPI) checkResponse(name string, status int, rec *httptest.Respo
 	if rec.Code != status || rec.Header().Get("Content-Type") != "application/json; charset=utf-8" {
 		f.t.Fatalf("%s HTTP %d (%s), want HTTP %d (JSON)\n%s", name, rec.Code, rec.Header().Get("Content-Type"), status, rec.Body)
 	}
+	body := f.normalize("", readContractJSON(f.t, rec.Body.Bytes()))
+	if obj, ok := body.(map[string]any); ok {
+		projectDarwinControlResponse(f.t, name, obj)
+	}
 	checkAPIGolden(f.t, "control/"+name, map[string]any{
-		"status": json.Number(strconv.Itoa(rec.Code)), "body": f.normalize("", readContractJSON(f.t, rec.Body.Bytes())),
+		"status": json.Number(strconv.Itoa(rec.Code)), "body": body,
 	})
+}
+
+// projectDarwinControlResponse strictly verifies Darwin's controlled-restart
+// counts (same-PID Mihomo reload is intentionally unavailable on Darwin) before
+// projecting onto the shared v0.1 Linux golden shape.
+func projectDarwinControlResponse(t *testing.T, name string, body map[string]any) {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	assertAndProject := func(m map[string]any, wantStarts, wantReloads, projStarts, projReloads int) {
+		t.Helper()
+		if got, _ := m["starts"].(json.Number); got != json.Number(strconv.Itoa(wantStarts)) {
+			t.Fatalf("%s darwin starts = %v, want %d", name, m["starts"], wantStarts)
+		}
+		if got, _ := m["reloads"].(json.Number); got != json.Number(strconv.Itoa(wantReloads)) {
+			t.Fatalf("%s darwin reloads = %v, want %d", name, m["reloads"], wantReloads)
+		}
+		m["starts"] = json.Number(strconv.Itoa(projStarts))
+		m["reloads"] = json.Number(strconv.Itoa(projReloads))
+	}
+	switch name {
+	case "apply-new-route-error":
+		errObj, _ := body["error"].(map[string]any)
+		details, _ := errObj["details"].(map[string]any)
+		assertAndProject(details, 2, 0, 0, 2)
+	case "receipt-new-route":
+		data, _ := body["data"].(map[string]any)
+		rec, _ := data["record"].(map[string]any)
+		assertAndProject(rec, 2, 0, 0, 2)
+		errObj, _ := rec["error"].(map[string]any)
+		details, _ := errObj["details"].(map[string]any)
+		assertAndProject(details, 2, 0, 0, 2)
+	case "apply-port-migration-error":
+		errObj, _ := body["error"].(map[string]any)
+		details, _ := errObj["details"].(map[string]any)
+		assertAndProject(details, 2, 0, 1, 2)
+	case "receipt-port-migration":
+		data, _ := body["data"].(map[string]any)
+		rec, _ := data["record"].(map[string]any)
+		assertAndProject(rec, 2, 0, 1, 2)
+		errObj, _ := rec["error"].(map[string]any)
+		details, _ := errObj["details"].(map[string]any)
+		assertAndProject(details, 2, 0, 1, 2)
+	case "core-start-recovered":
+		data, _ := body["data"].(map[string]any)
+		assertAndProject(data, 2, 0, 2, 1)
+	case "receipt-core-start-recovered":
+		data, _ := body["data"].(map[string]any)
+		rec, _ := data["record"].(map[string]any)
+		assertAndProject(rec, 2, 0, 2, 1)
+	}
 }
 
 func (f *contractAPI) checkDisk(name string, root *store.Root, file string) {
@@ -969,7 +1025,8 @@ func TestContractRegressionControlAPIReceipts(t *testing.T) {
 			f.check("receipt-"+tc.name, 200, http.MethodGet, "/v1/apply/last", "")
 			next, err := core.ReadRuntime(f.server.state)
 			us1Must(t, err)
-			if next == nil || (next.PID != prior.PID) != tc.migrate {
+			expectNewPID := tc.migrate || runtime.GOOS == "darwin"
+			if next == nil || (next.PID != prior.PID) != expectNewPID {
 				t.Fatalf("unexpected PID after rollback: old %d, new %+v", prior.PID, next)
 			}
 		})
@@ -990,9 +1047,13 @@ func TestContractRegressionControlAPIReceipts(t *testing.T) {
 		f := newContractLifecycle(t)
 		f.applyInitial()
 		f.check("core-stop-drained", 200, http.MethodPost, "/v1/core/stop", "{}")
-		// Initial verification and hot rollback each read the selector
+		// Initial verification and (on Linux) hot rollback each read the selector
 		// twice (before PUT and at read-back). A fresh PID then verifies it.
-		f.failSelectorReads(4)
+		if runtime.GOOS == "darwin" {
+			f.failSelectorReads(2)
+		} else {
+			f.failSelectorReads(4)
+		}
 		f.check("core-start-recovered", 200, http.MethodPost, "/v1/core/start", "{}")
 		f.check("receipt-core-start-recovered", 200, http.MethodGet, "/v1/apply/last", "")
 	})
