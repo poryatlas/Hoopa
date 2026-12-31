@@ -145,3 +145,55 @@ func dockerSnippet(resolved route.ResolvedRoute, override *string) (string, erro
 	snippet.WriteString("  IMAGE [COMMAND...]\n")
 	return snippet.String(), nil
 }
+
+// ValidateRingNoProxy checks the effective published list shared by Show,
+// shell activation and child environments. Never resolve host names here.
+func ValidateRingNoProxy(entries, domains []string, pinned bool) error {
+	protected := []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48"), netip.MustParsePrefix("::ffff:100.64.0.0/106")}
+	invalid := fmt.Errorf("%w: NO_PROXY would bypass a protected Ring destination", store.ErrValidation)
+	for _, entry := range entries {
+		for _, raw := range strings.FieldsFunc(entry, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+			name := strings.ToLower(raw)
+			if pinned && name != "localhost" && name != "127.0.0.1" && name != "::1" && name != "[::1]" {
+				return invalid
+			}
+			if host, _, err := net.SplitHostPort(name); err == nil {
+				name = host
+			}
+			name = strings.TrimSuffix(strings.Trim(name, "[]"), ".")
+			if prefix, err := netip.ParsePrefix(name); err == nil {
+				for _, p := range protected {
+					if p.Overlaps(prefix) {
+						return invalid
+					}
+				}
+				continue
+			}
+			if ip, err := netip.ParseAddr(name); err == nil {
+				for _, p := range protected {
+					if p.Contains(ip.WithZone("").Unmap()) {
+						return invalid
+					}
+				}
+				continue
+			}
+			name = strings.TrimPrefix(strings.TrimPrefix(name, "*."), ".")
+			if name == "" || strings.ContainsAny(name, "*?") || name == "ts.net" || name == "net" || strings.HasSuffix(name, ".ts.net") {
+				return invalid
+			}
+			for _, rawDomain := range domains {
+				domain := strings.ToLower(strings.TrimSuffix(rawDomain, "."))
+				if suffix, isWild := strings.CutPrefix(domain, "*."); isWild {
+					if name == suffix || strings.HasSuffix(suffix, "."+name) || strings.HasSuffix(name, "."+suffix) {
+						return invalid
+					}
+					continue
+				}
+				if domain == name || strings.HasSuffix(domain, "."+name) {
+					return invalid
+				}
+			}
+		}
+	}
+	return nil
+}

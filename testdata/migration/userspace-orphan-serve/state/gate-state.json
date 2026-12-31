@@ -1,0 +1,7 @@
+{
+  "schema_version": "v1",
+  "mode": "userspace",
+  "socket_path": "@USER_SOCKET@",
+  "leases": {},
+  "identity_mode": "persistent"
+}

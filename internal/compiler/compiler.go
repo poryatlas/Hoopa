@@ -14,11 +14,13 @@ import (
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/core"
+	"github.com/poryatlas/hoopa/internal/envfmt"
 	"github.com/poryatlas/hoopa/internal/policy"
+	"github.com/poryatlas/hoopa/internal/ring"
+	"github.com/poryatlas/hoopa/internal/ring/wire"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"github.com/poryatlas/hoopa/internal/sub"
-	"github.com/poryatlas/hoopa/internal/tailscale"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -28,6 +30,7 @@ const (
 )
 
 type Options struct {
+	RingLeases     []wire.Lease
 	DaemonListen   string
 	StateDir       string
 	PriorRoutes    map[string]store.ActiveRouteState
@@ -36,9 +39,10 @@ type Options struct {
 }
 
 type Candidate struct {
+	Ring           *store.RingConfiguration
+	RingReferenced bool
 	store.SnapshotBundle
 	Config              store.Config
-	GateInputs          tailscale.ApplyInputs
 	DesiredInputsSHA256 string
 	Provenance          store.PublicationProvenance
 	ProvenanceID        string
@@ -69,20 +73,6 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err != nil {
 		return Candidate{}, err
 	}
-	tsCfg, _, tsConfigPresent, err := store.LoadTailscaleConfigBytes(configRoot)
-	if err != nil {
-		return Candidate{}, err
-	}
-	presetRoutes := make(map[string]struct{}, len(routes.Routes))
-	for _, r := range routes.Routes {
-		presetRoutes[r.Name] = struct{}{}
-	}
-	for _, listen := range []string{cfg.Daemon.Listen, opts.DaemonListen} {
-		if err := store.ValidateTailscaleConfigCrossRefs(tsCfg, presetRoutes, listen, cfg.Core.ControllerListen); err != nil {
-			return Candidate{}, err
-		}
-	}
-	tsDeclared := tsCfg.DeclaredOutbounds()
 	subscriptions, subSources, err := loadSubscriptions(configRoot, cache, routes.Routes, poolsFile.Pools)
 	if err != nil {
 		return Candidate{}, err
@@ -91,10 +81,10 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	for name := range subscriptions {
 		declared[name] = struct{}{}
 	}
-	if err := route.ValidateRoutesWithTailscale(routes.Routes, cfg, opts.DaemonListen, declared, tsCfg); err != nil {
+	if err := route.ValidateRoutes(routes.Routes, cfg, opts.DaemonListen, declared); err != nil {
 		return Candidate{}, err
 	}
-	if err := route.ValidatePoolsWithTailscale(poolsFile.Pools, routes.Routes, declared, tsDeclared); err != nil {
+	if err := route.ValidatePools(poolsFile.Pools, routes.Routes, declared); err != nil {
 		return Candidate{}, err
 	}
 	if err := validatePortHandoffs(routes.Routes, opts.PriorRoutes); err != nil {
@@ -104,7 +94,8 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err != nil {
 		return Candidate{}, err
 	}
-	if err := tailscale.ValidateControlProxyRoute(tsCfg, routes.Routes, poolsFile.Pools, cfg, routing, subscriptions); err != nil {
+	intent, err := loadRingIntent(lock, cfg, routes.Routes, routing, opts)
+	if err != nil {
 		return Candidate{}, err
 	}
 	gfwlist, err := policy.LoadGFWList(cache, routing.GFWList.Enabled)
@@ -131,82 +122,11 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 			proxies = append(proxies, node.Config)
 		}
 	}
-	if tsDefault, ok := tsDeclared["default"]; ok && tsDefault.Kind == "userspace-socks5" {
-		// Offline compilation and durable snapshots have no listener
-		// ownership proof. Activation supplies the live bridge separately.
+	if intent.referenced {
 		proxies = append(proxies, &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
-			yamlStr("name"), yamlStr(tsDefault.ProxyName),
-			yamlStr("type"), yamlStr("reject"),
+			yamlStr("name"), yamlStr(store.RingProxy), yamlStr("type"), yamlStr("reject"),
 		}})
-		manifest.TailscaleOutbounds = append(manifest.TailscaleOutbounds, store.SnapshotTailscaleOutbound{
-			Name:                tsDefault.Name,
-			Kind:                tsDefault.Kind,
-			ProxyName:           tsDefault.ProxyName,
-			PublicProbeEligible: tsDefault.PublicProbeEligible,
-			ConfigSHA256:        tsDefault.ConfigSHA256,
-		})
 	}
-	var dnsBlock *mihomoDNSConfig
-	if len(tsCfg.ExtraMihomoOutbounds) > 0 {
-		effectiveStateDir := opts.StateDir
-		if effectiveStateDir == "" {
-			effectiveStateDir = filepath.Join(filepath.Dir(configRoot.Path()), "state")
-		}
-		extras := slices.Clone(tsCfg.ExtraMihomoOutbounds)
-		slices.SortFunc(extras, func(a, b store.ExtraMihomoOutbound) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-		for _, ex := range extras {
-			proxyName := "hoopa-ts-" + ex.Name
-			stateDir := filepath.Join(effectiveStateDir, "tailscale", "egress", ex.Name)
-			proxyNode, configSHA, err := buildMihomoTailscaleProxyNode(ex, proxyName, stateDir)
-			if err != nil {
-				return Candidate{}, err
-			}
-			var authKeySHA string
-			if ex.AuthKeyFile != "" {
-				authKey, err := store.ReadTailscaleAuthKeyFile(ex.AuthKeyFile)
-				if err != nil {
-					return Candidate{}, fmt.Errorf("extra_mihomo_outbounds.%s.auth_key_file: %w", ex.Name, err)
-				}
-				authKeySHA = store.SHA256Hex([]byte(authKey))
-			}
-			proxies = append(proxies, proxyNode)
-			var dnsDomains []string
-			if ex.MagicDNS {
-				dnsDomains = ex.EffectiveDNSDomains()
-				if dnsBlock == nil {
-					dnsBlock = &mihomoDNSConfig{
-						Enable:           true,
-						EnhancedMode:     "redir-host",
-						Nameserver:       []string{"system"},
-						NameserverPolicy: make(map[string][]string),
-					}
-				}
-				for _, dom := range dnsDomains {
-					key := "+." + strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dom)), ".")
-					if _, dup := dnsBlock.NameserverPolicy[key]; dup {
-						return Candidate{}, invalidf("overlapping magic_dns domain %q across extra_mihomo_outbounds", dom)
-					}
-					dnsBlock.NameserverPolicy[key] = []string{"ts://" + proxyName}
-				}
-			}
-			manifest.TailscaleOutbounds = append(manifest.TailscaleOutbounds, store.SnapshotTailscaleOutbound{
-				Name:                ex.Name,
-				Kind:                "mihomo-native",
-				ProxyName:           proxyName,
-				StateDir:            stateDir,
-				PublicProbeEligible: ex.ExitNode != "",
-				ConfigSHA256:        configSHA,
-				AuthKeyFile:         ex.AuthKeyFile,
-				AuthKeySHA256:       authKeySHA,
-			})
-		}
-		slices.SortFunc(manifest.TailscaleOutbounds, func(a, b store.SnapshotTailscaleOutbound) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-	}
-	coex := tsCfg.EffectiveCoexistence()
 
 	slices.SortFunc(routes.Routes, func(a, b route.Route) int {
 		return strings.Compare(a.Name, b.Name)
@@ -303,60 +223,28 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 			EmptyPolicy:  r.EffectiveEmptyPolicy(),
 			Candidates:   []string{},
 		}
+		if intent.referenced {
+			if err := envfmt.ValidateRingNoProxy(sr.NoProxy, intent.domains, r.IsRingPinned()); err != nil {
+				return Candidate{}, err
+			}
+		}
 		inbound := listener{Name: sr.ListenerName, Type: "mixed", Listen: host, Port: r.ListenPort, UDP: false}
 		_, routeTripped := opts.ActiveBreakers["route:"+r.Name]
 
 		switch {
-		case r.IsPureDispatcher():
-			sr.SubruleName = "hoopa-subrule::" + r.Name
-			sr.RuleMode = "rules"
-			sr.DefaultTarget = r.DefaultTarget
+		case r.IsRingPinned():
+			inbound.Proxy = store.RingProxy
 			sr.BreakerTripped = routeTripped
-			inbound.Rule = sr.SubruleName
-			effectivePools := poolTargets
 			if routeTripped {
-				effectivePools = make(map[string]string, len(poolTargets))
-				for name := range poolTargets {
-					effectivePools[name] = "REJECT"
-				}
+				inbound.Proxy = "REJECT"
 			}
-			ordered, err := compileOrderedRulesWithCoexistence(routing, gfwlist, rsInput, "", r.EffectiveDefaultTarget(), effectivePools, routeNames, coex)
-			if err != nil {
-				return Candidate{}, err
-			}
-			subrules = append(subrules, yamlField{sr.SubruleName, renderCompiledRules(ordered)})
-
-		case routeTripped && r.Type == route.Pinned:
+		case r.IsPureDispatcher():
+			sr.BreakerTripped = routeTripped
+		case routeTripped:
 			sr.GroupName = "hoopa-route::" + r.Name
 			sr.BreakerTripped = true
-			inbound.Proxy = "REJECT"
-
-		case routeTripped && r.Type == route.RuleRouted:
-			sr.GroupName = "hoopa-route::" + r.Name
-			sr.BreakerTripped = true
-			sr.SubruleName = "hoopa-subrule::" + r.Name
-			inbound.Rule = sr.SubruleName
-			ruleMode := r.EffectiveRuleMode()
-			if ruleMode != "custom" {
-				sr.RuleMode = ruleMode
-			}
-			if ruleMode == "rules" {
-				sr.DefaultTarget = r.DefaultTarget
-				effectivePools := make(map[string]string, len(poolTargets))
-				for name := range poolTargets {
-					effectivePools[name] = "REJECT"
-				}
-				ordered, err := compileOrderedRulesWithCoexistence(routing, gfwlist, rsInput, "REJECT", r.EffectiveDefaultTarget(), effectivePools, routeNames, coex)
-				if err != nil {
-					return Candidate{}, err
-				}
-				subrules = append(subrules, yamlField{sr.SubruleName, renderCompiledRules(ordered)})
-			} else {
-				var subRules []sub.SubRule
-				if src := r.EffectiveRuleSource(); src != "" {
-					subRules = subscriptions[src].Rules
-				}
-				subrules = append(subrules, yamlField{sr.SubruleName, splitRulesWithCoexistence(ruleMode, routing, gfwlist, subRules, "REJECT", coex)})
+			if r.Type == route.Pinned {
+				inbound.Proxy = "REJECT"
 			}
 
 		case r.Type == route.Pinned && r.HasTiers():
@@ -440,37 +328,69 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 				outerProxies = append(outerProxies, candidates...)
 				compiled.Groups = append(compiled.Groups, autoGroup, selector{Name: target, Type: "select", Proxies: outerProxies})
 			}
+			if r.RingSelectorEligible(len(candidates), routeTripped) {
+				// The final group is always the manual selector. Its automatic
+				// child retains only ordinary candidates.
+				outer := &compiled.Groups[len(compiled.Groups)-1]
+				outer.Proxies = append(slices.Clone(outer.Proxies), store.RingProxy)
+				sr.Candidates = append(slices.Clone(candidates), store.RingTarget)
+			}
 			if r.Type == route.Pinned {
 				inbound.Proxy = target
-			} else {
-				sr.SubruleName = "hoopa-subrule::" + r.Name
-				inbound.Rule = sr.SubruleName
-				ruleMode := r.EffectiveRuleMode()
-				if ruleMode != "custom" {
-					sr.RuleMode = ruleMode
-				}
-				if ruleMode == "rules" {
-					sr.DefaultTarget = r.DefaultTarget
-					ordered, err := compileOrderedRulesWithCoexistence(routing, gfwlist, rsInput, target, r.EffectiveDefaultTarget(), poolTargets, routeNames, coex)
-					if err != nil {
-						return Candidate{}, err
-					}
-					subrules = append(subrules, yamlField{sr.SubruleName, renderCompiledRules(ordered)})
-				} else {
-					var subRules []sub.SubRule
-					if src := r.EffectiveRuleSource(); src != "" {
-						subRules = subscriptions[src].Rules
-					}
-					subrules = append(subrules, yamlField{sr.SubruleName, splitRulesWithCoexistence(ruleMode, routing, gfwlist, subRules, target, coex)})
-				}
 			}
+		}
+		if r.Type == route.RuleRouted {
+			sr.SubruleName = "hoopa-subrule::" + r.Name
+			inbound.Rule = sr.SubruleName
+			mode := r.EffectiveRuleMode()
+			if mode != "custom" {
+				sr.RuleMode = mode
+			}
+			target := sr.GroupName
+			if target != "" && (sr.EmptyRejected || routeTripped) {
+				target = "REJECT"
+			}
+			var ordinary []CompiledRule
+			if mode == "rules" {
+				sr.DefaultTarget = r.DefaultTarget
+				effectivePools := poolTargets
+				if routeTripped {
+					effectivePools = make(map[string]string, len(poolTargets))
+					for name := range poolTargets {
+						effectivePools[name] = "REJECT"
+					}
+				}
+				ordinary, err = compileOrderedRules(routing, gfwlist, rsInput, target, r.EffectiveDefaultTarget(), effectivePools, routeNames)
+				if err != nil {
+					return Candidate{}, err
+				}
+			} else {
+				var subRules []sub.SubRule
+				if src := r.EffectiveRuleSource(); src != "" {
+					subRules = subscriptions[src].Rules
+				}
+				ordinary = compileSplitRules(mode, routing, gfwlist, subRules, target)
+			}
+			guarded, err := ringRules(r, ordinary, routeTripped)
+			if err != nil {
+				return Candidate{}, err
+			}
+			subrules = append(subrules, yamlField{sr.SubruleName, renderCompiledRules(guarded)})
 		}
 		compiled.Listeners = append(compiled.Listeners, inbound)
 		manifest.Routes = append(manifest.Routes, sr)
 	}
-	config, err := renderConfigWithProvidersAndDNS(cfg, opts.Secret, override, proxies, compiled, subrules, ruleProviders, dnsBlock)
+	config, err := renderConfigWithProviders(cfg, opts.Secret, override, proxies, compiled, subrules, ruleProviders)
 	if err != nil {
 		return Candidate{}, err
+	}
+	if intent.referenced {
+		// Keep the frozen suffix in the digest-covered snapshot, independently
+		// of the unconditional ts.net steering rule and live authorization.
+		config = append([]byte(ringSnapshotPrefix+intent.config.Node.MagicDNSSuffix+"\n"), config...)
+		if len(config) > maxRenderedYAML {
+			return Candidate{}, invalidf("rendered Mihomo YAML exceeds %d bytes", maxRenderedYAML)
+		}
 	}
 	parsed, err := checkTopologyWithRuleSets(config, manifest.Routes, manifest.Pools, manifest.RuleSetDigests)
 	if err != nil {
@@ -487,19 +407,25 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err := manifest.SetDigests(store.SHA256Hex(config)); err != nil {
 		return Candidate{}, err
 	}
-	tsZeroEffect := !tsConfigPresent || tsCfg.IsZeroEffect()
-	inputDigest, err := desiredInputsDigest(lock, configBytes, cache, subscriptions, routing.GFWList.Enabled, tsZeroEffect, usedRuleSets, opts.ActiveBreakers, manifest)
+	inputDigest, err := desiredInputsDigest(lock, configBytes, cache, subscriptions, routing.GFWList.Enabled, usedRuleSets, opts.ActiveBreakers, manifest)
 	if err != nil {
 		return Candidate{}, err
+	}
+	if intent.config != nil {
+		raw, err := store.CanonicalJSON(intent.config)
+		if err != nil {
+			return Candidate{}, err
+		}
+		inputDigest = store.SHA256Hex([]byte(inputDigest + "\nring.yaml\n" + store.SHA256Hex(raw)))
 	}
 	prov, provID, err := buildProvenance(manifest, subscriptions, subSources)
 	if err != nil {
 		return Candidate{}, err
 	}
 	return Candidate{
+		Ring: intent.config, RingReferenced: intent.referenced,
 		SnapshotBundle: store.SnapshotBundle{Manifest: manifest, YAML: config, GeoData: geodata, RuleSetBlobs: rulesetBlobs},
 		Config:         cfg, DesiredInputsSHA256: inputDigest,
-		GateInputs: tailscale.ApplyInputs{Host: cfg, Tailscale: tsCfg, Routes: routes.Routes, Pools: poolsFile.Pools, Routing: routing, Subscriptions: subscriptions},
 		Provenance: prov, ProvenanceID: provID,
 	}, nil
 }
@@ -554,7 +480,7 @@ func buildProvenance(manifest store.RuntimeSnapshot, subscriptions map[string]su
 	return norm, id, nil
 }
 
-func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *store.Root, subscriptions map[string]sub.Subscription, gfwEnabled, tsZeroEffect bool, usedRuleSets []string, activeBreakers map[string]struct{}, manifest store.RuntimeSnapshot) (string, error) {
+func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *store.Root, subscriptions map[string]sub.Subscription, gfwEnabled bool, usedRuleSets []string, activeBreakers map[string]struct{}, manifest store.RuntimeSnapshot) (string, error) {
 	routeBytes, err := lock.ReadRoutes()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -574,13 +500,8 @@ func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *stor
 		inputs[role+"/"+name] = store.SHA256Hex(data)
 		return nil
 	}
-	for _, name := range []string{"routing.yaml", "override.yaml", store.PoolsFile} {
+	for _, name := range []string{"routing.yaml", "override.yaml", store.PoolsFile, store.RingConfigFile} {
 		if err := record(lock.Root(), "config", name); err != nil {
-			return "", err
-		}
-	}
-	if !tsZeroEffect {
-		if err := record(lock.Root(), "config", store.TailscaleFile); err != nil {
 			return "", err
 		}
 	}
@@ -613,6 +534,16 @@ func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *stor
 }
 
 func loadSubscriptions(config, cache *store.Root, routes []route.Route, pools []route.Pool) (map[string]sub.Subscription, map[string]sub.SubscriptionSource, error) {
+	for _, reserved := range []string{store.RingTarget, store.RingProxy} {
+		f, err := config.OpenFile("subscriptions/"+reserved+".yaml", os.O_RDONLY)
+		if err == nil {
+			f.Close()
+			return nil, nil, invalidf("subscription name %q is reserved", reserved)
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, err
+		}
+	}
 	all := make(map[string]sub.Subscription)
 	sources := make(map[string]sub.SubscriptionSource)
 	loadOne := func(owner, name string) error {
@@ -645,6 +576,9 @@ func loadSubscriptions(config, cache *store.Root, routes []route.Route, pools []
 		}
 	}
 	for _, p := range pools {
+		if route.ReservedRingName(p.Name) || slices.ContainsFunc(p.Pools, route.ReservedRingName) {
+			return nil, nil, invalidf("reserved Ring name in pool %q", p.Name)
+		}
 		if err := p.Validate(); err != nil {
 			return nil, nil, err
 		}
@@ -701,7 +635,7 @@ func compilePool(p route.Pool, cfg store.Config, subscriptions map[string]sub.Su
 			}
 		}
 	} else {
-		candidates, err := filterLeafCandidates(fmt.Sprintf("pool %q", p.Name), p.Subscriptions, p.Tailscale, p.Filter, subscriptions)
+		candidates, err := filterSubscriptionCandidates(fmt.Sprintf("pool %q", p.Name), p.Subscriptions, p.Filter, subscriptions)
 		if err != nil {
 			return store.SnapshotPool{}, nil, "", err
 		}
@@ -787,10 +721,6 @@ func compilePinnedTiers(r route.Route, cfg store.Config, subscriptions map[strin
 }
 
 func filterSubscriptionCandidates(owner string, subs []string, filter route.Filter, all map[string]sub.Subscription) ([]string, error) {
-	return filterLeafCandidates(owner, subs, nil, filter, all)
-}
-
-func filterLeafCandidates(owner string, subs, tailscale []string, filter route.Filter, all map[string]sub.Subscription) ([]string, error) {
 	nodes := make(map[string]sub.Node)
 	ordered := []string{}
 	for _, name := range subs {
@@ -799,12 +729,6 @@ func filterLeafCandidates(owner string, subs, tailscale []string, filter route.F
 				ordered = append(ordered, node.Name)
 				nodes[node.Name] = node
 			}
-		}
-	}
-	for _, alias := range tailscale {
-		proxyName := "hoopa-ts-" + alias
-		if !slices.Contains(ordered, proxyName) {
-			ordered = append(ordered, proxyName)
 		}
 	}
 	candidates := (route.Route{Filter: filter}).FilterCandidates(ordered)
@@ -837,7 +761,7 @@ func validatePortHandoffs(routes []route.Route, prior map[string]store.ActiveRou
 }
 
 func filterCandidates(r route.Route, all map[string]sub.Subscription) ([]string, error) {
-	return filterLeafCandidates(r.Name, r.Subscriptions, r.Tailscale, r.Filter, all)
+	return filterSubscriptionCandidates(r.Name, r.Subscriptions, r.Filter, all)
 }
 
 func checkDialerClosure(routeName string, candidates []string, eligible map[string]sub.Node) error {
@@ -851,10 +775,6 @@ func checkDialerClosure(routeName string, candidates []string, eligible map[stri
 	for _, name := range candidates {
 		var path []string
 		for at := name; at != "" && status[at] != verified; {
-			if strings.HasPrefix(at, "hoopa-ts-") {
-				status[at] = verified
-				break
-			}
 			node, exists := eligible[at]
 			if !exists {
 				return invalidf("route %q has a dialer-proxy dependency excluded from its candidates", routeName)
@@ -871,61 +791,6 @@ func checkDialerClosure(routeName string, candidates []string, eligible map[stri
 		}
 	}
 	return nil
-}
-
-func buildMihomoTailscaleProxyNode(ex store.ExtraMihomoOutbound, proxyName, stateDir string) (*yaml.Node, string, error) {
-	content := []*yaml.Node{
-		yamlStr("name"), yamlStr(proxyName),
-		yamlStr("type"), yamlStr("tailscale"),
-		yamlStr("state-dir"), yamlStr(stateDir),
-	}
-	if hostname := ex.EffectiveHostname(); hostname != "" {
-		content = append(content, yamlStr("hostname"), yamlStr(hostname))
-	}
-	if ex.ControlURL != "" {
-		content = append(content, yamlStr("control-url"), yamlStr(ex.ControlURL))
-	}
-	if ex.Ephemeral {
-		content = append(content, yamlStr("ephemeral"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
-	}
-	content = append(content, yamlStr("accept-routes"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(ex.EffectiveAcceptRoutes())})
-	if ex.ExitNode != "" {
-		content = append(content, yamlStr("exit-node"), yamlStr(ex.ExitNode))
-		if ex.ExitNodeAllowLAN {
-			content = append(content, yamlStr("exit-node-allow-lan-access"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
-		}
-	}
-	content = append(content, yamlStr("udp"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
-	node := &yaml.Node{
-		Kind:    yaml.MappingNode,
-		Tag:     "!!map",
-		Content: content,
-	}
-	var raw bytes.Buffer
-	enc := yaml.NewEncoder(&raw)
-	if err := enc.Encode(node); err != nil {
-		return nil, "", err
-	}
-	// MagicDNS policy is rendered outside the proxy node. Include it in the
-	// definition digest so changes also require a restart.
-	if err := enc.Encode(struct {
-		MagicDNS   bool     `yaml:"magic_dns"`
-		DNSDomains []string `yaml:"dns_domains"`
-	}{ex.MagicDNS, ex.EffectiveDNSDomains()}); err != nil {
-		return nil, "", err
-	}
-	if err := enc.Close(); err != nil {
-		return nil, "", err
-	}
-	return node, store.SHA256Hex(raw.Bytes()), nil
-}
-
-type mihomoDNSConfig struct {
-	Enable           bool                `yaml:"enable"`
-	Listen           string              `yaml:"listen,omitempty"`
-	EnhancedMode     string              `yaml:"enhanced-mode"`
-	Nameserver       []string            `yaml:"nameserver"`
-	NameserverPolicy map[string][]string `yaml:"nameserver-policy,omitempty"`
 }
 
 type yamlField struct {
@@ -1080,10 +945,6 @@ func renderConfig(cfg store.Config, secret string, override policy.Override, pro
 }
 
 func renderConfigWithProviders(cfg store.Config, secret string, override policy.Override, proxies []*yaml.Node, topo topology, subrules, ruleProviders []yamlField) ([]byte, error) {
-	return renderConfigWithProvidersAndDNS(cfg, secret, override, proxies, topo, subrules, ruleProviders, nil)
-}
-
-func renderConfigWithProvidersAndDNS(cfg store.Config, secret string, override policy.Override, proxies []*yaml.Node, topo topology, subrules, ruleProviders []yamlField, dnsBlock *mihomoDNSConfig) ([]byte, error) {
 	logLevel := cfg.Core.LogLevel
 	if value, ok := override["log-level"]; ok {
 		logLevel = value.(string)
@@ -1096,29 +957,6 @@ func renderConfigWithProvidersAndDNS(cfg store.Config, secret string, override p
 		{"external-controller", cfg.Core.ControllerListen},
 		{"secret", secret},
 		{"profile", map[string]bool{"store-selected": false, "store-fake-ip": false}},
-	}
-	if dnsBlock != nil {
-		dnsFields := []yamlField{
-			{"enable", dnsBlock.Enable},
-			{"enhanced-mode", dnsBlock.EnhancedMode},
-			{"nameserver", dnsBlock.Nameserver},
-		}
-		if len(dnsBlock.NameserverPolicy) > 0 {
-			policyFields := make([]yamlField, 0, len(dnsBlock.NameserverPolicy))
-			for _, dom := range slices.Sorted(maps.Keys(dnsBlock.NameserverPolicy)) {
-				policyFields = append(policyFields, yamlField{dom, dnsBlock.NameserverPolicy[dom]})
-			}
-			pm, err := yamlMapping(policyFields)
-			if err != nil {
-				return nil, err
-			}
-			dnsFields = append(dnsFields, yamlField{"nameserver-policy", pm})
-		}
-		dm, err := yamlMapping(dnsFields)
-		if err != nil {
-			return nil, err
-		}
-		fields = append(fields, yamlField{"dns", dm})
 	}
 	for _, key := range slices.Sorted(maps.Keys(override)) {
 		if key != "log-level" {
@@ -1210,11 +1048,10 @@ type ruleProvider struct {
 }
 
 type topology struct {
-	DNS     *mihomoDNSConfig `yaml:"dns"`
+	DNS     any `yaml:"dns"`
 	Proxies []struct {
-		Name     string `yaml:"name"`
-		Type     string `yaml:"type"`
-		StateDir string `yaml:"state-dir"`
+		Name string `yaml:"name"`
+		Type string `yaml:"type"`
 	} `yaml:"proxies"`
 	Groups        []selector              `yaml:"proxy-groups"`
 	RuleProviders map[string]ruleProvider `yaml:"rule-providers"`
@@ -1264,37 +1101,16 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 		if _, exists := proxies[p.Name]; exists || p.Name == "" {
 			return t, invalidf("compiled topology has a missing or duplicate proxy name")
 		}
+		if p.Name == store.RingTarget || p.Name == store.RingProxy && p.Type != "reject" {
+			return t, invalidf("invalid persisted Ring proxy")
+		}
 		if p.Type == "tailscale" {
-			if !strings.HasPrefix(p.Name, "hoopa-ts-") {
-				return t, invalidf("tailscale proxy %q must be declared via config/tailscale.yaml", p.Name)
-			}
-			if p.StateDir == "" || !filepath.IsAbs(p.StateDir) || filepath.Clean(p.StateDir) != p.StateDir {
-				return t, invalidf("tailscale proxy %q requires a clean absolute state-dir", p.Name)
-			}
+			return t, invalidf("legacy tailscale proxy %q is retired and requires migration", p.Name)
 		}
 		proxies[p.Name] = struct{}{}
 	}
 	if t.DNS != nil {
-		if t.DNS.Listen != "" {
-			return t, invalidf("compiled dns block must remain portless (listen forbidden)")
-		}
-		if t.DNS.EnhancedMode == "fake-ip" {
-			return t, invalidf("compiled dns block must not use fake-ip mode")
-		}
-		for domain, servers := range t.DNS.NameserverPolicy {
-			if len(servers) == 0 {
-				return t, invalidf("compiled dns nameserver-policy for %q cannot be empty", domain)
-			}
-			for _, srv := range servers {
-				proxyName, ok := strings.CutPrefix(srv, "ts://")
-				if !ok || !strings.HasPrefix(proxyName, "hoopa-ts-") {
-					return t, invalidf("compiled dns nameserver-policy server %q must use ts://hoopa-ts-*", srv)
-				}
-				if _, exists := proxies[proxyName]; !exists {
-					return t, invalidf("compiled dns nameserver-policy references undeclared tailscale proxy %q", proxyName)
-				}
-			}
-		}
+		return t, invalidf("compiled dns block is not supported")
 	}
 	groups := make(map[string]selector, len(t.Groups))
 	for _, group := range t.Groups {
@@ -1353,6 +1169,9 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 			return t, invalidf("compiled topology has an invalid strategy for pool %q", p.Name)
 		}
 		validateMember := func(member string) bool {
+			if route.ReservedRingName(member) {
+				return false
+			}
 			if p.Kind == "composite" {
 				_, ok := poolGroupNames[member]
 				return ok && member != groupName
@@ -1415,7 +1234,28 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 		groupName := "hoopa-route::" + r.Name
 		autoName := "hoopa-auto::" + r.Name
 		target := groupName
-		if pureDispatcher {
+		_, hasRing := proxies[store.RingProxy]
+		ordinary := r.Candidates
+		manual := r.Candidates
+		if index := slices.Index(r.Candidates, store.RingTarget); index >= 0 {
+			if !hasRing || r.Type != string(route.RuleRouted) || index == 0 || index != len(r.Candidates)-1 {
+				return t, invalidf("invalid Ring selector membership")
+			}
+			ordinary = r.Candidates[:index]
+			manual = append(slices.Clone(ordinary), store.RingProxy)
+		}
+		if slices.Contains(r.Candidates, store.RingProxy) {
+			return t, invalidf("invalid Ring candidate name")
+		}
+		if r.Type == string(route.Pinned) && r.GroupName == "" && hasRing {
+			if r.AutoGroupName != "" || len(r.Candidates) != 0 || len(r.TierGroupNames) != 0 || r.Strategy != "" || r.EmptyRejected || r.DefaultTarget != "" {
+				return t, invalidf("invalid pinned Ring metadata")
+			}
+			target = store.RingProxy
+			if r.BreakerTripped {
+				target = "REJECT"
+			}
+		} else if pureDispatcher {
 			if _, exists := groups[groupName]; exists {
 				return t, invalidf("pure-dispatcher route %q should not emit a selector", r.Name)
 			}
@@ -1500,7 +1340,7 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 					return t, invalidf("missing or invalid auto group declaration for route %q", r.Name)
 				}
 				autoGroup, autoExists := groups[autoName]
-				if !autoExists || !validAutoSelector(autoGroup, r.Strategy, r.Candidates) {
+				if !autoExists || !validAutoSelector(autoGroup, r.Strategy, ordinary) {
 					return t, invalidf("missing or invalid compiled auto group for route %q", r.Name)
 				}
 				for _, name := range autoGroup.Proxies {
@@ -1511,14 +1351,14 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 				delete(groups, autoName)
 				expectedOuter := make([]string, 0, len(r.Candidates)+1)
 				expectedOuter = append(expectedOuter, autoName)
-				expectedOuter = append(expectedOuter, r.Candidates...)
+				expectedOuter = append(expectedOuter, manual...)
 				if !exists || group.Type != "select" || !slices.Equal(group.Proxies, expectedOuter) ||
 					group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
 					return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
 				}
 				delete(groups, groupName)
 			} else {
-				if !exists || group.Type != "select" || len(group.Proxies) == 0 || !slices.Equal(group.Proxies, r.Candidates) ||
+				if !exists || group.Type != "select" || len(group.Proxies) == 0 || !slices.Equal(group.Proxies, manual) ||
 					group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
 					return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
 				}
@@ -1547,6 +1387,11 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 			allowed := poolGroupNames
 			if r.RuleMode != "rules" || r.BreakerTripped {
 				allowed = nil
+			}
+			if hasRing && !r.BreakerTripped {
+				effective := map[string]struct{}{store.RingProxy: {}}
+				maps.Copy(effective, allowed)
+				allowed = effective
 			}
 			if l.Proxy != "" || l.Rule != subruleName || r.SubruleName != subruleName ||
 				!validSubRulesWithRuleSets(t.SubRules[subruleName], target, allowed, allowedRuleProviders) {
@@ -1645,6 +1490,12 @@ func validSubRulesWithRuleSets(rules []string, target string, poolTargets map[st
 // Validate runs the semantic and GeoData prechecks before dispatching the
 // FD-pinned binary. Both freshly compiled and verified LKG bundles use it.
 func Validate(ctx context.Context, scratch *store.Root, binFD *os.File, bundle store.SnapshotBundle, run core.ValidateExecFunc) error {
+	return ValidatePublication(ctx, scratch, binFD, bundle, run, nil)
+}
+
+// ValidatePublication verifies the persistent digest before binding the live
+// bridge. Validation receives the same transient proxy used for publication.
+func ValidatePublication(ctx context.Context, scratch *store.Root, binFD *os.File, bundle store.SnapshotBundle, run core.ValidateExecFunc, binding *ring.BridgeBinding) error {
 	topo, err := checkTopologyWithRuleSets(bundle.YAML, bundle.Manifest.Routes, bundle.Manifest.Pools, bundle.Manifest.RuleSetDigests)
 	if err != nil {
 		return err
@@ -1679,5 +1530,177 @@ func Validate(ctx context.Context, scratch *store.Root, binFD *os.File, bundle s
 	if len(expectedRuleSetDigests) != len(bundle.RuleSetBlobs) {
 		return invalidf("staged .mrs ruleset blobs do not match manifest")
 	}
-	return core.ValidateConfigFDWithTailscale(ctx, scratch, binFD, bundle.YAML, bundle.GeoData, bundle.RuleSetBlobs, bundle.Manifest.TailscaleOutbounds, run)
+	payload, err := BindRingProxy(bundle.YAML, binding)
+	if err != nil {
+		return err
+	}
+	return core.ValidateConfigFDWithRuleSets(ctx, scratch, binFD, payload, bundle.GeoData, bundle.RuleSetBlobs, run)
+}
+
+type ringIntent struct {
+	config     *store.RingConfiguration
+	referenced bool
+	domains    []string
+}
+
+// loadRingIntent runs under the caller's desired-input lock. It never contacts
+// the plugin, takes the writer lock on Ring state or grants a capability.
+func loadRingIntent(lock *store.ConfigLock, cfg store.Config, routes []route.Route, routing policy.RoutingPolicy, opts Options) (ringIntent, error) {
+	var intent ringIntent
+	c, present, err := store.LoadRingConfig(lock.Root())
+	if err != nil {
+		return intent, err
+	}
+	auto := false
+	var denied []uint16
+	for _, listen := range []string{cfg.Daemon.Listen, cfg.Core.ControllerListen, opts.DaemonListen} {
+		if ap, err := store.ParseLoopbackAddrPort(listen); err == nil {
+			denied = append(denied, ap.Port())
+		}
+	}
+	for _, r := range routes {
+		if r.Type != route.External {
+			denied = append(denied, r.ListenPort)
+		}
+		if r.Ring == "auto" {
+			auto = true
+			intent.domains = append(intent.domains, r.RingDomains...)
+		}
+		intent.referenced = intent.referenced || r.IsRingPinned() || r.DefaultTarget == store.RingTarget
+	}
+	intent.referenced = intent.referenced || auto || slices.ContainsFunc(routing.Rules, func(r policy.PolicyRule) bool { return r.Target == store.RingTarget })
+	if !present {
+		if intent.referenced {
+			return intent, invalidf("Ring references require config/ring.yaml")
+		}
+		return intent, nil
+	}
+	if err := c.ValidateRingTargets(denied...); err != nil {
+		return intent, err
+	}
+	if auto && c.Node.MagicDNSSuffix == "" {
+		dir := opts.StateDir
+		if dir == "" {
+			dir = filepath.Join(filepath.Dir(lock.Root().Path()), "state")
+		}
+		if state, err := store.OpenRootReadOnly(dir); err == nil {
+			binding, err := store.FrozenRingBinding(state)
+			state.Close()
+			if err == nil && binding.IdentityMode == c.Node.IdentityMode && (c.Node.TailnetID == "" || binding.TailnetID == c.Node.TailnetID) {
+				c.Node.MagicDNSSuffix = binding.MagicDNSSuffix
+			}
+		}
+		if c.Node.MagicDNSSuffix == "" {
+			return intent, &store.RingConfigError{Code: "ring_suffix_required", Field: "node.magic_dns_suffix", Hint: "configure a specific MagicDNS suffix or verify enrollment before enabling ring: auto"}
+		}
+	}
+	if err := preflightRing(c, denied, opts.RingLeases); err != nil {
+		return intent, err
+	}
+	intent.config = &c
+	return intent, nil
+}
+
+func ringFilter(s store.RingSources) wire.SourceFilter {
+	return wire.SourceFilter{State: s.State(), Peers: s.AllowPeers, Tags: s.AllowTags}
+}
+
+// Exercise the wire encoder with the full envelope and maximum-width
+// generation. Include the per-lease source layers, which can dominate size
+// even when every individual peer set fits its own schema limit.
+func preflightRing(c store.RingConfiguration, denied []uint16, active []wire.Lease) error {
+	global := ringFilter(c.Inbound.RingSources)
+	p := wire.Policy{
+		Deadline:    wire.Deadline{TTLMS: 43200000, IssuedAtUnixMS: 9999999999999, NotAfterUnixMS: 9999999999999},
+		Outbound:    wire.Outbound{Enabled: c.Outbound.Enabled, AllowedPeers: c.Outbound.AllowedPeers, Aliases: c.Outbound.Aliases, PolicyMode: c.Outbound.PolicyMode},
+		Inbound:     wire.Inbound{Enabled: c.Inbound.Enabled, GlobalSourceFilter: global, DeniedTargets: denied},
+		Relay:       wire.Relay{Enabled: c.Relay.Enabled, StaticEndpoints: c.Relay.StaticEndpoints},
+		Diagnostics: wire.DiagnosticGrant{Passive: c.Diagnostics.Passive, Background: c.Diagnostics.ActiveProbes},
+	}
+	if c.Relay.Port != 0 {
+		p.Relay.UDPPort = &c.Relay.Port
+	}
+	for _, l := range active {
+		l.SourceFilters[0] = global
+		p.Inbound.ActiveLeases = append(p.Inbound.ActiveLeases, l)
+	}
+	if _, err := ring.Preflight(^uint64(0), p); err != nil {
+		return invalidf("validation_failed: Ring policy prepare exceeds 256 KiB or is invalid")
+	}
+	// Also check the offline case with all declared presets opened together.
+	if len(c.Inbound.Presets) == 0 {
+		return nil
+	}
+	p.Inbound.ActiveLeases = nil
+	for name, preset := range c.Inbound.Presets {
+		p.Inbound.ActiveLeases = append(p.Inbound.ActiveLeases, wire.Lease{
+			LeaseID: name, LeaseRevision: 1, GateName: name, ListenPort: preset.Port, Target: preset.Target,
+			TTLMS: uint64(preset.TTL.Milliseconds()), NotAfterUnixMS: p.Deadline.NotAfterUnixMS,
+			SourceFilters: [3]wire.SourceFilter{global, ringFilter(preset.RingSources), {State: "omitted"}},
+		})
+	}
+	if _, err := ring.Preflight(^uint64(0), p); err != nil {
+		return invalidf("validation_failed: Ring policy prepare exceeds 256 KiB or is invalid")
+	}
+	return nil
+}
+
+const ringSnapshotPrefix = "# ring magic_dns_suffix: "
+
+// HasRingProxy identifies the compiler-owned marker without confusing a
+// namespaced subscription node or an ordinary rule value with the bridge.
+func HasRingProxy(config []byte) bool { return bytes.HasPrefix(config, []byte(ringSnapshotPrefix)) }
+
+// BindRingProxy accepts only the exact compiler-owned reject placeholder.
+// Never mutate the snapshot slice, including on validation failures.
+func BindRingProxy(config []byte, binding *ring.BridgeBinding) ([]byte, error) {
+	if !HasRingProxy(config) && !bytes.Contains(config, []byte(store.RingProxy)) {
+		return config, nil
+	}
+	doc, err := store.ParseYAML(config)
+	if err != nil {
+		return nil, err
+	}
+	var placeholder *yaml.Node
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil, invalidf("invalid Ring snapshot")
+	}
+	for i := 0; i < len(root.Content); i += 2 {
+		if root.Content[i].Value != "proxies" {
+			continue
+		}
+		for _, node := range root.Content[i+1].Content {
+			var p struct {
+				Name string
+				Type string
+			}
+			if node.Decode(&p) != nil {
+				return nil, invalidf("invalid proxy mapping")
+			}
+			if p.Name != store.RingProxy {
+				continue
+			}
+			if placeholder != nil || node.Kind != yaml.MappingNode || node.Anchor != "" || len(node.Content) != 4 || p.Type != "reject" {
+				return nil, invalidf("invalid Ring reject placeholder")
+			}
+			placeholder = node
+		}
+	}
+	if placeholder == nil && HasRingProxy(config) {
+		return nil, invalidf("missing Ring reject placeholder")
+	}
+	if placeholder == nil || binding == nil {
+		return config, nil
+	}
+	addr := binding.Address
+	if !addr.IsValid() || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" || addr.Port() == 0 || !store.IsSHA256(binding.Fingerprint) || binding.Username == "" || binding.Password == "" {
+		return nil, invalidf("invalid Ring bridge identity")
+	}
+	if err := placeholder.Encode(map[string]any{
+		"name": store.RingProxy, "type": "socks5", "tls": true, "server": addr.Addr().String(), "port": addr.Port(), "fingerprint": binding.Fingerprint, "username": binding.Username, "password": binding.Password,
+	}); err != nil {
+		return nil, err
+	}
+	return yaml.Marshal(doc)
 }

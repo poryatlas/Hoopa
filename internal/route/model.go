@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/poryatlas/hoopa/internal/store"
 )
@@ -55,7 +57,15 @@ func LoadRoutes(lock *store.ConfigLock) (File, error) {
 		return File{}, fmt.Errorf("%w: routes.yaml must contain a v1 route list", store.ErrValidation)
 	}
 	names := make(map[string]struct{}, len(file.Routes))
-	for _, declared := range file.Routes {
+	for i := range file.Routes {
+		declared := &file.Routes[i]
+		if declared.RingDomains != nil {
+			domains, err := declared.NormalizedRingDomains()
+			if err != nil {
+				return File{}, err
+			}
+			declared.RingDomains = domains
+		}
 		if _, exists := names[declared.Name]; exists {
 			return File{}, invalidf("duplicate route name %q", declared.Name)
 		}
@@ -156,4 +166,40 @@ func FilterTierCandidates(t Tier, available []string) []string {
 
 func ListenProxyURL(host string, port uint16) string {
 	return "http://" + net.JoinHostPort(host, strconv.Itoa(int(port)))
+}
+
+func (r Route) IsRingPinned() bool { return r.Type == Pinned && r.Target == store.RingTarget }
+
+func (r Route) RingSelectorEligible(ordinary int, tripped bool) bool {
+	return r.Type == RuleRouted && r.Ring == "auto" && !r.IsPureDispatcher() && ordinary > 0 && !tripped
+}
+
+func (r Route) NormalizedRingDomains() ([]string, error) {
+	if r.RingDomains == nil {
+		return nil, nil
+	}
+	if r.Type != RuleRouted || r.Ring != "auto" || len(r.RingDomains) > 256 {
+		return nil, invalidf("route %q ring_domains requires ring: auto and at most 256 names", r.Name)
+	}
+	exact := make([]string, 0, len(r.RingDomains))
+	var suffixes []string
+	seen := make(map[string]struct{}, len(r.RingDomains))
+	for _, d := range r.RingDomains {
+		name, ok := store.NormalizeRingDomain(d)
+		if !ok {
+			return nil, invalidf("route %q ring_domains requires valid ASCII DNS names or *.suffix entries", r.Name)
+		}
+		if _, dup := seen[name]; dup {
+			return nil, invalidf("route %q ring_domains contains duplicate entry after normalization", r.Name)
+		}
+		seen[name] = struct{}{}
+		if strings.HasPrefix(name, "*.") {
+			suffixes = append(suffixes, name)
+		} else {
+			exact = append(exact, name)
+		}
+	}
+	slices.Sort(exact)
+	slices.Sort(suffixes)
+	return append(exact, suffixes...), nil
 }

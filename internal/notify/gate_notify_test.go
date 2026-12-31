@@ -9,7 +9,7 @@ import (
 )
 
 func TestV4EventsGateNotify(t *testing.T) {
-	cfgRoot, err := store.OpenRoot(filepath.Join(t.TempDir(), "config"), true)
+	cfgRoot, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "config"), true)
 	if err != nil {
 		t.Fatalf("open config root: %v", err)
 	}

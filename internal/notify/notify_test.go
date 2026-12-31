@@ -36,9 +36,18 @@ func notifyFixture(t *testing.T, name string) []byte {
 	return raw
 }
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func fixtureChannel(t *testing.T, endpoint, channelType string) ChannelConfig {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "webhook-url")
+	path := filepath.Join(canonicalTempDir(t), "webhook-url")
 	writeNotifyFile(t, path, endpoint)
 	enabled := true
 	return ChannelConfig{
@@ -110,7 +119,7 @@ func TestV2UnitNotifyConfig(t *testing.T) {
 		})
 	}
 
-	root, err := store.OpenRoot(filepath.Join(t.TempDir(), "config"), true)
+	root, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "config"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,8 +656,8 @@ func TestV2UnitNotifyBrokenChannelOpeningAndRecovery(t *testing.T) {
 	defer receiver.Close()
 
 	healthy := fixtureChannel(t, receiver.URL, "webhook")
-	brokenURLFile := filepath.Join(t.TempDir(), "missing-private-url")
-	root, err := store.OpenRoot(filepath.Join(t.TempDir(), "config"), true)
+	brokenURLFile := filepath.Join(canonicalTempDir(t), "missing-private-url")
+	root, err := store.OpenRoot(filepath.Join(canonicalTempDir(t), "config"), true)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -60,6 +60,15 @@ func newCompilerFixture(t *testing.T) compilerFixture {
 	return f
 }
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func openTestRoot(t *testing.T, path string) *store.Root {
 	t.Helper()
 	r, err := store.OpenRoot(path, true)
@@ -234,24 +243,12 @@ func TestUnitCompilerConfigReadOnce(t *testing.T) {
 	before := f.mustCompile()
 	data := append(fixtureBytes(t, store.ConfigFile), []byte("\n# freshness-only change\n")...)
 	f.write(f.cfg, store.ConfigFile, data)
-	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Close(fd)
-	// Alternating open and close events let inotify distinguish repeat reads.
-	if _, err := unix.InotifyAddWatch(fd, filepath.Join(f.paths.ConfigDir, store.ConfigFile), unix.IN_OPEN|unix.IN_CLOSE_NOWRITE); err != nil {
-		t.Fatal(err)
-	}
+	assertReadOnce := watchConfigReadOnce(t, filepath.Join(f.paths.ConfigDir, store.ConfigFile))
 	after := f.mustCompile()
 	if before.Manifest.SnapshotID != after.Manifest.SnapshotID || before.DesiredInputsSHA256 == after.DesiredInputsSHA256 {
 		t.Fatal("an edit to raw config bytes must change the desired-inputs digest without changing the rendered snapshot")
 	}
-	var events [8 * unix.SizeofInotifyEvent]byte
-	n, err := unix.Read(fd, events[:])
-	if err != nil || n != 2*unix.SizeofInotifyEvent {
-		t.Fatalf("compile must open and close config.yaml exactly once, got %d event bytes: %v", n, err)
-	}
+	assertReadOnce()
 }
 
 func TestUnitCompilerYAMLAliasExpansionLimits(t *testing.T) {
@@ -628,7 +625,7 @@ func TestUnitCompilerPolicyAndGeoData(t *testing.T) {
 	f.gfwlist(domains)
 	_, err = f.compile(Options{})
 	expectValidation(t, err, "required geoip.metadb")
-	fallback := t.TempDir()
+	fallback := canonicalTempDir(t)
 	f.write(f.cfg, "config.yaml", bytes.Replace(fixtureBytes(t, "config.yaml"), []byte(`geodata_dir: ""`), []byte(fmt.Sprintf("geodata_dir: %q", fallback)), 1))
 	mmdb := syntheticMMDB(24)
 	if err := os.WriteFile(filepath.Join(fallback, core.GeoIPFile), mmdb, 0o644); err != nil {
@@ -709,7 +706,11 @@ func TestUnitCompilerValidationSandboxAndEnvironment(t *testing.T) {
 	f.write(f.cache, "geodata/"+core.GeoSiteFile, geo)
 	c := f.mustCompile()
 	scratch := openTestRoot(t, f.paths.TmpDir)
-	bin, err := os.Open("/proc/self/exe") // placeholder FD for the in-process runner
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, err := os.Open(exe) // placeholder FD for the in-process runner
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -789,7 +790,10 @@ func TestUnitCompilerValidationSandboxAndEnvironment(t *testing.T) {
 // Tier 2 builds the actual CLI entrypoint and uses the local official binary.
 // None of these runners or subprocesses are reached by TestUnitCompiler*.
 func TestMihomoCompilerValidate(t *testing.T) {
-	const mihomo = "/bin/mihomo"
+	mihomo := strings.TrimSpace(os.Getenv("HOOPA_MIHOMO_BIN"))
+	if mihomo == "" {
+		mihomo = "/bin/mihomo"
+	}
 	version := exec.Command(mihomo, "-v")
 	version.Env = core.BuildMihomoChildEnv(t.TempDir())
 	out, err := version.CombinedOutput()
@@ -873,11 +877,7 @@ func TestMihomoCompilerValidate(t *testing.T) {
 				t.Fatalf("binary FD identity changed: %v", err)
 			}
 			defer swapTestPath(t, dir.Name(), decoy)()
-			const requiredSeals = unix.F_SEAL_WRITE | unix.F_SEAL_GROW | unix.F_SEAL_SHRINK | unix.F_SEAL_SEAL
-			seals, err := unix.FcntlInt(config.Fd(), unix.F_GET_SEALS, 0)
-			if err != nil || seals&requiredSeals != requiredSeals {
-				t.Fatalf("validation config must be anonymous and sealed (seals=%x): %v", seals, err)
-			}
+			assertSealedValidationConfig(t, config)
 			output, err = runPinnedTestHelper(ctx, hoopa, dir, config, bin)
 			return output, err
 		}
@@ -891,7 +891,11 @@ func TestMihomoCompilerValidate(t *testing.T) {
 	})
 
 	t.Run("exec_thread_privileges_and_inherited_fds", func(t *testing.T) {
-		probe, _, err := core.OpenMihomoBinary("/proc/self/exe")
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe, _, err := core.OpenMihomoBinary(exe)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -990,7 +994,7 @@ func swapTestPath(t *testing.T, path, decoy string) func() {
 
 func pinTestValidationFiles(t *testing.T, config []byte, geodata map[string][]byte) (*os.File, *os.File) {
 	t.Helper()
-	root := openTestRoot(t, filepath.Join(t.TempDir(), "scratch"))
+	root := openTestRoot(t, filepath.Join(canonicalTempDir(t), "scratch"))
 	home, err := root.CreateDir("mihomo-home")
 	if err != nil {
 		t.Fatal(err)
@@ -1044,43 +1048,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func validateExecProbe() error {
-	for fd := range 5 {
-		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
-		if err != nil || flags&unix.FD_CLOEXEC != 0 {
-			return fmt.Errorf("expected inherited FD %d: %v", fd, err)
-		}
-	}
-	for _, fd := range []uintptr{5, 6} {
-		flags, err := unix.FcntlInt(fd, unix.F_GETFD, 0)
-		if !errors.Is(err, unix.EBADF) && (err != nil || flags&unix.FD_CLOEXEC == 0) {
-			return fmt.Errorf("unexpected inherited FD %d: %v", fd, err)
-		}
-	}
-	data, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		return err
-	}
-	if !bytes.Contains(data, []byte("NoNewPrivs:\t1\n")) || !bytes.Contains(data, []byte("Umask:\t0077\n")) {
-		return errors.New("launcher restrictions were lost across exec")
-	}
-	h := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
-	var caps [2]unix.CapUserData
-	if err := unix.Capget(&h, &caps[0]); err != nil {
-		return err
-	}
-	if (caps[0].Effective|caps[0].Permitted)&(1<<unix.CAP_DAC_OVERRIDE) != 0 {
-		return errors.New("CAP_DAC_OVERRIDE remained after exec")
-	}
-	err = os.WriteFile("/proc/self/fd/3/probe-write", []byte("should not be created"), 0o600)
-	if !errors.Is(err, unix.EACCES) {
-		return fmt.Errorf("sealed validation home write returned %v, want EACCES", err)
-	}
-	return nil
-}
-
 func TestUnitCompilerValidateExecErrorDistinctFromConfigRejection(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	badBin := filepath.Join(dir, "not-an-elf")
 	if err := os.WriteFile(badBin, []byte("not an executable format\n"), 0o700); err != nil {
 		t.Fatal(err)

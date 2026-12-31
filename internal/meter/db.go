@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	TelemetryDBFile   = "telemetry.db"
-	TelemetryRODBFile = "telemetry-ro.db"
+	TelemetryDBFile      = "telemetry.db"
+	TelemetryRODBFile    = "telemetry-ro.db"
+	preUpgradeBackup     = "telemetry-pre-v2.db"
+	pendingUpgradeBackup = preUpgradeBackup + ".pending"
 )
 
 // Store owns the daemon-exclusive live telemetry database (<state>/telemetry.db)
@@ -80,12 +82,6 @@ func Open(ctx context.Context, stateRoot *store.Root) (*Store, error) {
 		_ = writerDB.Close()
 		return nil, err
 	}
-	if migrated, err := ensureExtendedScopeKinds(ctx, writerDB); err != nil {
-		_ = writerDB.Close()
-		return nil, err
-	} else if migrated {
-		changed = true
-	}
 	tightenWALSidecarModes(stateRoot)
 
 	readerDSN := sqliteFileURI(dbPath,
@@ -115,6 +111,22 @@ func Open(ctx context.Context, stateRoot *store.Root) (*Store, error) {
 		journalImportSem: make(chan struct{}, 1),
 		roPublishSem:     make(chan struct{}, 1),
 	}
+	// The verified backup doubles as a durable marker across a crash between
+	// the upgrade commit and publication. Retain the v1 image for downgrade.
+	if f, _, err := stateRoot.OpenFileVerifiedReadOnly(pendingUpgradeBackup); err == nil {
+		_ = f.Close()
+		if err = s.PublishReadOnlySnapshot(ctx, PublishOptions{}); err == nil {
+			err = stateRoot.Rename(pendingUpgradeBackup, preUpgradeBackup)
+		}
+		if err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("publish upgraded telemetry: %w", err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		_ = s.Close()
+		return nil, err
+	}
+	// Preserve the startup signal for the daemon's next publication.
 	if changed {
 		s.MarkDirty()
 	}
@@ -192,6 +204,13 @@ func initLiveDB(ctx context.Context, db *sql.DB, root *store.Root) (bool, error)
 		if err := tx.QueryRowContext(ctx, `SELECT schema_version FROM snapshot_meta WHERE id = 1`).Scan(&version); err != nil {
 			return false, fmt.Errorf("%w: read live schema version", ErrTelemetrySnapshotCorrupt)
 		}
+		if version == 1 {
+			if err := tx.Rollback(); err != nil {
+				return false, err
+			}
+			err := upgradeTelemetryV1(ctx, db, root)
+			return err == nil, err
+		}
 		if version != TelemetrySchemaVersion {
 			return false, fmt.Errorf("unsupported telemetry schema_version %d (want %d)", version, TelemetrySchemaVersion)
 		}
@@ -200,17 +219,30 @@ func initLiveDB(ctx context.Context, db *sql.DB, root *store.Root) (bool, error)
 			return false, fmt.Errorf("%w: invalid live commit sequence", ErrTelemetrySnapshotCorrupt)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, schemaDDL); err != nil {
+	changed, err := prepareTelemetrySchema(ctx, tx, tableCount == 0)
+	if err != nil {
+		return false, err
+	}
+	if changed && tableCount != 0 {
+		if _, err := BumpCommitSeqTx(ctx, tx, nil, false); err != nil {
+			return false, fmt.Errorf("advance telemetry repair commit sequence: %w", err)
+		}
+	}
+	return changed, tx.Commit()
+}
+
+func prepareTelemetrySchema(ctx context.Context, tx *sql.Tx, fresh bool) (bool, error) {
+	if _, err := tx.ExecContext(ctx, liveSchemaDDL); err != nil {
 		return false, fmt.Errorf("initialize telemetry schema: %w", err)
 	}
-	if tableCount == 0 {
+	if fresh {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO snapshot_meta (id, schema_version, commit_seq, has_observations)
 			VALUES (1, ?, 0, 0)
 		`, TelemetrySchemaVersion); err != nil {
 			return false, fmt.Errorf("initialize snapshot_meta: %w", err)
 		}
-		return true, tx.Commit()
+		return true, nil
 	}
 	if err := validateStoredIntervals(ctx, tx); err != nil {
 		return false, err
@@ -251,28 +283,130 @@ func initLiveDB(ctx context.Context, db *sql.DB, root *store.Root) (bool, error)
 	if err := applyUpdate(repairOpenedExpiry); err != nil {
 		return false, fmt.Errorf("repair opened expiry baseline: %w", err)
 	}
-	if mutatedRows > 0 {
-		if _, err := BumpCommitSeqTx(ctx, tx, nil, false); err != nil {
-			return false, fmt.Errorf("advance telemetry repair commit sequence: %w", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
 	return mutatedRows > 0, nil
+}
+
+// upgradeTelemetryV1 runs under the daemon lock. Reserve the SQLite writer
+// before reading the backup snapshot. PRAGMAs must be changed outside BEGIN
+// and on the same connection that runs the transactional rebuild.
+func upgradeTelemetryV1(ctx context.Context, db *sql.DB, root *store.Root) (err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	defer func() {
+		_, restoreErr := conn.ExecContext(context.Background(), "PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON")
+		err = errors.Join(err, restoreErr)
+	}()
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON"); err != nil {
+		return err
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Upgrade the deferred transaction to a writer without touching any rows.
+	if _, err := tx.ExecContext(ctx, "UPDATE snapshot_meta SET commit_seq=commit_seq WHERE 0"); err != nil {
+		return err
+	}
+	var seq int64
+	if err := tx.QueryRowContext(ctx, "SELECT commit_seq FROM snapshot_meta WHERE id=1 AND schema_version=1").Scan(&seq); err != nil || seq < 0 {
+		return fmt.Errorf("%w: invalid pre-upgrade metadata", ErrTelemetrySnapshotCorrupt)
+	}
+	if err := backupTelemetryV1(ctx, root, seq); err != nil {
+		return fmt.Errorf("back up telemetry schema 1: %w", err)
+	}
+	if _, err := prepareTelemetrySchema(ctx, tx, false); err != nil {
+		return err
+	}
+	if err := ensureExtendedScopeKinds(ctx, tx); err != nil {
+		return err
+	}
+	if err := checkTelemetryFKs(ctx, tx); err != nil {
+		return err
+	}
+	var next int64
+	if err := tx.QueryRowContext(ctx, `UPDATE snapshot_meta SET schema_version=2, commit_seq=commit_seq+1
+		WHERE id=1 AND schema_version=1 AND commit_seq=? RETURNING commit_seq`, seq).Scan(&next); err != nil {
+		return fmt.Errorf("advance telemetry schema: %w", err)
+	}
+	return tx.Commit()
+}
+
+func checkTelemetryFKs(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) error {
+	var invalid bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check)").Scan(&invalid); err != nil {
+		return err
+	}
+	if invalid {
+		return fmt.Errorf("%w: telemetry foreign key violation", ErrTelemetrySnapshotCorrupt)
+	}
+	return nil
+}
+
+// Use the online backup API so committed WAL pages are included. Verify a
+// self-contained DELETE-mode image without stamping or modifying v1 metadata.
+func backupTelemetryV1(ctx context.Context, root *store.Root, seq int64) error {
+	tmp, err := randomTempSnapshotName()
+	if err != nil {
+		return err
+	}
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	reader, err := sql.Open("sqlite", sqliteFileURI(filepath.Join(root.Path(), TelemetryDBFile), "mode=ro"))
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	s := Store{stateRoot: root, backupReaderDB: reader}
+	defer s.cleanupTempSnapshot(tmp)
+	path := filepath.Join(root.Path(), tmp)
+	if err := s.runSteppedBackup(ctx, path); err != nil {
+		return err
+	}
+	image, err := sql.Open("sqlite", sqliteFileURI(path, "mode=rw"))
+	if err != nil {
+		return err
+	}
+	defer image.Close()
+	var mode, check string
+	if err := image.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
+		return err
+	}
+	if err := image.QueryRowContext(ctx, "PRAGMA integrity_check(1)").Scan(&check); err != nil {
+		return err
+	}
+	var valid bool
+	if err := image.QueryRowContext(ctx, "SELECT schema_version=1 AND commit_seq=? FROM snapshot_meta WHERE id=1", seq).Scan(&valid); err != nil {
+		return err
+	}
+	if !valid || mode != "delete" || check != "ok" {
+		return fmt.Errorf("%w: invalid pre-upgrade backup", ErrTelemetrySnapshotCorrupt)
+	}
+	if err := checkTelemetryFKs(ctx, image); err != nil {
+		return err
+	}
+	if err := image.Close(); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	return root.Rename(tmp, pendingUpgradeBackup)
 }
 
 // ensureExtendedScopeKinds widens the affected CHECK constraints independently.
 // The original table definitions preserve column defaults, foreign keys and any
 // other constraints. Rebuilding the tables also requires restoring their
 // explicit indexes and triggers and the events AUTOINCREMENT high-water mark.
-func ensureExtendedScopeKinds(ctx context.Context, db *sql.DB) (bool, error) {
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer conn.Close()
-
+func ensureExtendedScopeKinds(ctx context.Context, tx *sql.Tx) error {
 	type check struct {
 		column string
 		values []string
@@ -285,22 +419,20 @@ func ensureExtendedScopeKinds(ctx context.Context, db *sql.DB) (bool, error) {
 			{"scope_kind", []string{"pool"}},
 			{"availability_state", []string{"ineligible"}},
 		}},
-		{"incidents", []check{{"scope_kind", []string{"pool", "gate"}}}},
-		{"events", []check{{"scope_kind", []string{"pool", "gate"}}}},
+		{"incidents", []check{{"scope_kind", []string{"pool", "gate", "ring", "ring_peer"}}}},
+		{"events", []check{{"scope_kind", []string{"pool", "gate", "ring", "ring_peer"}}}},
 	}
-	type rebuild struct{ table, ddl string }
-	var pending []rebuild
 	for _, table := range tables {
 		var original string
-		if err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, table.name).Scan(&original); err != nil {
-			return false, err
+		if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, table.name).Scan(&original); err != nil {
+			return err
 		}
 		ddl := original
 		for _, constraint := range table.checks {
 			pattern := regexp.MustCompile(`(?i)CHECK\s*\(\s*` + constraint.column + `\s+IN\s*\(([^)]*)\)`)
 			match := pattern.FindStringSubmatchIndex(ddl)
 			if match == nil {
-				return false, fmt.Errorf("cannot find %s.%s CHECK constraint", table.name, constraint.column)
+				return fmt.Errorf("cannot find %s.%s CHECK constraint", table.name, constraint.column)
 			}
 			var added string
 			for _, value := range constraint.values {
@@ -312,44 +444,12 @@ func ensureExtendedScopeKinds(ctx context.Context, db *sql.DB) (bool, error) {
 			ddl = ddl[:match[3]] + added + ddl[match[3]:]
 		}
 		if ddl != original {
-			pending = append(pending, rebuild{table.name, ddl})
-		}
-	}
-	if len(pending) == 0 {
-		return false, nil
-	}
-
-	// These are connection-scoped pragmas and must be set outside the
-	// transaction. Legacy rename keeps views and other tables' trigger bodies
-	// valid when the original table is temporarily absent.
-	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;`); err != nil {
-		return false, err
-	}
-	migrationErr := func() error {
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		for _, item := range pending {
-			if err := rebuildTelemetryTable(ctx, tx, item.table, item.ddl); err != nil {
-				return fmt.Errorf("migrate %s CHECK constraints: %w", item.table, err)
+			if err := rebuildTelemetryTable(ctx, tx, table.name, ddl); err != nil {
+				return fmt.Errorf("migrate %s CHECK constraints: %w", table.name, err)
 			}
 		}
-		var table string
-		switch err := tx.QueryRowContext(ctx, `SELECT "table" FROM pragma_foreign_key_check LIMIT 1`).Scan(&table); {
-		case err == nil:
-			return fmt.Errorf("foreign key violation in %s after telemetry migration", table)
-		case !errors.Is(err, sql.ErrNoRows):
-			return err
-		}
-		if _, err := BumpCommitSeqTx(ctx, tx, nil, false); err != nil {
-			return err
-		}
-		return tx.Commit()
-	}()
-	_, restoreErr := conn.ExecContext(context.Background(), `PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;`)
-	return migrationErr == nil, errors.Join(migrationErr, restoreErr)
+	}
+	return nil
 }
 
 func rebuildTelemetryTable(ctx context.Context, tx *sql.Tx, table, ddl string) error {

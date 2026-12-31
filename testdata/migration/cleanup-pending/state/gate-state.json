@@ -1,0 +1,18 @@
+{
+  "schema_version": "v1",
+  "mode": "userspace",
+  "socket_path": "@USER_SOCKET@",
+  "leases": {},
+  "identity_mode": "persistent",
+  "pending_serve_reset": true,
+  "pending_cleanup_leases": [
+    "lab"
+  ],
+  "deferred_serve_resets": {
+    "ephemeral": {
+      "names": [
+        "earlier"
+      ]
+    }
+  }
+}

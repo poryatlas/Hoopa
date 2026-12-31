@@ -1,0 +1,5 @@
+{
+  "seal_migration": true,
+  "daemon_exit": true,
+  "post_receipt_write": false
+}

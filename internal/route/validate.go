@@ -48,7 +48,14 @@ func validExternalURL(raw string) bool {
 	return err == nil && number != 0
 }
 
-var subscriptionName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+type subscriptionPattern struct{ *regexp.Regexp }
+
+var subscriptionName = subscriptionPattern{regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)}
+
+func (p subscriptionPattern) MatchString(s string) bool {
+	return !ReservedRingName(s) && p.Regexp.MatchString(s)
+}
+func ReservedRingName(s string) bool { return s == store.RingTarget || s == store.RingProxy }
 
 // ValidateNamespacedNode verifies that a persisted or referenced node uses the
 // canonical "<subscription>::<raw-name>" namespace format.
@@ -64,6 +71,9 @@ func ValidateNamespacedNode(node string) error {
 // either a namespaced remote node, a local compiled Tailscale outbound, or a
 // managed auto/pool group.
 func ValidateSelectionNode(node string) error {
+	if node == store.RingTarget {
+		return nil
+	}
 	for _, prefix := range []string{"hoopa-auto::", "hoopa-pool::", "hoopa-pool-auto::"} {
 		if target, ok := strings.CutPrefix(node, prefix); ok {
 			if err := store.ValidateRouteName(target); err != nil {
@@ -79,6 +89,15 @@ func ValidateSelectionNode(node string) error {
 }
 
 func (r Route) Validate() error {
+	if ReservedRingName(r.Name) {
+		return invalidf("route name %q is reserved", r.Name)
+	}
+	if (r.Ring != "" && (r.Type != RuleRouted || (r.Ring != "auto" && r.Ring != "off"))) || (r.Target != "" && !r.IsRingPinned()) || r.DefaultTarget == store.RingProxy {
+		return invalidf("route %q has an invalid Ring mode or target", r.Name)
+	}
+	if _, err := r.NormalizedRingDomains(); err != nil {
+		return err
+	}
 	if err := store.ValidateRouteName(r.Name); err != nil {
 		return err
 	}
@@ -106,6 +125,14 @@ func (r Route) validateManaged() error {
 		if _, err := store.ParseLoopbackAddr(r.ListenHost); err != nil {
 			return err
 		}
+	}
+	if r.IsRingPinned() {
+		if r.Subscriptions != nil || r.Tiers != nil || r.Tailscale != nil || r.Filter.Include != nil || r.Filter.Exclude != nil ||
+			r.Filter.Nodes != nil || r.Strategy != "" || r.StrategyOptions != nil ||
+			r.RuleMode != "" || r.RuleSource != "" || r.DefaultTarget != "" || r.EmptyPolicy != "" {
+			return invalidf("pinned route %q target ring must be exclusive", r.Name)
+		}
+		return nil
 	}
 	switch r.EffectiveEmptyPolicy() {
 	case "block", "reject":
@@ -206,7 +233,7 @@ func (r Route) validateManaged() error {
 		}
 		if r.DefaultTarget != "" {
 			switch r.DefaultTarget {
-			case "DIRECT", "REJECT":
+			case "DIRECT", "REJECT", store.RingTarget:
 			case "PROXY":
 				if len(r.Subscriptions) == 0 {
 					return invalidf("route %q default_target PROXY requires route subscriptions", r.Name)

@@ -429,6 +429,22 @@ func hasUniqueJSONMembers(decoder *json.Decoder) bool {
 	return err == nil
 }
 
+// RingScope is the sole mapping from a current Ring event to its scope.
+// Unknown codes never fall back to a legacy Gate or other operational scope.
+func RingScope(code string) string {
+	switch code {
+	case "ring_peer_unreachable", "ring_path_degraded", "ring_path_flapping", "ring_latency_high":
+		return "ring_peer"
+	case "ring_control_disconnected", "ring_key_expiring", "ring_observation_gap",
+		"ring_plugin_failed", "ring_relay_unavailable", "ring_gate_expiring":
+		return "ring"
+	default:
+		return ""
+	}
+}
+
+func isRingScope(scope string) bool { return scope == "ring" || scope == "ring_peer" }
+
 func isOperationalEvent(event string) bool {
 	switch event {
 	case "sub_refresh_failed", "apply_rolled_back", "expiry_warning", "expiry_critical", "expired",
@@ -437,7 +453,7 @@ func isOperationalEvent(event string) bool {
 		"gate_opened", "gate_expiring", "gate_closed", "gate_expired", "gate_cleanup_failed":
 		return true
 	default:
-		return false
+		return RingScope(event) != ""
 	}
 }
 
@@ -453,6 +469,9 @@ func MatchRules(cfg NotifyConfig, ev MatchEventInput) []MatchedRecipient {
 	// this internal type. Routing exposes the contract's apply_rolled_back name.
 	if ev.EventType == "automatic_rollback" && ev.ScopeKind == "core" && ev.Transition == TransitionCompleted {
 		ev.EventType = "apply_rolled_back"
+	}
+	if isRingScope(ev.ScopeKind) != (RingScope(ev.EventType) != "") {
+		return nil
 	}
 	severity := SeverityRank(ev.Severity)
 	if !isOperationalEvent(ev.EventType) || severity == 0 {
@@ -521,7 +540,7 @@ func matchRuleScope(rule RuleConfig, ev MatchEventInput) bool {
 			return true
 		}
 		return slices.ContainsFunc(ev.AffectedRoutes, func(route string) bool { return slices.Contains(rule.Routes, route) })
-	case "core":
+	case "core", "ring", "ring_peer":
 		return len(rule.Routes) == 0 && len(rule.Subscriptions) == 0 && len(rule.Gates) == 0
 	case "gate":
 		if len(rule.Routes) > 0 || len(rule.Subscriptions) > 0 {

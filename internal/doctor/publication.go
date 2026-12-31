@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
 	"github.com/poryatlas/hoopa/internal/sub"
@@ -16,7 +15,7 @@ import (
 
 // Publication membership comes from the active immutable inputs, never from
 // the desired route or from a subscription with a coincidentally matching name.
-func (inv Inventory) projectPublication(ctx context.Context, manifest store.RuntimeSnapshot, id string, config, state, cache *store.Root, now time.Time, publishedNodes map[string][]string, localOutbounds map[string]store.SnapshotTailscaleOutbound) error {
+func (inv Inventory) projectPublication(ctx context.Context, manifest store.RuntimeSnapshot, id string, config, state, cache *store.Root, now time.Time, publishedNodes map[string][]string) error {
 	if id == "" || ctx.Err() != nil {
 		return nil
 	}
@@ -95,7 +94,7 @@ func (inv Inventory) projectPublication(ctx context.Context, manifest store.Runt
 			if ctx.Err() != nil {
 				return nil
 			}
-			if _, local := localOutbounds[node]; local {
+			if node == store.RingTarget || node == store.RingProxy {
 				continue
 			}
 			name := owners[node]
@@ -125,32 +124,6 @@ func (inv Inventory) projectPublication(ctx context.Context, manifest store.Runt
 		slices.SortFunc(snap.Subscriptions, func(a, b Subscription) int { return strings.Compare(a.Name, b.Name) })
 	}
 	return nil
-}
-
-func publishedTailscaleOutbounds(manifest store.RuntimeSnapshot) map[string]store.SnapshotTailscaleOutbound {
-	if len(manifest.TailscaleOutbounds) == 0 {
-		return nil
-	}
-	outbounds := make(map[string]store.SnapshotTailscaleOutbound, len(manifest.TailscaleOutbounds))
-	for _, outbound := range manifest.TailscaleOutbounds {
-		if outbound.ProxyName != "hoopa-ts-"+outbound.Name || store.ValidateTailscaleProxyName(outbound.ProxyName) != nil {
-			continue
-		}
-		if outbound.Kind == "mihomo-native" && outbound.Name != "default" || outbound.Kind == "userspace-socks5" && outbound.Name == "default" {
-			outbounds[outbound.ProxyName] = outbound
-		}
-	}
-	return outbounds
-}
-
-func pendingOutboundDefinition(active store.SnapshotTailscaleOutbound, desired store.DeclaredTailscaleOutbound) bool {
-	if desired.Kind != active.Kind {
-		return true
-	}
-	if desired.Extra != nil {
-		return compiler.NativeTailscaleOutboundChanged(*desired.Extra, active)
-	}
-	return desired.ConfigSHA256 != active.ConfigSHA256
 }
 
 func activeFetchTime(p store.ProvenanceSubscription, config, cache *store.Root) (*time.Time, string, error) {

@@ -210,7 +210,7 @@ func validateEventListOptions(opts EventListOptions) error {
 		return invalidEventQuery("unsupported event severity")
 	}
 	switch opts.ScopeKind {
-	case "", "route", "subscription", "pool", "core", "gate":
+	case "", "route", "subscription", "pool", "core", "gate", "ring", "ring_peer":
 	default:
 		return invalidEventQuery("unsupported event scope kind")
 	}
@@ -327,12 +327,21 @@ func queryEventRows(ctx context.Context, tx *sql.Tx, query string, args ...any) 
 		if err := normalizeEventTimes(&e.CreatedAt); err != nil {
 			return nil, err
 		}
-		e.EventType = publicEventType(e.EventType)
-		e.ScopeName = store.RedactPrivateURLs(e.ScopeName)
-		e.Summary = store.RedactPrivateURLs(e.Summary)
-		e.DiagnosticCommand = store.RedactPrivateURLs(e.DiagnosticCommand)
-		e.DoctorCommand = store.RedactPrivateURLs(e.DoctorCommand)
-		e.Context, err = redactEventContext(rawContext)
+		if isRingScope(e.ScopeKind) {
+			if RingScope(e.EventType) != e.ScopeKind || !ringEventID.MatchString(e.EventID) {
+				return nil, errors.New("invalid stored Ring event")
+			}
+			e.ScopeName, e.Summary = safeRingAlias(e.ScopeName), e.EventType
+			e.DiagnosticCommand, e.DoctorCommand = ringAction, ringAction
+			e.Context, err = json.Marshal(ringEvidence(rawContext))
+		} else {
+			e.EventType = publicEventType(e.EventType)
+			e.ScopeName = store.RedactPrivateURLs(e.ScopeName)
+			e.Summary = store.RedactPrivateURLs(e.Summary)
+			e.DiagnosticCommand = store.RedactPrivateURLs(e.DiagnosticCommand)
+			e.DoctorCommand = store.RedactPrivateURLs(e.DoctorCommand)
+			e.Context, err = redactEventContext(rawContext)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -419,6 +428,9 @@ func readEventDeliveries(ctx context.Context, tx *sql.Tx, events []EventWithDeli
 		d.ChannelName = store.RedactPrivateURLs(d.ChannelName)
 		d.LastError = store.RedactPrivateURLs(d.LastError)
 		i := indexes[eventID]
+		if isRingScope(events[i].ScopeKind) && d.LastError != "" {
+			d.LastError = "delivery_failed"
+		}
 		events[i].Deliveries = append(events[i].Deliveries, d)
 	}
 	return rows.Err()
@@ -466,6 +478,15 @@ func scanIncident(row interface{ Scan(...any) error }) (IncidentSummary, error) 
 	}
 	if err := normalizeEventTimes(&i.FirstSeenAt, &i.LastSeenAt, i.ResolvedAt); err != nil {
 		return IncidentSummary{}, err
+	}
+	if isRingScope(i.ScopeKind) {
+		if RingScope(i.EventType) != i.ScopeKind {
+			return IncidentSummary{}, errors.New("invalid stored Ring incident")
+		}
+		i.ScopeName = safeRingAlias(i.ScopeName)
+		i.IncidentKey = i.ScopeKind + ":" + i.ScopeName + ":" + i.EventType
+		i.AffectedRoutes = []string{}
+		return i, nil
 	}
 	i.EventType = publicEventType(i.EventType)
 	i.IncidentKey = store.RedactPrivateURLs(i.IncidentKey)

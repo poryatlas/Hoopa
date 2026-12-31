@@ -10,15 +10,14 @@ import (
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
-	"github.com/poryatlas/hoopa/internal/deps/binselect"
 	"github.com/poryatlas/hoopa/internal/platform"
 	"github.com/poryatlas/hoopa/internal/readiness"
 	"github.com/poryatlas/hoopa/internal/route"
 	"github.com/poryatlas/hoopa/internal/store"
-	"golang.org/x/sys/unix"
 )
 
 type DryRunResult struct {
+	RingReferenced      bool                            `json:"ring_referenced,omitempty"`
 	Readiness           map[string]store.RouteReadiness `json:"readiness,omitempty"`
 	Action              string                          `json:"action"`
 	PlannedExecMode     string                          `json:"planned_exec_mode,omitempty"`
@@ -118,25 +117,6 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 			return DryRunResult{}, invalidf("active snapshot is missing or corrupt")
 		}
 	}
-	nativeDigests := core.MihomoNativeTailscaleDigests(manifest.TailscaleOutbounds)
-	verified := prior.Manifest
-	if current.VerifiedAt == nil {
-		verified = store.RuntimeSnapshot{}
-		if current.LKGVerifiedAt != nil {
-			lkg := prior
-			if current.LKGSnapshotID != current.ActiveSnapshotID {
-				lkg, err = store.ReadSnapshot(state, current.LKGSnapshotID)
-				if err != nil {
-					return DryRunResult{}, invalidf("last known good snapshot is missing or corrupt")
-				}
-			}
-			verified = lkg.Manifest
-		}
-	}
-	plannedExecMode := ""
-	if verified.SnapshotID != "" && !maps.Equal(core.MihomoNativeTailscaleDigests(verified.TailscaleOutbounds), nativeDigests) {
-		plannedExecMode = "restart"
-	}
 	diff, err := compareSnapshots(prior, candidate.SnapshotBundle)
 	if err != nil {
 		return DryRunResult{}, err
@@ -155,7 +135,6 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 	if live != nil && !ephemeral && live.LoadedGeoDataDigests != nil &&
 		maps.Equal(live.LoadedGeoDataDigests, manifest.GeoDataDigests) &&
 		maps.Equal(live.LoadedRuleSetDigests, manifest.RuleSetDigests) &&
-		maps.Equal(live.LoadedTailscaleOutbounds, nativeDigests) &&
 		(identity.Dev != live.ExeDev || identity.Ino != live.ExeIno) {
 		taint, err := route.ReadSelectorTaint(state)
 		if err != nil {
@@ -179,35 +158,13 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 		listeners = append(listeners, plannedListener{r.Name, "tcp", r.ListenHost, r.ListenPort, r.ProxyURL})
 	}
 	e := readiness.Evidence{Source: "planned", Pair: "unknown"}
-	if len(manifest.TailscaleOutbounds) > 0 {
-		e.Pair = "present"
-		if _, _, err := binselect.Pair(paths, candidate.GateInputs.Tailscale); err != nil {
-			e.Pair = "missing"
-		}
-	}
 	return DryRunResult{
-		Readiness: readiness.Evaluate(candidate.SnapshotBundle, e),
-		Action:    "dry_run", PlannedExecMode: plannedExecMode, EphemeralSecret: ephemeral, CandidateSnapshotID: manifest.SnapshotID,
+		RingReferenced: candidate.RingReferenced,
+		Readiness:      readiness.Evaluate(candidate.SnapshotBundle, e),
+		Action:         "dry_run", EphemeralSecret: ephemeral, CandidateSnapshotID: manifest.SnapshotID,
 		MihomoConfigSHA256: manifest.MihomoConfigSHA256, RuntimeInputSHA256: manifest.RuntimeInputSHA256,
 		PlannedListeners: listeners, RouteDiff: diff,
 	}, nil
-}
-
-// NativeTailscaleOutboundChanged compares a desired definition and auth-key
-// reference with the active manifest using the compiler's outbound digest.
-func NativeTailscaleOutboundChanged(desired store.ExtraMihomoOutbound, active store.SnapshotTailscaleOutbound) bool {
-	if desired.AuthKeyFile != active.AuthKeyFile {
-		return true
-	}
-	_, digest, err := buildMihomoTailscaleProxyNode(desired, active.ProxyName, active.StateDir)
-	if err != nil || digest != active.ConfigSHA256 {
-		return true
-	}
-	if desired.AuthKeyFile == "" {
-		return false
-	}
-	key, err := store.ReadTailscaleAuthKeyFile(desired.AuthKeyFile)
-	return err == nil && store.SHA256Hex([]byte(key)) != active.AuthKeySHA256
 }
 
 func confirmLiveController(ctx context.Context, live *core.CoreRuntimeState, secret string) bool {
@@ -227,14 +184,14 @@ func liveCore(state *store.Root) (*core.CoreRuntimeState, error) {
 	if err != nil || runtime == nil {
 		return runtime, err
 	}
-	fd, err := platform.OpenVerifiedPidfd(runtime.ProcessIdentity)
+	fd, err := platform.OpenProcessHandle(runtime.ProcessIdentity)
 	if core.IsStaleProcess(err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	unix.Close(fd)
+	fd.Close()
 	return runtime, nil
 }
 
@@ -308,7 +265,6 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 			fieldChange{"log_level", oldConfig.LogLevel != newConfig.LogLevel},
 			fieldChange{"override", !maps.EqualFunc(oldConfig.Extra, newConfig.Extra, reflect.DeepEqual)},
 			fieldChange{"proxy_definitions", !slices.EqualFunc(oldConfig.Proxies, newConfig.Proxies, reflect.DeepEqual)},
-			fieldChange{"tailscale_outbounds", !slices.Equal(prior.Manifest.TailscaleOutbounds, candidate.Manifest.TailscaleOutbounds)},
 		)
 	}
 	oldGroups := selectorByName(oldConfig.ProxyGroups)
@@ -364,6 +320,7 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 			fieldChange{"strategy_options", strategyOptsChanged},
 			fieldChange{"tier_group_names", !slices.Equal(old.TierGroupNames, r.TierGroupNames)},
 			fieldChange{"type", old.Type != r.Type},
+			fieldChange{"target", old.Type == "pinned" && r.Type == "pinned" && (old.GroupName == "") != (r.GroupName == "")},
 		)
 		if len(fields) == 0 {
 			diff.Unchanged = append(diff.Unchanged, r.Name)

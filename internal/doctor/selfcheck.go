@@ -224,7 +224,7 @@ func resolveAdapter(command string) (trialAdapter, error) {
 	}
 	// Preserve kernel path traversal across symlinks and "..". Both starts
 	// inherit the same working directory from the invoking process.
-	fd, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(path, platform.PathOpenFlag|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return trialAdapter{}, err
 	}
@@ -238,5 +238,5 @@ func resolveAdapter(command string) (trialAdapter, error) {
 }
 func (a trialAdapter) valid() bool {
 	info, err := os.Stat(a.path)
-	return err == nil && os.SameFile(info, a.info) && info.Sys().(*syscall.Stat_t).Ctim == a.info.Sys().(*syscall.Stat_t).Ctim
+	return err == nil && os.SameFile(info, a.info) && platform.ChangeTime(info.Sys().(*syscall.Stat_t)) == platform.ChangeTime(a.info.Sys().(*syscall.Stat_t))
 }

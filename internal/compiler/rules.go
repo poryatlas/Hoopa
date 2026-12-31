@@ -64,33 +64,11 @@ func compiledFromSubRule(entry sub.SubRule, target string) CompiledRule {
 	}
 }
 
-func tailscaleCoexistenceRules(coex store.EffectiveCoexistenceConfig) []CompiledRule {
-	var rules []CompiledRule
-	if coex.DirectTailnetCIDRs {
-		rules = append(rules,
-			CompiledRule{Source: "tailscale-coexistence", MatchType: "IP-CIDR", Value: "100.64.0.0/10", Target: "DIRECT", NoResolve: true},
-			CompiledRule{Source: "tailscale-coexistence", MatchType: "IP-CIDR6", Value: "fd7a:115c:a1e0::/48", Target: "DIRECT", NoResolve: true},
-		)
-	}
-	if coex.DirectTSNetSuffix {
-		rules = append(rules,
-			CompiledRule{Source: "tailscale-coexistence", MatchType: "DOMAIN-SUFFIX", Value: "ts.net", Target: "DIRECT"},
-		)
-	}
-	return rules
-}
-
 // compileSplitRules produces the ordered, deduplicated rule stack for a
 // rule-routed listener. In custom and hybrid modes, local priority is
 // whitelist -> reject -> blacklist -> gfwlist/subscription -> MATCH.
 func compileSplitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string) []CompiledRule {
-	return compileSplitRulesWithCoexistence(mode, p, gfw, subRules, target, store.EffectiveCoexistenceConfig{})
-}
-
-func compileSplitRulesWithCoexistence(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string, coex store.EffectiveCoexistenceConfig) []CompiledRule {
-	coexRules := tailscaleCoexistenceRules(coex)
-	rules := make([]CompiledRule, 0, len(coexRules)+len(p.Whitelist)+len(p.Reject)+len(p.Blacklist)+len(gfw.DirectDomains)+len(gfw.ProxyDomains)+len(subRules)+1)
-	rules = append(rules, coexRules...)
+	rules := make([]CompiledRule, 0, len(p.Whitelist)+len(p.Reject)+len(p.Blacklist)+len(gfw.DirectDomains)+len(gfw.ProxyDomains)+len(subRules)+1)
 	terminal := CompiledRule{Source: "match", MatchType: "MATCH", Target: "DIRECT"}
 	switch mode {
 	case "", "custom":
@@ -149,6 +127,8 @@ func compileSplitRulesWithCoexistence(mode string, p policy.RoutingPolicy, gfw p
 
 func resolveRuleTarget(raw, routeTarget string, poolTargets map[string]string, routeNames map[string]struct{}) (string, error) {
 	switch raw {
+	case store.RingTarget:
+		return store.RingProxy, nil
 	case "DIRECT", "REJECT":
 		return raw, nil
 	case "PROXY":
@@ -177,16 +157,11 @@ type RuleSetCompiledInput struct {
 // compileOrderedRules builds the Mihomo sub-rule sequence for rule_mode: rules
 // using routing.yaml's global ordered rules: list and the route's default_target.
 func compileOrderedRules(p policy.RoutingPolicy, gfw policy.GFWListRules, rsInput RuleSetCompiledInput, routeTarget, defaultTarget string, poolTargets map[string]string, routeNames map[string]struct{}) ([]CompiledRule, error) {
-	return compileOrderedRulesWithCoexistence(p, gfw, rsInput, routeTarget, defaultTarget, poolTargets, routeNames, store.EffectiveCoexistenceConfig{})
-}
-
-func compileOrderedRulesWithCoexistence(p policy.RoutingPolicy, gfw policy.GFWListRules, rsInput RuleSetCompiledInput, routeTarget, defaultTarget string, poolTargets map[string]string, routeNames map[string]struct{}, coex store.EffectiveCoexistenceConfig) ([]CompiledRule, error) {
 	resolvedDefault, err := resolveRuleTarget(defaultTarget, routeTarget, poolTargets, routeNames)
 	if err != nil {
 		return nil, err
 	}
-	coexRules := tailscaleCoexistenceRules(coex)
-	rules := make([]CompiledRule, 0, len(p.Rules)+len(coexRules)+1)
+	rules := make([]CompiledRule, 0, len(p.Rules)+1)
 	for _, entry := range p.Rules {
 		resolvedTarget, err := resolveRuleTarget(entry.Target, routeTarget, poolTargets, routeNames)
 		if err != nil {
@@ -234,10 +209,6 @@ func compileOrderedRulesWithCoexistence(p policy.RoutingPolicy, gfw policy.GFWLi
 			rules = append(rules, compiledFromPolicyRule("rules", policy.Rule{Type: entry.Type, Value: entry.Value}, resolvedTarget))
 		}
 	}
-	// In rule_mode: rules, place Tailscale coexistence DIRECT rules after
-	// user-authored rules: and immediately before terminal MATCH so explicit
-	// user rules win while unmatched Tailnet traffic bypasses default_target.
-	rules = append(rules, coexRules...)
 	seen := make(map[string]struct{}, len(rules))
 	unique := rules[:0]
 	for _, entry := range rules {
@@ -250,6 +221,131 @@ func compileOrderedRulesWithCoexistence(p policy.RoutingPolicy, gfw policy.GFWLi
 	return append(unique, CompiledRule{Source: "match", MatchType: "MATCH", Target: resolvedDefault}), nil
 }
 
+// ringRules is shared by snapshot rendering and the offline policy simulator.
+// Only local rules can resolve to the reserved proxy. An auto guard is fixed
+// even when the ordinary selector is empty or has a manual selection.
+func ringRules(r route.Route, ordinary []CompiledRule, tripped bool) ([]CompiledRule, error) {
+	var prefix []CompiledRule
+	var normalizedDomains []string
+	if r.Ring == "auto" {
+		target := store.RingProxy
+		if tripped {
+			target = "REJECT"
+		}
+		prefix = []CompiledRule{
+			{"ring-auto", "IP-CIDR", "100.64.0.0/10", target, true},
+			{"ring-auto", "IP-CIDR6", "fd7a:115c:a1e0::/48", target, true},
+			{"ring-auto", "DOMAIN-SUFFIX", "ts.net", target, false},
+		}
+		var exact, suffixes []string
+		seen := make(map[string]struct{}, len(r.RingDomains))
+		for _, raw := range r.RingDomains {
+			domain, ok := store.NormalizeRingDomain(raw)
+			if !ok {
+				domain = strings.ToLower(strings.TrimSuffix(raw, "."))
+			}
+			if _, dup := seen[domain]; dup {
+				continue
+			}
+			seen[domain] = struct{}{}
+			normalizedDomains = append(normalizedDomains, domain)
+			if suffix, isWild := strings.CutPrefix(domain, "*."); isWild {
+				suffixes = append(suffixes, suffix)
+			} else {
+				exact = append(exact, domain)
+			}
+		}
+		slices.Sort(exact)
+		slices.Sort(suffixes)
+		for _, domain := range exact {
+			prefix = append(prefix, CompiledRule{"ring-auto", "DOMAIN", domain, target, false})
+		}
+		for _, suffix := range suffixes {
+			prefix = append(prefix, CompiledRule{"ring-auto", "DOMAIN-SUFFIX", suffix, target, false})
+		}
+	}
+	for _, entry := range ordinary {
+		if entry.Target == store.RingProxy {
+			entry.Source = "ring-rule"
+			if tripped {
+				entry.Target = "REJECT"
+			}
+		}
+		if r.Ring == "auto" {
+			if entry.Source == "tailscale-coexistence" {
+				continue
+			}
+			if entry.Target == "REJECT" && (entry.Source == "reject" || strings.HasPrefix(entry.Source, "rules")) && overlapsRing(entry, normalizedDomains) {
+				return nil, invalidf("route %q Ring prefix conflicts with an explicit REJECT", r.Name)
+			}
+			if entry.Source == "ring-rule" && coveredByRingPrefix(entry, normalizedDomains) {
+				continue
+			}
+		}
+		prefix = append(prefix, entry)
+	}
+	return prefix, nil
+}
+
+func overlapsRing(rule CompiledRule, domains []string) bool {
+	switch rule.MatchType {
+	case "DOMAIN", "DOMAIN-SUFFIX":
+		val := strings.ToLower(strings.TrimSuffix(rule.Value, "."))
+		if val == "ts.net" || strings.HasSuffix(val, ".ts.net") {
+			return true
+		}
+		if rule.MatchType == "DOMAIN-SUFFIX" && val == "net" {
+			return true
+		}
+		for _, d := range domains {
+			if suffix, isWild := strings.CutPrefix(d, "*."); isWild {
+				if val == suffix || strings.HasSuffix(val, "."+suffix) {
+					return true
+				}
+				if rule.MatchType == "DOMAIN-SUFFIX" && strings.HasSuffix(suffix, "."+val) {
+					return true
+				}
+			} else if d == val || (rule.MatchType == "DOMAIN-SUFFIX" && strings.HasSuffix(d, "."+val)) {
+				return true
+			}
+		}
+	case "IP-CIDR", "IP-CIDR6":
+		p, err := netip.ParsePrefix(rule.Value)
+		return err == nil && (p.Overlaps(netip.MustParsePrefix("100.64.0.0/10")) || p.Overlaps(netip.MustParsePrefix("fd7a:115c:a1e0::/48")))
+	}
+	return false
+}
+
+func coveredByRingPrefix(rule CompiledRule, domains []string) bool {
+	switch rule.MatchType {
+	case "DOMAIN", "DOMAIN-SUFFIX":
+		val := strings.ToLower(strings.TrimSuffix(rule.Value, "."))
+		if val == "ts.net" || strings.HasSuffix(val, ".ts.net") {
+			return true
+		}
+		for _, d := range domains {
+			if suffix, isWild := strings.CutPrefix(d, "*."); isWild {
+				if val == suffix || strings.HasSuffix(val, "."+suffix) {
+					return true
+				}
+			} else if rule.MatchType == "DOMAIN" && d == val {
+				return true
+			}
+		}
+	case "IP-CIDR", "IP-CIDR6":
+		p, err := netip.ParsePrefix(rule.Value)
+		if err != nil {
+			return false
+		}
+		for _, protected := range []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")} {
+			if p.Addr().Is4() == protected.Addr().Is4() && protected.Contains(p.Addr()) && p.Bits() >= protected.Bits() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func renderCompiledRules(compiled []CompiledRule) []string {
 	rendered := make([]string, len(compiled))
 	for i, rule := range compiled {
@@ -260,10 +356,6 @@ func renderCompiledRules(compiled []CompiledRule) []string {
 
 func splitRules(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string) []string {
 	return renderCompiledRules(compileSplitRules(mode, p, gfw, subRules, target))
-}
-
-func splitRulesWithCoexistence(mode string, p policy.RoutingPolicy, gfw policy.GFWListRules, subRules []sub.SubRule, target string, coex store.EffectiveCoexistenceConfig) []string {
-	return renderCompiledRules(compileSplitRulesWithCoexistence(mode, p, gfw, subRules, target, coex))
 }
 
 // PolicyTestResult describes the deterministic offline rule evaluation outcome
@@ -332,6 +424,12 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 		base.Source = "pinned"
 		base.Rule = "PINNED"
 		base.Target = "hoopa-route::" + selected.Name
+		if selected.IsRingPinned() {
+			if _, err := loadRingIntent(lock, cfg, []route.Route{selected}, policy.RoutingPolicy{}, Options{StateDir: paths.StateDir}); err != nil {
+				return PolicyTestResult{}, err
+			}
+			base.Target = store.RingProxy
+		}
 		base.Action = "proxy"
 		return base, nil
 	}
@@ -347,15 +445,13 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 	if err != nil {
 		return PolicyTestResult{}, err
 	}
+	if _, err := loadRingIntent(lock, cfg, routesFile.Routes, routing, Options{StateDir: paths.StateDir}); err != nil {
+		return PolicyTestResult{}, err
+	}
 	gfwlist, err := policy.LoadGFWList(cache, routing.GFWList.Enabled)
 	if err != nil {
 		return PolicyTestResult{}, err
 	}
-	tsCfg, _, err := store.LoadTailscaleConfig(lock.Root())
-	if err != nil {
-		return PolicyTestResult{}, err
-	}
-	coex := tsCfg.EffectiveCoexistence()
 	ruleMode := selected.EffectiveRuleMode()
 	base.RuleMode = ruleMode
 	var compiled []CompiledRule
@@ -380,7 +476,7 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 		if err != nil {
 			return PolicyTestResult{}, err
 		}
-		compiled, err = compileOrderedRulesWithCoexistence(routing, gfwlist, rsInput, routeTarget, selected.EffectiveDefaultTarget(), poolTargets, routeNames, coex)
+		compiled, err = compileOrderedRules(routing, gfwlist, rsInput, routeTarget, selected.EffectiveDefaultTarget(), poolTargets, routeNames)
 		if err != nil {
 			return PolicyTestResult{}, err
 		}
@@ -400,9 +496,13 @@ func EvaluatePolicy(paths store.Paths, routeName, rawInput string) (PolicyTestRe
 			subRules = cached.Rules
 		}
 		target := "hoopa-route::" + selected.Name
-		compiled = compileSplitRulesWithCoexistence(ruleMode, routing, gfwlist, subRules, target, coex)
+		compiled = compileSplitRules(ruleMode, routing, gfwlist, subRules, target)
 	}
 
+	compiled, err = ringRules(selected, compiled, false)
+	if err != nil {
+		return PolicyTestResult{}, err
+	}
 	var geoSiteData, geoIPData []byte
 	var geoSiteLoaded, geoIPLoaded bool
 	uninspectedSeen := make(map[string]struct{})
