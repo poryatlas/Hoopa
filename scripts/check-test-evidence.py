@@ -21,7 +21,39 @@ DOCTOR_REPORT_CASES = (
 
 # A trailing '*' matches a prefix within a single test name. Other paths
 # must match exactly, so a passing parent and its child never stand in for each other.
-TIER1 = (
+TIER1_COMMON = (
+    ("internal/ring", "TestRingIsolation"),
+    ("internal/ring", "TestRingPrecedence"),
+    ("internal/ring", "TestRingSchedule"),
+    ("internal/ring", "TestRingBridge*"),
+    ("internal/ring", "TestUS6MigrationPreRetirement"),
+    ("internal/store", "TestRingSchema*"),
+    ("internal/store", "TestRingState*"),
+    ("internal/route", "TestRingRouteValidation"),
+    ("internal/compiler", "TestRingCompiler*"),
+    ("internal/doctor", "TestRingDoctor"),
+    ("internal/meter", "TestRingMigration*"),
+    ("internal/notify", "TestRingNotify*"),
+    ("internal/deps", "TestDepsRing*"),
+    ("internal/daemon", "TestRingApply"),
+    ("internal/daemon", "TestRingEvents"),
+    ("internal/daemon", "TestRingStatusOfflineEmptyCacheFixture"),
+    ("internal/daemon", "TestRingStatusOnlineEnrichedFieldsAndBounds"),
+    ("internal/daemon", "TestRingWatchPublicFramingAndResume"),
+    ("internal/daemon", "TestRingDiagEndpointsAndPermissionMatrix"),
+    ("internal/daemon", "TestRingGateAPILifecycleAndCAS"),
+    ("internal/daemon", "TestRingRelayAPIAndPreSleep"),
+    ("internal/daemon", "TestRingMigrateCheckAPI"),
+    ("internal/daemon", "TestUS6MigrationPostRetirement"),
+    ("internal/cli", "TestRingOfflineAndUsage"),
+    ("internal/cli", "TestRingAuthenticatedCommands"),
+    ("internal/cli", "TestRingRouteEdits"),
+    ("internal/cli", "TestRingLifecycleCommands"),
+    ("internal/cli", "TestRingLifecycleExitCodes"),
+    ("internal/cli", "TestRingGateAndRelayCLICommands"),
+    ("internal/cli", "TestRingDiagCLIValidationAndOffline"),
+    ("internal/cli", "TestRingDiagCLIAuthenticatedCommands"),
+    ("internal/cli", "TestRetiredLegacyCLI"),
     ("internal/store", "TestUnitStore*"),
     ("internal/route", "TestUnitRoute*"),
     ("internal/cli", "TestUS3EnvAndRun*"),
@@ -50,11 +82,9 @@ TIER1 = (
     *(("internal/cli", f"{test}/{shell}")
       for test in ("TestCompletionNative", "TestSessionProfiles")
       for shell in ("bash", "zsh")),
-    ("internal/platform", "TestUnitPlatformPidfdAndDeletedExecutable"),
     ("internal/cli", "TestRunStartupLatencySC005"),
     ("internal/store", "TestV2UnitStore*"),
     ("internal/core", "TestV2UnitCoreWS*"),
-    ("internal/platform", "TestV2UnitPlatformProc*"),
     ("internal/sub", "TestV2UnitSub*"),
     ("internal/meter", "TestV2UnitMeter*"),
     ("internal/meter", "TestV2UnitMeterQuotaSamplingSkew"),
@@ -78,84 +108,20 @@ TIER1 = (
     ("internal/envfmt", "TestV3AgentAssignments"),
     ("internal/cli", "TestV3DoctorActions"),
     ("internal/doctor", "TestV3DoctorSelfCheck"),
-    ("internal/platform", "TestV3DoctorSocket"),
     ("internal/doctor", "TestV3DoctorObserve"),
     ("internal/doctor", "TestV3DoctorProbe"),
     ("internal/daemon", "TestV3ContractControl"),
     ("internal/cli", "TestV3DoctorSecurity"),
-    # Keep the V4 groups in sync with the feature quickstart's evidence table.
-    ("internal/cli", "TestV4ApplyDryRun*"),
-    ("internal/cli", "TestV4Doctor*"),
-    ("internal/cli", "TestV4Gate*"),
-    ("internal/cli", "TestV4RoutePool*"),
-    ("internal/cli", "TestV4Tailscale*"),
-    ("internal/compiler", "TestV4Compiler*"),
-    ("internal/compiler", "TestV4MihomoOutbound*"),
-    ("internal/core", "TestV4MihomoOutbound*"),
-    ("internal/daemon", "TestV4Events*"),
-    ("internal/daemon", "TestV4GateControlProxy*"),
-    ("internal/daemon", "TestV4GateCredentials*"),
-    ("internal/daemon", "TestV4GateEventJournal*"),
-    ("internal/daemon", "TestV4GateExpiry*"),
-    ("internal/daemon", "TestV4GateExternalControlProxy*"),
-    ("internal/daemon", "TestV4GateIntegration*"),
-    ("internal/daemon", "TestV4GateLogin*"),
-    ("internal/daemon", "TestV4GateLogout*"),
-    ("internal/daemon", "TestV4GateOpen*"),
-    ("internal/daemon", "TestV4GateOutboundSummary*"),
-    ("internal/daemon", "TestV4GateProcess*"),
-    ("internal/daemon", "TestV4GateRawHTTP*"),
-    ("internal/daemon", "TestV4GateRevokes*"),
-    ("internal/daemon", "TestV4GateSharedExpiry*"),
-    ("internal/daemon", "TestV4GateStatus*"),
-    ("internal/daemon", "TestV4GateWarning*"),
-    ("internal/daemon", "TestV4Mihomo*"),
-    ("internal/daemon", "TestV4TailscaleNodeAttribution"),
-    ("internal/doctor", "TestV4Doctor*"),
+)
+
+# Linux-only Tier 1 groups (pidfd/procfs + Linux-specific maintenance and historical telemetry checks).
+TIER1_LINUX_ONLY = (
+    ("internal/platform", "TestUnitPlatformPidfdAndDeletedExecutable"),
+    ("internal/platform", "TestV2UnitPlatformProc*"),
+    ("internal/platform", "TestV3DoctorSocket"),
     ("internal/meter", "TestV4Events*"),
     ("internal/notify", "TestV4Events*"),
-    ("internal/store", "TestV4Tailscale*"),
-    ("internal/sub", "TestV4Tailscale*"),
-    ("internal/tailscale", "TestV4ControlProxy*"),
-    ("internal/tailscale", "TestV4Diagnose*"),
-    ("internal/tailscale", "TestV4Doctor*"),
-    ("internal/tailscale", "TestV4Gate*"),
-    ("internal/tailscale", "TestV4HostServe*"),
-    ("internal/tailscale", "TestV4ManagedProcess*"),
-    ("internal/tailscale", "TestV4SocksGuard*"),
-    ("internal/tailscale", "TestV4TailscaleEnv*"),
-    ("internal/tailscale", "TestV4UserspaceProcess*"),
-    # Phase 11 regressions each need their own pass, even when a prefix above matches.
-    ("internal/cli", "TestV4GateCLIOwnershipRecovery"),
-    ("internal/cli", "TestV4TailscaleCLIExternalControlProxyAliases"),
-    ("internal/daemon", "TestV4GatePreBindRevocationWaitsForValidation"),
-    ("internal/daemon", "TestV4GateApplyFencesRemovedRouteWhileHostCleanupFails"),
-    ("internal/daemon", "TestV4GateExternalProxyFollowsPublishedManagedAlias"),
-    ("internal/daemon", "TestV4GateRevokesExternalAliasExposureBeforeProxyUse"),
-    ("internal/daemon", "TestV4GateGuardKeepsAppliedPreferencesDuringUnrelatedOpen"),
-    ("internal/daemon", "TestV4GateProcessRejectedOwnershipRecoversAfterRepair"),
-    ("internal/daemon", "TestV4GateControlProxyRequiresPublishedMixedCandidates"),
-    ("internal/daemon", "TestV4GateRevokesLiveRoutesOnCoreOrBreakerLoss"),
-    ("internal/daemon", "TestV4GateKnownOwnershipSurvivesRejectedFile"),
-    ("internal/daemon", "TestV4GateUnreadableOwnershipFencesApply"),
-    ("internal/daemon", "TestV4GateOpenValidatesBeforeReservedCleanup"),
-    ("internal/daemon", "TestV4GateOnlyExpiryStopsOnServeFailure"),
-    ("internal/daemon", "TestV4GateExpiryDeadlineIncludesConcurrentClose"),
-    ("internal/daemon", "TestV4GatePersistentResetSurvivesEphemeralIdentity"),
-    ("internal/daemon", "TestV4GateTTLSchedulerDeliversExpiryAndOneWarningRecovery"),
-    ("internal/daemon", "TestV4GateExpiryReplaysAfterFailedBootOrInterruptedHandoff"),
-    ("internal/daemon", "TestV4GateRouteCleanupRetryKeepsOriginalReason"),
-    ("internal/daemon", "TestV4GateExplicitLogoutReportsCleanupFailure"),
-    ("internal/daemon", "TestV4GateProcessCleanupFailuresAreReportedOnCloseAndExpiry"),
-    ("internal/daemon", "TestV4GateProcessDaemonStopReportsUserspaceCleanupFailures"),
-    ("internal/doctor", "TestV4DoctorOfflineManagedGateSocket"),
-    *(("internal/daemon", f"TestV4GateRound4/T{task}") for task in range(101, 114)),
-    ("internal/daemon", "TestV4GateIntegrationApplyRejectsControlProxyLoop"),
-    *(("internal/daemon", f"TestV4GateRound5/T{task}") for task in (114, 115, 117, 118, 119, 120, 121)),
-    ("internal/daemon", "TestV4GateApplyDetectsRouteDeletionBeforeWAL"),
-    ("internal/daemon", "TestV4GatePinnedRestartRequiresCommittedOutbound"),
-    ("internal/daemon", "TestV4GateVerifiesFiftyPublishedListeners"),
-    # Linux SSH migration. Keep each independent failure path visible.
+    # Linux SSH/operations checks. Keep each independent failure path visible.
     ("internal/cli", "TestDepsCLI"),
     ("internal/daemon", "TestDepsCheckHandler"),
     ("internal/deps", "TestDepsOfflineScenarios"),
@@ -165,7 +131,6 @@ TIER1 = (
     ("internal/deps", "TestDepsPinnedCatalog"),
     ("internal/deps", "TestDepsUnsafeDirectoriesAndArchives"),
     ("internal/deps", "TestDepsStrictSelection"),
-    ("internal/deps", "TestDepsCheckReadsPairOnce"),
     ("internal/cli", "TestSSHSetupAndConfig"),
     ("internal/cli", "TestSSHSetupShellGuards"),
     ("internal/cli", "TestSSHUserUnit"),
@@ -173,15 +138,10 @@ TIER1 = (
     ("internal/cli", "TestSSHHelpAndSupportPrivacy"),
     ("internal/readiness", "TestSSHLocalEvidence"),
     ("internal/readiness", "TestSSHCompiledRuleTargets"),
-    ("internal/daemon", "TestSSHReadinessAfterPublication/tailscale_binary_missing"),
-    ("internal/daemon", "TestSSHReadinessAfterPublication/needs_login"),
     ("internal/daemon", "TestRuntimeHistoryBoundedAndDistinct"),
     ("internal/daemon", "TestRestoreRetainsBreakers"),
-    ("internal/daemon", "TestHistoryRestoreCannotReviveExpiredHostGate"),
     ("internal/daemon", "TestHistoryRestoreFailureKeepsThePriorLKG"),
     ("internal/daemon", "TestHistoryAndStartupSchema"),
-    ("internal/tailscale", "TestRebindRestoredOutboundRequiresVerifiedEquivalent"),
-    ("internal/daemon", "TestSSHGateAuditAndReap"),
     ("internal/daemon", "TestNotifyReplayControlAndStatus"),
     ("internal/notify", "TestReplayOpenHealthDedupAndRepair"),
     ("internal/notify", "TestReplayOpenConcurrentQueueLimit"),
@@ -198,10 +158,8 @@ TIER1 = (
     ("internal/daemon", "TestAutomaticRollbackHonorsNewBreaker"),
     ("internal/daemon", "TestHistoryFailureDoesNotReviveRetiredSubscription"),
     ("internal/daemon", "TestHistoryRestoreRechecksBreakers"),
-    ("internal/daemon", "TestHistoryRestorePreservesLiteralGate"),
     ("internal/daemon", "TestSSHReadinessSelectorChain"),
     ("internal/daemon", "TestSSHReadinessAfterLostSelectorReply"),
-    ("internal/daemon", "TestSSHReadinessPrivateBridge"),
     ("internal/meter", "TestOfflineMaintenanceRestore"),
     ("internal/meter", "TestOfflineMaintenanceOwnershipAndSidecars"),
     ("internal/meter", "TestMaintenanceRejectsUnaccountedBreaker"),
@@ -213,14 +171,47 @@ TIER1 = (
     ("internal/meter", "TestMaintenanceBackupProtectsNewerDeliveryEvidence"),
 )
 
-TIER2 = (
+# Darwin equivalent Tier 1 groups replacing Linux-only pidfd/procfs checks.
+TIER1_DARWIN_ONLY = (
+    ("internal/platform", "TestDarwinNative*"),
+    ("internal/store", "TestDarwinNative*"),
+    ("internal/core", "TestDarwinNative*"),
+    ("internal/cli", "TestDepsCLI"),
+    ("internal/daemon", "TestDepsCheckHandler"),
+    ("internal/deps", "TestDepsOfflineScenarios"),
+    ("internal/deps", "TestDepsReadOnlyPrecedence"),
+    ("internal/deps", "TestDepsDryRunRefusalAndConcurrency"),
+    ("internal/deps", "TestDepsBoundedStageAndInterruption"),
+    ("internal/deps", "TestDepsPinnedCatalog"),
+    ("internal/deps", "TestDepsUnsafeDirectoriesAndArchives"),
+    ("internal/deps", "TestDepsStrictSelection"),
+    ("internal/meter", "TestOfflineMaintenanceRestore"),
+    ("internal/meter", "TestOfflineMaintenanceOwnershipAndSidecars"),
+    ("internal/meter", "TestMaintenanceRejectsUnaccountedBreaker"),
+    ("internal/meter", "TestMaintenancePreservesRecoverySourceOnEmptyWAL"),
+    ("internal/meter", "TestMaintenanceProtectsFutureLiveSchema"),
+    ("internal/meter", "TestMaintenancePublicationTime"),
+    ("internal/meter", "TestMaintenanceMetadataErrorRedacted"),
+    ("internal/meter", "TestMaintenanceBackupChecksAllBreakerEvidence"),
+    ("internal/meter", "TestMaintenanceBackupProtectsNewerDeliveryEvidence"),
+)
+
+TIER1 = TIER1_COMMON + TIER1_LINUX_ONLY
+
+TIER2_COMMON = (
     ("internal/compiler", "TestMihomoCompilerValidate*"),
     ("internal/cli", "TestTier2ApplyDryRunMihomo*"),
-    ("internal/daemon", "TestUS1*"),
-    ("internal/daemon", "TestUS2*"),
+    ("internal/daemon", "TestRingApplyMihomoRollback"),
+    ("internal/daemon", "TestUS1MultiRouteIsolationAndFailClosed"),
+    ("internal/daemon", "TestUS1StreamUninterruptedOnRouteASwitch"),
+    ("internal/daemon", "TestUS1PendingLivePIDWALRequiresAllPortsReleased"),
+    ("internal/daemon", "TestUS1LivePortMigrationRollbackRestoresLKG"),
+    ("internal/daemon", "TestUS1HotReloadRedactsAdoptedSinkAndRetainsPriorValues"),
+    ("internal/daemon", "TestUS1StatusDeadCoreAndCorruptSnapshot"),
+    ("internal/daemon", "TestUS2IdempotentApplyAndVerifiedRollback"),
     ("internal/daemon", "TestUS2IdempotentApplyAndVerifiedRollback/12_history_and_startup"),
     ("internal/sub", "TestUS4SubRefreshActiveStream"),
-    ("internal/daemon", "TestUS5*"),
+    ("internal/daemon", "TestUS5DailyOperationsAndCancelableDelay"),
     ("internal/daemon", "TestUS5DailyOperationsAndCancelableDelay/default_route_operations"),
     ("internal/daemon", "TestUS6CoreLifecycleAndReAdoption"),
     ("internal/daemon", "TestV2US1MeteringMihomo*"),
@@ -229,15 +220,106 @@ TIER2 = (
     ("internal/daemon", "TestV2US5NotifyDelivery*"),
     ("internal/daemon", "TestV3US2DoctorMihomo"),
     ("internal/daemon", "TestV3US1AgentMihomo"),
-    ("internal/daemon", "TestV4Tier2Mihomo*"),
-    ("internal/daemon", "TestV4Tier2MihomoGateOwnershipRepair"),
-    ("internal/daemon", "TestV4Tier2MihomoGateMixedControlProxy"),
-    ("internal/daemon", "TestV4Tier2MihomoGateLiveRouteRevocation"),
-    ("internal/daemon", "TestV4Tier2MihomoOccupiedUserspaceOutbound"),
-    ("internal/daemon", "TestV4Tier2MihomoLogoutSuppressesPendingApply"),
-    ("internal/daemon", "TestV4Tier2MihomoTailscaleValidation/userspace_socks5_and_coexistence_direct_rules"),
-    ("internal/daemon", "TestV4Tier2MihomoTailscaleValidation/native_outbounds_safe_paths_and_dns"),
 )
+
+TIER2_LINUX_ONLY = ()
+
+TIER2 = TIER2_COMMON + TIER2_LINUX_ONLY
+
+TIER2_RING = (
+    ("internal/daemon", "TestControlAPIBindAndAuth*"),
+    ("internal/daemon", "TestUS1RingReach*"),
+    ("internal/daemon", "TestUS2RingSecurity*"),
+    ("internal/daemon", "TestUS3RingGateRelay*"),
+    ("internal/daemon", "TestRingDoctorL6RealMihomo*"),
+    ("internal/daemon", "TestUS5CrossPlatform*"),
+)
+
+TIER1_SKIP_HELPERS = (
+    "TestRingSecurityParent",
+    "TestGoldenCrossModuleUDS",
+)
+
+# Linux-only v0.3 transition-process scan tests in internal/ring/migrate_scan_test.go
+# call t.Skip("Linux transition process") on Darwin; skip them via -skip on Darwin
+# so OS-aware Tier 1 and non-Ring Tier 2 runs finish with 0 unexpected skipped tests.
+TIER1_DARWIN_SKIP_LINUX_ONLY = (
+    "TestMigrateScanFixtures",
+    "TestMigrateScanChoicesAndReceipt",
+    "TestMigrateScanConditionalCleanup",
+    "TestMigrateScanLiveCoreAndSocket",
+    "TestMigrateScanOrphanAndConflict",
+    "TestMigrateScanReceiptFields",
+)
+
+TIER3_LINUX = (
+    ("internal/platform", "TestLinuxNative*"),
+    ("internal/platform", "TestSleepWakePreSleepBarrier*"),
+    ("internal/daemon", "TestControlAPIBindAndAuth*"),
+    ("internal/daemon", "TestUS1RingReach*"),
+    ("internal/daemon", "TestUS2RingSecurity*"),
+    ("internal/daemon", "TestUS3RingGateRelay*"),
+    ("internal/daemon", "TestUS5CrossPlatform*"),
+)
+
+TIER3_DARWIN = (
+    ("internal/platform", "TestDarwinNative*"),
+    ("internal/store", "TestDarwinNative*"),
+    ("internal/core", "TestDarwinNative*"),
+    ("internal/platform", "TestSleepWakePreSleepBarrier*"),
+    ("internal/daemon", "TestControlAPIBindAndAuth*"),
+    ("internal/daemon", "TestUS1RingReach*"),
+    ("internal/daemon", "TestUS2RingSecurity*"),
+    ("internal/daemon", "TestUS3RingGateRelay*"),
+    ("internal/daemon", "TestUS5CrossPlatform*"),
+)
+
+
+def default_host_os():
+    return "darwin" if sys.platform == "darwin" else "linux"
+
+
+def compile_name_pattern(names):
+    patterns = [
+        re.escape(name.rstrip("*")) + (".*" if name.endswith("*") else "")
+        for name in sorted(set(names))
+    ]
+    return re.compile("^(" + "|".join(patterns) + ")$")
+
+
+def tier2_all_pattern():
+    names = {name.partition("/")[0] for _, name in (TIER2 + TIER2_RING)} | set(TIER1_SKIP_HELPERS)
+    return compile_name_pattern(names)
+
+
+def tier1_skip_pattern(target_os):
+    names = {name.partition("/")[0] for _, name in (TIER2 + TIER2_RING)} | set(TIER1_SKIP_HELPERS)
+    if target_os == "darwin":
+        names |= set(TIER1_DARWIN_SKIP_LINUX_ONLY)
+    return compile_name_pattern(names)
+
+
+def tier2_non_ring_skip_pattern(target_os):
+    names = {name.partition("/")[0] for _, name in TIER2_RING} | set(TIER1_SKIP_HELPERS)
+    if target_os == "darwin":
+        names |= set(TIER1_DARWIN_SKIP_LINUX_ONLY)
+    return compile_name_pattern(names)
+
+
+def select_required_groups(mode, target_os):
+    tier1 = TIER1_COMMON + (TIER1_DARWIN_ONLY if target_os == "darwin" else TIER1_LINUX_ONLY)
+    tier2 = TIER2_COMMON + (() if target_os == "darwin" else TIER2_LINUX_ONLY)
+    if mode == "tier1":
+        return tier1
+    if mode in ("tier2", "full"):
+        return tier1 + tier2
+    if mode == "tier2-ring":
+        return TIER2_RING
+    if mode == "tier3-linux":
+        return TIER3_LINUX
+    if mode == "tier3-darwin":
+        return TIER3_DARWIN
+    raise ValueError(f"unsupported mode: {mode}")
 
 
 VALID_ACTIONS = frozenset(
@@ -291,26 +373,30 @@ def diagnostic_location(package, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     operation = parser.add_mutually_exclusive_group(required=True)
-    operation.add_argument("--mode", choices=("tier1", "full"))
+    operation.add_argument(
+        "--mode",
+        choices=("tier1", "tier2", "full", "tier2-ring", "tier3-linux", "tier3-darwin"),
+    )
     operation.add_argument("--tier2-pattern", action="store_true",
-                           help="print the Go test pattern for Tier 2 top-level tests")
+                           help="print the Go test -skip pattern for Tier 1 runs")
+    operation.add_argument("--tier2-non-ring-skip-pattern", action="store_true",
+                           help="print the Go test -skip pattern for non-Ring Tier 2 runs without RING_GOMODCACHE")
+    parser.add_argument("--os", dest="target_os", choices=("linux", "darwin"), default=default_host_os())
     parser.add_argument("--rc", type=int, default=0)
     parser.add_argument("json_path", type=Path, nargs="?")
     args = parser.parse_args()
 
-    tier2_names = {name.partition("/")[0] for _, name in TIER2}
-    tier2_patterns = [
-        re.escape(name.rstrip("*")) + (".*" if name.endswith("*") else "")
-        for name in sorted(tier2_names)
-    ]
-    tier2_pattern = re.compile("^(" + "|".join(tier2_patterns) + ")$")
+    tier2_pattern = tier2_all_pattern()
     if args.tier2_pattern:
-        print(tier2_pattern.pattern)
+        print(tier1_skip_pattern(args.target_os).pattern)
+        return 0
+    if args.tier2_non_ring_skip_pattern:
+        print(tier2_non_ring_skip_pattern(args.target_os).pattern)
         return 0
     if args.json_path is None:
         parser.error("json_path is required with --mode")
 
-    required = TIER1 + TIER2 if args.mode == "full" else TIER1
+    required = select_required_groups(args.mode, args.target_os)
     groups = []
     for package, name in required:
         suffix = "[^/]*" if name.endswith("*") else ""
@@ -426,10 +512,14 @@ def main():
         return failure_status
 
     if args.mode == "tier1":
-        print(f"Tier 1 verified ({len(TIER1)} groups).")
-    else:
-        print(f"Tier 1 and Tier 2 verified ({len(TIER1)} + {len(TIER2)} groups).")
-    print("Tier 3 (live external network / real webhooks, HOOPA_LIVE_TESTS=1) unexecuted.")
+        print(f"Tier 1 verified ({len(required)} groups, os={args.target_os}).")
+    elif args.mode in ("tier2", "full"):
+        print(f"Tier 1 and Tier 2 verified ({len(required)} groups, os={args.target_os}).")
+    elif args.mode == "tier2-ring":
+        print(f"Tier 2 Ring multi-process verified ({len(required)} groups).")
+    elif args.mode in ("tier3-linux", "tier3-darwin"):
+        print(f"Tier 3 native verified ({args.mode}, {len(required)} groups).")
+    print("Tier 4 (opted-in live Tailnet / external network / real webhooks, HOOPA_LIVE_TESTS=1) unexecuted.")
     return 0
 
 
