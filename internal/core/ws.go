@@ -13,7 +13,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -174,7 +173,13 @@ func readConnectionsWSMessage(r io.Reader, w io.Writer, message []byte) ([]byte,
 				return nil, false, errors.New("WebSocket message exceeds size limit")
 			}
 			offset := len(message)
-			message = slices.Grow(message, int(size))[:offset+int(size)]
+			if cap(message) < offset+int(size) {
+				grown := make([]byte, offset+int(size))
+				copy(grown, message)
+				message = grown
+			} else {
+				message = message[:offset+int(size)]
+			}
 			if _, err := io.ReadFull(r, message[offset:]); err != nil {
 				return nil, false, err
 			}

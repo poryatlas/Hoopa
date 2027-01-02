@@ -3,7 +3,6 @@ package policy
 import (
 	"errors"
 	"io/fs"
-	"slices"
 
 	"github.com/poryatlas/hoopa/internal/store"
 	"go.yaml.in/yaml/v3"
@@ -74,5 +73,5 @@ func overrideValue(key string, node *yaml.Node) (any, bool) {
 }
 
 func enumValue(node *yaml.Node, options ...string) (string, bool) {
-	return node.Value, node.ShortTag() == "!!str" && slices.Contains(options, node.Value)
+	return node.Value, node.ShortTag() == "!!str" && containsString(options, node.Value)
 }

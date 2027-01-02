@@ -10,7 +10,6 @@ import (
 	"errors"
 	"net/netip"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -66,6 +65,7 @@ type IngressPlan struct {
 	ExpiresAt               time.Time            `json:"expires_at,omitzero"`
 	PlanDigest              string               `json:"plan_digest,omitempty"`
 	Reason                  string               `json:"reason,omitempty"`
+	policyDigestV1          string
 	instance                string
 	configDigest            string
 	observation             ingressObservation
@@ -104,11 +104,22 @@ func ingressDigest(v any) string {
 	return store.SHA256Hex(raw)
 }
 
+func serviceIdentityDigest(b store.RingTailnetBinding) string {
+	return ingressDigest(b.Identity())
+}
+
 func eligibleDomain(s *wire.StatusResponse, suffix string) string {
 	norm := func(d string) string { return strings.ToLower(strings.TrimSuffix(d, ".")) }
 	name := norm(s.DNSName)
 	label, ok := strings.CutSuffix(name, "."+suffix)
-	if !ok || !hostLabel.MatchString(label) || !slices.ContainsFunc(s.CertDomains, func(d string) bool { return norm(d) == name }) {
+	certMatched := false
+	for _, d := range s.CertDomains {
+		if norm(d) == name {
+			certMatched = true
+			break
+		}
+	}
+	if !ok || !hostLabel.MatchString(label) || !certMatched {
 		return ""
 	}
 	return name
@@ -171,6 +182,7 @@ func (m *Manager) ingressPlan(ctx context.Context, name string, gate *GateOpenRe
 		p.Protocol, p.Port, p.Target, p.Resume, p.ttl = d.Protocol, d.Port, d.Target, d.Resume, in.MaxTTL
 		p.Sources, err = gateFilters(in.RingSources, d.RingSources, store.RingSources{})
 		p.PolicyDigest = store.RingServiceDigest(cfg, name)
+		p.policyDigestV1 = store.RingServiceDigestV1(cfg, name)
 	} else {
 		p.Port, p.Target, p.ttl = gate.ListenPort, gate.Target, gate.TTL
 		preset, exists := in.Presets[name]
@@ -215,6 +227,7 @@ func (m *Manager) ingressPlan(ctx context.Context, name string, gate *GateOpenRe
 	}
 	m.mu.Lock()
 	state, active, c := m.state.clone(), m.active, m.child
+	identityUncertain := m.identityUncertain
 	p.observation = m.ingressObservationLocked(p.configDigest, commit)
 	app := m.ingress.disk.Approvals[name]
 	blocked, ready := m.ingress.fault || m.ingress.revoking || m.ingress.disk.Pending != "", m.ingress.core.permitsIngress()
@@ -274,7 +287,7 @@ func (m *Manager) ingressPlan(ctx context.Context, name string, gate *GateOpenRe
 	}
 	ports := m.portReservationInput(cfg)
 	ports.GateListenPorts = nil
-	if slices.Contains(ComputeDeniedTargets(ports), p.Port) {
+	if containsUint16(ComputeDeniedTargets(ports), p.Port) {
 		return fail("port_conflict")
 	}
 	ports.GateListenPorts = []uint16{p.Port}
@@ -306,13 +319,16 @@ func (m *Manager) ingressPlan(ctx context.Context, name string, gate *GateOpenRe
 		!sourceFilterEqual(p.Sources[0], wire.SourceFilter{State: global.State(), Peers: global.AllowPeers, Tags: global.AllowTags}) {
 		return fail("authorization_denied")
 	}
+	if identityUncertain || !state.IdentityAndDirectory.IdentityMatch {
+		return fail("identity_unverified")
+	}
 	boundedCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	a, obs := m.Status(boundedCtx)
 	if obs == nil || a.AuthGeneration != state.AuthGeneration || a.InstanceID != p.instance || obs.IdentityObservedAtUnixMS == 0 {
 		return fail("identity_unverified")
 	}
-	p.IdentityDigest = ingressDigest(state.Binding)
+	p.IdentityDigest = serviceIdentityDigest(state.Binding)
 	p.ObservedAt = time.UnixMilli(int64(obs.IdentityObservedAtUnixMS)).UTC()
 	if obs.KeyExpiryAtUnixMS != nil && *obs.KeyExpiryAtUnixMS != 0 {
 		p.Deadline = earlierEnd(p.Deadline, time.UnixMilli(int64(*obs.KeyExpiryAtUnixMS)).UTC())

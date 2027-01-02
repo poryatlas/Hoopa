@@ -2,9 +2,7 @@ package ring
 
 import (
 	"context"
-	"maps"
 	"reflect"
-	"slices"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/ring/wire"
@@ -24,7 +22,7 @@ func continuesIngress(old, l wire.Lease) bool {
 func (m *Manager) serviceApprovalValidLocked(l wire.Lease) bool {
 	a := m.ingress.disk.Approvals[l.GateName]
 	return !a.Paused && a.ID != "" && a.ID == l.ServiceID && a.Revision == l.ServiceRevision &&
-		a.TargetProof == l.TargetProof && a.IdentityDigest == ingressDigest(m.state.Binding) && a.FQDN == l.FQDN
+		a.TargetProof == l.TargetProof && a.IdentityDigest == serviceIdentityDigest(m.state.Binding) && a.FQDN == l.FQDN
 }
 
 // A withdrawn approval cannot be smuggled back in a concurrent Gate snapshot.
@@ -43,7 +41,14 @@ func (m *Manager) validateIngressLocked(leases []wire.Lease, reduction bool) err
 		if l.Kind == "service" && !m.serviceApprovalValidLocked(l) {
 			return ErrApprovalRequired
 		}
-		if slices.ContainsFunc(m.state.Inbound.ActiveLeases, func(old wire.Lease) bool { return continuesIngress(old, l) }) {
+		continued := false
+		for _, old := range m.state.Inbound.ActiveLeases {
+			if continuesIngress(old, l) {
+				continued = true
+				break
+			}
+		}
+		if continued {
 			continue
 		}
 		w := i.operations[i.active[l.GateName]]
@@ -55,14 +60,14 @@ func (m *Manager) validateIngressLocked(leases []wire.Lease, reduction bool) err
 }
 
 func (m *Manager) recheckIngressLocked(leases []wire.Lease, reduction bool, version uint64) error {
-	if m.ingress.core.Version != version && slices.ContainsFunc(leases, protectedListener) {
+	if m.ingress.core.Version != version && hasProtectedListener(leases) {
 		return ErrGeneration
 	}
 	return m.validateIngressLocked(leases, reduction)
 }
 
 func (m *Manager) validateIngressConfig(root *store.Root, p wire.Policy) error {
-	if !slices.ContainsFunc(p.Inbound.ActiveLeases, protectedListener) {
+	if !hasProtectedListener(p.Inbound.ActiveLeases) {
 		return nil
 	}
 	cfg, ok, err := store.LoadRingConfig(root)
@@ -84,7 +89,7 @@ func (m *Manager) validateIngressConfig(root *store.Root, p wire.Policy) error {
 		return ErrServicePersistence
 	}
 	for _, l := range p.Inbound.ActiveLeases {
-		if l.Kind == "service" && store.RingServiceDigest(cfg, l.GateName) != s.Approvals[l.GateName].PolicyDigest {
+		if l.Kind == "service" && !store.RingServiceApprovalMatches(s.Approvals[l.GateName], cfg, l.GateName) {
 			return ErrPlanExpired
 		}
 		if w := m.ingress.operations[m.ingress.active[l.GateName]]; w != nil && w.result.LeaseID == l.LeaseID && (w.plan.configDigest != commit.Digest || w.plan.CommittedRevision != commit.Revision) {
@@ -110,7 +115,7 @@ func (m *Manager) watchIngress(ctx context.Context, c *child) {
 		}
 		m.mu.Lock()
 		i := &m.ingress
-		needed := !m.closed && m.child == c && m.state.Phase == "ready" && m.state.Effective.Inbound && (len(i.disk.Approvals) > 0 || len(i.active) > 0 || slices.ContainsFunc(m.state.Inbound.ActiveLeases, protectedListener))
+		needed := !m.closed && m.child == c && m.state.Phase == "ready" && m.state.Effective.Inbound && !m.identityUncertain && m.state.IdentityAndDirectory.IdentityMatch && (len(i.disk.Approvals) > 0 || len(i.active) > 0 || hasProtectedListener(m.state.Inbound.ActiveLeases))
 		m.mu.Unlock()
 		if needed {
 			m.syncIngress(ctx, c)
@@ -120,11 +125,20 @@ func (m *Manager) watchIngress(ctx context.Context, c *child) {
 
 func protectedListener(l wire.Lease) bool { return l.Kind == "service" || l.Protocol == "https" }
 
+func hasProtectedListener(leases []wire.Lease) bool {
+	for _, l := range leases {
+		if protectedListener(l) {
+			return true
+		}
+	}
+	return false
+}
+
 // The plugin may independently retire a listener after target exit or
 // certificate expiry. A failed or partial page is not negative evidence.
 // Associate the observation with an exact run and revision, never a name.
 func missingListeners(ctx context.Context, c *child, generation uint64, leases []wire.Lease) (map[string]uint64, error) {
-	if !slices.ContainsFunc(leases, protectedListener) {
+	if !hasProtectedListener(leases) {
 		return nil, nil
 	}
 	rpc, ok := c.PluginTransport.(inboundListTransport)
@@ -133,9 +147,10 @@ func missingListeners(ctx context.Context, c *child, generation uint64, leases [
 	}
 	qctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	page, err := bounded(qctx, func() (wire.InboundListResponse, error) {
+	rawPage, err := boundedAny(qctx, func() (any, error) {
 		return rpc.InboundList(qctx, generation, wire.Page{Limit: 256})
 	})
+	page, _ := rawPage.(wire.InboundListResponse)
 	if err != nil || page.NextCursor != nil || len(page.Items) > 256 {
 		return nil, ErrUnconfirmed
 	}
@@ -257,7 +272,7 @@ func (m *Manager) syncIngressPass(ctx context.Context, c *child, retried bool) {
 	m.mu.Lock()
 	i := &m.ingress
 	if i.revoking || m.child != c || m.closed || m.state.Phase != "ready" ||
-		!m.state.Effective.Inbound || i.disk.Pending != "" {
+		!m.state.Effective.Inbound || m.identityUncertain || !m.state.IdentityAndDirectory.IdentityMatch || i.disk.Pending != "" {
 		m.mu.Unlock()
 		lock.Close()
 		return
@@ -268,7 +283,7 @@ func (m *Manager) syncIngressPass(ctx context.Context, c *child, retried bool) {
 	}
 	o := m.ingressObservationLocked(digest, commit)
 	o.commitUnreadable = cerr != nil
-	approvals := maps.Clone(i.disk.Approvals)
+	approvals := cloneApprovals(i.disk.Approvals)
 	blocked := i.fault || !i.core.permitsIngress()
 	fenced := m.configFence != nil
 	current, g := m.state.clone(), m.gates
@@ -297,7 +312,7 @@ func (m *Manager) syncIngressPass(ctx context.Context, c *child, retried bool) {
 			baseUnchanged := store.NewRingCommit(cfg, "", "").BaseDigest == commit.BaseDigest
 			if hasEditedApprovals(cfg, approvals) {
 				revokeErr := revokeApprovals(func(name string, a store.RingApproval) bool {
-					return store.RingServiceDigest(cfg, name) != a.PolicyDigest
+					return !store.RingServiceApprovalMatches(a, cfg, name)
 				})
 				if !retried && revokeErr == nil {
 					m.mu.Lock()
@@ -333,7 +348,7 @@ func (m *Manager) syncIngressPass(ctx context.Context, c *child, retried bool) {
 		if app.ID == "" {
 			continue
 		}
-		if app.PolicyDigest != store.RingServiceDigest(cfg, name) || app.IdentityDigest != ingressDigest(current.Binding) {
+		if !store.RingServiceApprovalMatches(app, cfg, name) || app.IdentityDigest != serviceIdentityDigest(current.Binding) {
 			revokeApprovals(func(k string, _ store.RingApproval) bool { return k == name })
 			return
 		}
@@ -348,9 +363,13 @@ func (m *Manager) syncIngressPass(ctx context.Context, c *child, retried bool) {
 		if waiting {
 			continue
 		}
-		live := slices.ContainsFunc(current.Inbound.ActiveLeases, func(l wire.Lease) bool {
-			return l.ServiceID == app.ID && l.ServiceRevision == app.Revision
-		})
+		live := false
+		for _, l := range current.Inbound.ActiveLeases {
+			if l.ServiceID == app.ID && l.ServiceRevision == app.Revision {
+				live = true
+				break
+			}
+		}
 		if live || app.Resume != "when-authorized" {
 			continue
 		}
@@ -379,7 +398,7 @@ func (m *Manager) syncIngressPass(ctx context.Context, c *child, retried bool) {
 
 func hasEditedApprovals(cfg store.RingConfiguration, approvals map[string]store.RingApproval) bool {
 	for name, a := range approvals {
-		if a.ID != "" && a.PolicyDigest != store.RingServiceDigest(cfg, name) {
+		if a.ID != "" && !store.RingServiceApprovalMatches(a, cfg, name) {
 			return true
 		}
 	}
@@ -433,7 +452,7 @@ func (m *Manager) withdrawUnverified(ctx context.Context, g *GateRegistry, curre
 }
 
 func (m *Manager) cancelStaleIngressWorks(ctx context.Context, cfg store.RingConfiguration, current RingAuthorizationState, o ingressObservation) bool {
-	identity := ingressDigest(current.Binding)
+	identity := serviceIdentityDigest(current.Binding)
 	stale := func(w *ingressWork) bool {
 		if w == nil {
 			return false
@@ -562,6 +581,10 @@ func serviceDue(s RingAuthorizationState, plan *lifecyclePolicy, now time.Time) 
 // Registry -> serial -> mu is the same order used by temporary Gate changes.
 // The old timers remain armed until the replacement has been acknowledged.
 func (m *Manager) rollIngress(ctx context.Context, gen uint64, plan lifecyclePolicy, p wire.Policy, root bool) error {
+	return m.rollIngressWith(ctx, gen, plan, p, root, false)
+}
+
+func (m *Manager) rollIngressWith(ctx context.Context, gen uint64, plan lifecyclePolicy, p wire.Policy, root, reduction bool) error {
 	m.mu.Lock()
 	g, base := m.gates, m.gateProjection.Load()
 	if m.active != nil && !reflect.DeepEqual(m.active.config, plan.config) {
@@ -570,7 +593,7 @@ func (m *Manager) rollIngress(ctx context.Context, gen uint64, plan lifecyclePol
 	}
 	m.mu.Unlock()
 	if g == nil || !p.Inbound.Enabled || p.Inbound.Deadline == nil {
-		return m.apply(ctx, wire.NewID(), gen, p, policyChange{policy: &plan, gateBase: base})
+		return m.apply(ctx, wire.NewID(), gen, p, policyChange{policy: &plan, reduction: reduction, gateBase: base})
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -584,14 +607,68 @@ func (m *Manager) rollIngress(ctx context.Context, gen uint64, plan lifecyclePol
 	}
 	b := g.opts.Bounds
 	b.InboundDeadline = time.UnixMilli(int64(p.Inbound.Deadline.NotAfterUnixMS)).UTC()
-	if plan.input.Session == nil && plan.decision.CurrentWindow == nil {
+	if !plan.input.IdentityExpiry.IsZero() {
+		b.IdentityExpiry = minConfigEnd(b.IdentityExpiry, plan.input.IdentityExpiry)
+	}
+	if plan.input.Session != nil && !plan.decision.SessionHardEnd.IsZero() {
+		b.SessionDeadline = minConfigEnd(b.SessionDeadline, plan.decision.SessionHardEnd)
+	} else if plan.input.Session == nil && plan.decision.CurrentWindow == nil {
 		b.SessionDeadline = b.InboundDeadline
 	}
 	limit := min(ContinuousSlice, plan.config.Inbound.MaxTTL)
-	next := maps.Clone(g.live)
+	next := cloneGateEntries(g.live)
 	changed := false
 	for id, e := range next {
-		if e.Kind != "service" || !root && e.end.remainingAt(now) > grantLead(limit) {
+		if e.Kind != "service" {
+			// Temporary Gates are NEVER extended during session slice rotation.
+			// Drop expired Gates and clamp monotonically if InboundDeadline tightened.
+			if e.end.remainingAt(now) < time.Millisecond {
+				delete(next, id)
+				changed = true
+				continue
+			}
+			if e.NotAfterUnixMS > p.Inbound.Deadline.NotAfterUnixMS {
+				shorter := e
+				if err := shorter.bound(e.end.tracker, now, limit, b); err != nil {
+					delete(next, id)
+					changed = true
+					continue
+				}
+				if shorter.ExpiresAt.Before(e.ExpiresAt) {
+					shorter.LeaseRevision++
+					shorter.end.mono = min(shorter.end.mono, e.end.mono)
+					shorter.end.boot = min(shorter.end.boot, e.end.boot)
+					next[id] = shorter
+					changed = true
+				}
+			}
+			continue
+		}
+		if reduction {
+			if e.end.remainingAt(now) < time.Millisecond {
+				delete(next, id)
+				changed = true
+				continue
+			}
+			if e.NotAfterUnixMS > p.Inbound.Deadline.NotAfterUnixMS {
+				shorter := e
+				if err := shorter.bound(e.end.tracker, now, limit, b); err != nil {
+					delete(next, id)
+					changed = true
+					continue
+				}
+				if shorter.ExpiresAt.Before(e.ExpiresAt) {
+					shorter.LeaseRevision++
+					shorter.GrantSeq++
+					shorter.end.mono = min(shorter.end.mono, e.end.mono)
+					shorter.end.boot = min(shorter.end.boot, e.end.boot)
+					next[id] = shorter
+					changed = true
+				}
+			}
+			continue
+		}
+		if !root && e.end.remainingAt(now) > grantLead(limit) {
 			continue
 		}
 		if e.end.remainingAt(now) <= 0 {
@@ -619,7 +696,7 @@ func (m *Manager) rollIngress(ctx context.Context, gen uint64, plan lifecyclePol
 		return err
 	}
 	if err = m.apply(ctx, wire.NewID(), gen, p, policyChange{
-		policy: &plan, fromGate: true, gateBase: base,
+		policy: &plan, reduction: reduction, fromGate: true, gateBase: base,
 		gates: &gateProjectionChange{bounds: b, ports: g.opts.Ports, seeds: gateSeeds(next)},
 	}); err != nil {
 		return err

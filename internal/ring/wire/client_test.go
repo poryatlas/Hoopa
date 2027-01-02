@@ -60,6 +60,10 @@ func reply(c net.Conn, status int, h http.Header, data []byte) {
 }
 
 func fakeHello(t *testing.T, l *net.UnixListener, boot BootstrapRecord, badAck bool) func() {
+	return fakeHelloWithCaps(t, l, boot, []string{CapabilityClockPolicyV2, "peer_tcp"}, badAck)
+}
+
+func fakeHelloWithCaps(t *testing.T, l *net.UnixListener, boot BootstrapRecord, caps []string, badAck bool) func() {
 	return serveOnce(t, l, func(c *net.UnixConn, br *bufio.Reader) {
 		r, err := http.ReadRequest(br)
 		var req HelloChallengeRequest
@@ -67,7 +71,7 @@ func fakeHello(t *testing.T, l *net.UnixListener, boot BootstrapRecord, badAck b
 			t.Error("challenge", err)
 			return
 		}
-		res := HelloChallengeResponse{Protocol, "v0.6", "v1.106.8", req.InstanceID, []string{"peer_tcp"}, encode(randomBytes(32)), ""}
+		res := HelloChallengeResponse{Protocol, "v0.6", "v1.106.8", req.InstanceID, caps, encode(randomBytes(32)), ""}
 		tr, err := helloTranscript(req, res, boot.ParentPID, uint32(os.Getpid()), nil)
 		if err != nil {
 			t.Error(err)
@@ -77,8 +81,11 @@ func fakeHello(t *testing.T, l *net.UnixListener, boot BootstrapRecord, badAck b
 		data, _ := json.Marshal(res)
 		reply(c, 200, http.Header{}, data)
 		r, err = http.ReadRequest(br)
+		if err != nil {
+			return
+		}
 		var finish HelloFinishRequest
-		if err != nil || json.NewDecoder(r.Body).Decode(&finish) != nil || finish.Phase != "finish" || !hmac.Equal(decode(finish.NonceProof, 32), helloProof(boot.Key, "finish", "daemon", tr)) {
+		if json.NewDecoder(r.Body).Decode(&finish) != nil || finish.Phase != "finish" || !hmac.Equal(decode(finish.NonceProof, 32), helloProof(boot.Key, "finish", "daemon", tr)) {
 			t.Error("finish", err)
 			return
 		}
@@ -282,5 +289,23 @@ func TestStrictResponsesAndLabGuard(t *testing.T) {
 	}
 	if _, _, err := request("/v2/up", UpRequest{Hostname: strings.Repeat("a", MaxRequestBytes)}); err == nil {
 		t.Fatal("request cap")
+	}
+}
+
+func TestHandshakeRejectsMissingClockPolicyV2Capability(t *testing.T) {
+	d := testDirectory(t)
+	l := listen(t, d.ControlPath())
+	life := &testLifecycle{}
+	cfg := testConfig(d, life)
+	// Caller does NOT explicitly list clock_policy_v2: Hello must still enforce it
+	// so older 0.2.3 plugins cannot silently negotiate mixed clock semantics.
+	cfg.RequiredCapabilities = []string{"peer_tcp"}
+	boot := NewBootstrap([32]byte{2})
+	legacyCaps := []string{"bounded_heartbeat", "disco_ping", "https_gate", "ipn_watch", "netcheck", "netstack_only", "peer_relay", "peer_tcp", "services", "tcp_gate"}
+	done := fakeHelloWithCaps(t, l, *boot, legacyCaps, false)
+	c, err := Hello(t.Context(), cfg, boot)
+	done()
+	if err != ErrAuthentication || c != nil || !life.closed || !life.stopped || boot.Key != [32]byte{} {
+		t.Fatalf("expected handshake rejection for missing clock_policy_v2: client=%v err=%v closed=%v stopped=%v", c, err, life.closed, life.stopped)
 	}
 }

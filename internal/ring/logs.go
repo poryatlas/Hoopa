@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -157,7 +156,7 @@ func (s *RingLogStore) Tail(limit int) ([]string, bool) {
 		return []string{}, false
 	}
 	if total <= limit {
-		return slices.Clone(s.lines), false
+		return cloneStrings(s.lines), false
 	}
-	return slices.Clone(s.lines[total-limit:]), true
+	return cloneStrings(s.lines[total-limit:]), true
 }

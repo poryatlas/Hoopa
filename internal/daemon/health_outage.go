@@ -8,11 +8,10 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
-	"maps"
 	"net"
 	"net/http"
 	"net/netip"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -366,10 +365,17 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 		membership := subs[source.RegistrationID]
 		membership.Name, membership.RegistrationID = name, source.RegistrationID
 		reason := ""
+		hasBacked := false
+		for _, node := range membership.AllNodes {
+			if backedNodes[node] {
+				hasBacked = true
+				break
+			}
+		}
 		switch {
 		case coreStopped:
 			reason = "core_stopped"
-		case !slices.ContainsFunc(membership.AllNodes, func(node string) bool { return backedNodes[node] }):
+		case !hasBacked:
 			reason = "unpublished"
 		}
 		inv.Subscriptions = append(inv.Subscriptions, health.OutageSubscription{
@@ -382,8 +388,8 @@ func (s *Server) readOutageInventory(ctx context.Context, active *store.RuntimeS
 
 func outageCandidateDigest(publicationID string, candidates []string) string {
 	nodes := append([]string{}, candidates...)
-	slices.Sort(nodes)
-	raw, _ := json.Marshal([]any{publicationID, slices.Compact(nodes)})
+	sort.Strings(nodes)
+	raw, _ := json.Marshal([]any{publicationID, compactStrings(nodes)})
 	return store.SHA256Hex(raw)
 }
 
@@ -974,7 +980,11 @@ func (s *Server) executeOutageRound(ctx context.Context, round *activeOutageRoun
 	}
 
 	req.Probes = make(map[string]map[string]health.ProbeOutcome, len(candidates))
-	nodes := slices.Sorted(maps.Keys(candidates))
+	nodes := make([]string, 0, len(candidates))
+	for node := range candidates {
+		nodes = append(nodes, node)
+	}
+	sort.Strings(nodes)
 	for _, node := range nodes {
 		req.Probes[node] = make(map[string]health.ProbeOutcome, len(targets))
 	}
@@ -1160,7 +1170,14 @@ func (s *Server) checkOutageTargets(ctx context.Context, cfg store.EffectiveHeal
 		}
 	}
 	switch {
-	case slices.Contains(finished, false):
+	case func() bool {
+		for _, v := range finished {
+			if !v {
+				return true
+			}
+		}
+		return false
+	}():
 		return targets, "not_run"
 	case len(keys) == 0:
 		return targets, "local_network_loss"

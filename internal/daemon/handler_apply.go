@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
-	"slices"
+	"sort"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/compiler"
@@ -266,7 +266,7 @@ func metadataChanges(oldRoutes, newRoutes []store.SnapshotRoute) []string {
 	for name := range previous {
 		changed = append(changed, name)
 	}
-	slices.Sort(changed)
+	sort.Strings(changed)
 	return changed
 }
 
@@ -493,6 +493,9 @@ func (s *Server) publishRingConfig(ctx context.Context, plan applyPlan, secret, 
 	})
 	if err != nil {
 		if txID == "" && dirSyncUnconfirmed(err) {
+			if s.ring != nil {
+				_ = s.ring.ReconcileCommittedArmedTemplate(p.config)
+			}
 			s.invalidateCoreEvidence()
 		}
 		return commit, err

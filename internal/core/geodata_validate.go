@@ -5,8 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -72,7 +71,12 @@ func validateGeoSite(data []byte, required map[string]struct{}) error {
 	if _, found := seen["cn"]; !found {
 		return errors.New("missing category \"cn\"")
 	}
-	for _, category := range slices.Sorted(maps.Keys(required)) {
+	categories := make([]string, 0, len(required))
+	for category := range required {
+		categories = append(categories, category)
+	}
+	sort.Strings(categories)
+	for _, category := range categories {
 		if _, found := seen[category]; !found {
 			return fmt.Errorf("missing category %q", category)
 		}

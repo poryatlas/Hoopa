@@ -248,7 +248,7 @@ Declarative defaults live in `config/ring.yaml` (`schema_version: v2`; all three
 
 ### Strict security controls & scheduled lifecycle
 
-- **Independent switches & shortcuts**: `hoopa ring up`, `down`, `mode <stopped|outbound-only|inbound-only|relay-only|bidirectional>`, and single-bit `hoopa ring outbound|inbound|relay enable|disable` (each `enable --for <dur>` tracks an independent per-capability deadline bounded by `schedule.max_session`, and disabling all three exits `hoopa-ring` cleanly).
+- **Independent switches & shortcuts**: `hoopa ring up`, `down`, `mode <stopped|outbound-only|inbound-only|relay-only|bidirectional>`, and single-bit `hoopa ring outbound|inbound|relay enable|disable` (non-zero manual overrides require explicit `--for <dur>`, bounded by `schedule.max_session` default `12h` up to `72h`; bare `hoopa ring up` activates only a non-zero committed template, and disabling all three exits `hoopa-ring` cleanly).
 - **Revocation-first enforcement**: Disabling a capability, narrowing `allowed_peers`, closing/expiring a Gate, or running `lockdown` immediately blocks new admissions and terminates affected active connections within `<= 2s` while leaving unchanged capabilities and non-Ring proxy routes uninterrupted.
 - **Persistent emergency lockdown**: `hoopa ring lockdown` shuts down all capabilities, confirms teardown/Relay release, reaps `hoopa-ring`, and persists a lock that overrides daemon restarts, `hoopa apply`, and recurring windows until explicit `hoopa ring unlock` (which clears the lock into durable stopping protection without auto-starting Ring).
 - **Five-level precedence, schedules & sleep/wake protection**:
@@ -261,7 +261,7 @@ Declarative defaults live in `config/ring.yaml` (`schema_version: v2`; all three
 
 ### First-time Ring login
 
-With the daemon running and Ring unlocked, run `hoopa ring login` to enroll a new workspace without a binding or a configured `node.tailnet_id`. Login prepares a temporary request using the configured capabilities, or outbound-only when none are enabled, for up to the smaller of `2h` and `schedule.max_session`. To choose the capabilities and duration explicitly, start with `hoopa ring up --mode outbound-only --for 1h`, then run `hoopa ring login` if it returns `needs_login`.
+With the daemon running and Ring unlocked, run `hoopa ring login` to enroll a workspace without a binding or a configured `node.tailnet_id`. `hoopa ring login` is AuthN-only: it binds or refreshes the Tailnet identity and leaves Ring `stopped` with `template_armed=false` and zero active capabilities. Afterwards, run bare `hoopa ring up` to activate a non-zero committed template (or `hoopa ring up --mode outbound-only --for 1h` with an explicit `--for` for a bounded manual session). If `hoopa ring up` returns `needs_login`, complete `hoopa ring login` first.
 
 Open the one-time URL printed by the terminal. After browser sign-in, verify the displayed Tailnet StableID and MagicDNS suffix, then confirm the binding. Ring stays in `needs_confirmation` with all business access closed until you confirm and the original policy is committed. Complete enrollment within the original five-minute limit or the shorter remaining request duration. Enter `y` or `yes` to confirm. Declining or pressing Ctrl+C cancels the pending attempt. You can also use `hoopa ring login --cancel <operation-id>` or `hoopa ring down`.
 

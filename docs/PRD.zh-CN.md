@@ -146,13 +146,13 @@ Hoopa 严格将**「套餐用量」「订阅更新状态」「代理节点实际
   - `hoopa-ring` 仅通过显式 `hoopa deps install|check|upgrade|prune hoopa-ring` 管理（只读命令绝不触发下载），启动前校验属主、非组/全局可写普通文件权限、目标 OS/架构与受信任发布 SHA-256 摘要。
   - 守护进程与插件间仅使用位于短路径 `0700` 运行目录（`<= 103` UTF-8 字节以兼容 macOS `sun_path`，零 TCP 回退）内的 `0600` 私有 UDS，经继承 FD 传递一次性引导密钥、双向 HMAC 与单调防重放序号、内核对端身份/PID 校验、独占 `state/ring/node/` 身份锁以及父进程死亡管道 + 短周期续租心跳，保证守护进程崩溃或卡死后插件在 `<= 15s` 内自主 Fail-Closed 退出。
 - **三开关安全管控、持久化锁定与五级优先级**：
-  - `outbound`、`inbound`、`relay` 均默认关闭（`stopped`、插件退出）；支持独立切换（`hoopa ring outbound|inbound|relay enable|disable`、`hoopa ring mode`、`hoopa ring up|down`）并贯彻先撤权语义（立即阻断新入站/出站并在 `<= 2s` 内关闭受影响活跃流）。
+  - `outbound`、`inbound`、`relay` 均默认关闭（`stopped`、插件退出）；`hoopa ring login` 仅做身份认证（保持 `stopped` 与 `template_armed=false`），无参数 `hoopa ring up` 仅激活非零已提交模板（全零返回 `template_empty`、窗外返回 `outside_window`），所有非零手动覆盖（`--mode`、`--outbound/--inbound/--relay`、`enable`、`relay on`）均必须显式传入 `--for`（省略返回 `invalid_request`），并贯彻先撤权语义（立即阻断新入站/出站并在 `<= 2s` 内关闭受影响活跃流）。
   - `outbound.allowed_peers` 严格区分三态：省略/`null`（当前可见 Peer）、显式空数组 `[]`（全拒）、非空稳定 Peer ID 列表；别名（`outbound.aliases`）绝不扩大白名单或回退宿主机 DNS。
   - `inbound` Gate 限定字面回环 TCP 目标（`127.0.0.1:<p>` / `[::1]:<p>`）、强制有界 TTL（`1m..12h`，默认 `2h`）、三层 `WhoIs` 来源白名单交集（层内 OR、层间 AND，三层全省略或任一层显式空则全拒）、修订号 CAS 校验以及保留端口禁区（排除 Hoopa/Mihomo/插件/Relay 端口）。
-  - v2 配置通过 `inbound.services` 增加具名声明。`hoopa ring apply` 按摘要与修订号提交符合条件的变更，不启动插件或授予访问。涉及受管路由的变更需整体应用。发布前统一按 Gate 策略核对当前声明、身份、来源过滤、保留端口、目标监听实例与批准记录。
-  - 长期批准只允许连续签发有限授权，每轮受 `inbound.max_ttl`、会话、时间窗及密钥有效期限制。只有连续续期才能保留连接。显式暂停须持久化。重启后，`when-authorized` 仅可在同一监听实例通过核验且批准未变时恢复。即使地址相同，更换监听实例也需重新批准。回滚不得恢复已撤销的同意。
+  - v2 配置通过 `inbound.services` 增加具名声明。`hoopa ring apply` 按摘要与修订号提交符合条件的变更，不启动插件或授予访问。服务同意摘要采用 `DigestVersion: 2`（不含 `schedule.max_session`，而完整配置提交摘要仍包含该字段且旧版 v1 批准按 v1 摘要校验）。涉及受管路由的变更需整体应用。发布前统一按 Gate 策略核对当前声明、身份、来源过滤、保留端口、目标监听实例与批准记录。
+  - 长期批准只允许连续签发有限授权，每轮受 `inbound.max_ttl`（`<= 12h`）、`schedule.max_session`（默认 `12h`，支持 `1m..72h`，并与提前 15 分钟内部轮换的 `<= 12h` 线缆切片解耦）、时间窗及密钥有效期限制。只有连续续期才能保留连接。显式暂停须持久化。重启后，`when-authorized` 仅可在同一监听实例通过核验且批准未变时恢复。即使地址相同，更换监听实例也需重新批准。回滚不得恢复已撤销的同意。
   - `relay` 要求显式 UDP 端口（`1024-65535`）与 `tailscale.com/cap/relay` Grant，遇到磁盘残留未授权 Relay 偏好直接阻塞启动，关闭时强制三证撤权（零会话、`RelayServerPort == nil` 回读、OS UDP 端口释放），并强制要求已证实的操作系统预睡眠三证撤权（无法证实则以 `relay_suspend_guard_unavailable` 拒绝启用）。
-  - **五级生命周期优先级**：(1) 持久化 `lockdown` > (2) 手动停机 / 单能力停机掩码 / 会话到期 > (3) 当前定时窗静默自动停机抑制（`idle_timeout`）> (4) 有界临时覆盖（`--for`，受 `max_session` 约束且不改写 `ring.yaml`）> (5) 周期性 IANA 时区/夏令时定时窗（`schedule.windows`）。休眠/唤醒保护将 UTC、单调钟与计入休眠的连续时钟（Linux `CLOCK_BOOTTIME`、macOS `CLOCK_MONOTONIC_RAW`）交叉核对。跨过截止时间或时钟异常跳变时立即进入 `clock_untrusted` 拒转发状态，直至守护进程重新校验。
+  - **五级生命周期优先级**：(1) 持久化 `lockdown` > (2) 手动停机 / 单能力停机掩码 / 会话到期 > (3) 当前定时窗静默自动停机抑制（`idle_timeout`）> (4) 有界临时覆盖（`--for`，受 `max_session` 约束且不改写 `ring.yaml`）> (5) 周期性 IANA 时区/夏令时定时窗（`schedule.windows`）。休眠/唤醒保护在 UTC、单调钟与包含休眠的连续时钟（Linux `CLOCK_BOOTTIME`、macOS `mach_continuous_time`）间执行 250ms 三分支故障分型策略，在 `hoopa ring status` 中暴露 `clock_diagnostics` 并在 IPC v2 握手协商 `"clock_policy_v2"`。自启动起无内核唤醒计数的非 Relay 已提交策略，可在确认旧插件退出、3×500ms 稳定采样及持久约束复核后执行有界 `1s/2s/4s` 自动恢复；临时手动会话与临时 Gate 绝不自动重建，Relay 严格保留休眠前三证撤权与人工重新授权。
 - **v0.3 安全迁移互锁与彻底退役**：
   - `hoopa ring migrate --dry-run`（只读）与离线 `hoopa ring migrate --apply` 实施强制旧版 Serve 清理互锁，**严禁 `--force` 绕过**。
   - 从 v0.3 升级时，需先在过渡版 v0.3 运行 `hoopa gate close --all --seal-migration` 封存新开 Gate、关闭 Hoopa 拥有的 Serve 映射、复核清空并生成一次性 `cleanup_receipt`，停机（`hoopa daemon stop --with-core`）后再显式携带 `--coexistence-route ROUTE=auto|off` 与 `--magic-dns-suffix` 完成离线迁移。

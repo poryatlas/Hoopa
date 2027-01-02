@@ -157,8 +157,13 @@ func newWakeFixture(t *testing.T, declaration string, limit time.Duration) *wake
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.Shutdown(context.Background()) })
-	if err := f.SetMode(t.Context(), ModeRequest{ID: wire.NewID(), Up: true, For: limit}); err != nil {
+	if err := f.SetMode(t.Context(), ModeRequest{ID: wire.NewID(), Up: true}); err != nil {
 		t.Fatal(err)
+	}
+	if limit != 0 {
+		if err := f.SetMode(t.Context(), ModeRequest{ID: wire.NewID(), Expected: f.Snapshot().AuthGeneration, Up: true, For: limit}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	synctest.Wait()
 	if s := f.Snapshot(); s.Phase != "ready" || s.Effective != (wire.Capabilities{Inbound: true}) || f.relayGuardSupported() {

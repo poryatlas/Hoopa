@@ -74,7 +74,7 @@ hoopa ring audit --json
 
 ## 处理 `clock_untrusted` 与休眠/唤醒保护
 
-Hoopa 通过双时钟机制（Linux `CLOCK_BOOTTIME` / macOS `mach_continuous_time` 对照 UTC 挂钟与单调时钟）防护休眠与时钟漂移。当主机休眠跨过会话 TTL、Gate 截止时间或定时窗边界，或发生时钟回拨/偏差超过 `2s` 时，Ring 会立即进入 Fail-Closed 拒绝状态（`clock_untrusted`，退出码 `6`），唤醒后零首包转发且已过期 Gate 绝不自动复活。
+Hoopa 通过三时钟机制（Linux `CLOCK_BOOTTIME` / macOS `mach_continuous_time` 对照单调时钟与 UTC 墙钟）执行 250ms 三分支休眠差策略（`sleep_gap = dBoot - dMono`：`>= 250ms` 触发强制休眠隔离，`<= -10ms` 判为负向休眠差矛盾，`< 250ms` 的正向调度抖动不永久熔断 tracker）与墙钟偏移/回拨隔离（`utc_skew = dUTC - dBoot`：`|utc_skew| > 2s` 即 `ClockTolerance = 2s` 触发墙钟偏移隔离——该容差仅用于异常分类，绝非截止时间宽限——且任何 `dUTC < 0` 反向回拨立即隔离），同时所有截止时间继续独立校验三时钟。已过期 Gate 与临时手动会话绝不自动重建。
 
 1. 核对系统时钟同步状态（Linux 用 `timedatectl status`，macOS 用 `sntp` 或系统时钟设置）。
 2. 检查守护进程与 Ring 状态：
@@ -83,8 +83,14 @@ Hoopa 通过双时钟机制（Linux `CLOCK_BOOTTIME` / macOS `mach_continuous_ti
    hoopa ring list --json
    hoopa ring audit --json
    ```
-3. 核实 `phase`、`stop_reason` 以及已过期 Gate 保持关闭。
-4. 确认系统时钟稳定可信后，显式重新授权（如 `hoopa ring up --mode outbound-only --for 1h`），并按需以新的有界 TTL 重新开启 Gate。
+3. 在 `hoopa ring status --json` 中检查 `clock_diagnostics`（`clock_fault_kind`、`recovery_state`、`recovery_blocker`、`boot_minus_mono_ms`、`utc_minus_boot_ms`、`utc_delta_ms`、`kernel_wake_counter`、`kernel_wake_known`）以及 `phase`、`stop_reason` / `stop_trigger_reason`，并核实已过期 Gate 保持关闭：
+   - 若 `clock_diagnostics.recovery_state` 为 `terminal_restart_required`（例如发生 `dUTC < 0` 时钟回拨、墙钟偏移 `|utc_skew| > 2s`〔`ClockTolerance = 2s`〕、负向休眠差 `<= -10ms`、曾观测到内核唤醒计数后又消失或回退触发 `wake_counter_contradiction`、在无内核唤醒计数时 Relay 跨越休眠/唤醒触发 `wake_unverified`、采样失败或唤醒隔离失败导致守护进程的 `ClockTracker` 被永久熔断为 `clock_untrusted`）：
+     1. 请先恢复可信的宿主机时间（如适用），再**重启 Hoopa 守护进程**（先执行 `hoopa daemon stop`，再重新启动守护进程）以重建可信时钟基线——在重启守护进程前直接运行 `hoopa ring up` 仍会继续失败并返回 `clock_untrusted`。
+     2. 确认 `hoopa ring status --json` 显示时钟诊断恢复健康且已过期 Gate 保持关闭，随后显式重新授权（非 Relay 已提交模板可执行 `hoopa ring up`，需要 Relay 或有界手动会话时请显式执行 `hoopa ring relay on --for <dur>` 或 `hoopa ring up --mode relay-only --for <dur>`）并按需以新的有界 TTL 重新开启 Gate。
+   - 对于自启动起内核唤醒计数即不可用（`kernel_wake_known=false`）的**非 Relay** 已提交策略，仅在确认旧插件进程退出、完成 3×500ms 稳定性采样、重建全新 tracker/代次并复核持久约束（`limits.json`、`consumed_windows`、`lockdown`、`stop_protection`、`services.json`）后，才执行有限自动恢复（`auto_recovering` 与 `1s/2s/4s` 有界重试）；临时手动会话与临时 Gate 绝不自动重建。与之相对，**Relay 绝不自动恢复**：
+     - **存在可信内核唤醒计数时**（具备可用唤醒计数的 macOS/Linux 主机）：Relay 严格保留休眠前三证撤权并进入 `recovery_state: "manual_reauth_required"`（`recovery_blocker: "relay_active"`），需要手动重新授权（`hoopa ring relay on --for <duration>` 或 `hoopa ring up --mode relay-only --for <duration>`）。
+     - **无内核唤醒计数时**（如 WSL2/VM 或无计数器主机，或无法验证唤醒时）：时钟追踪器进入终态 `clock_untrusted`（`clock_fault_kind: "wake_unverified"`、`recovery_state: "terminal_restart_required"`、`recovery_blocker: "relay_active"`），必须按上述两步恢复：（1）重启 `hoopa daemon` 重建可信时钟基线，然后（2）手动执行 `hoopa ring relay on --for <duration>`（或 `hoopa ring up --mode relay-only --for <duration>`）重新授权 Relay。
+   - 若 `clock_diagnostics.recovery_state` 为 `manual_reauth_required` 或 `healthy`（唤醒对账已替换 tracker 并确认旧插件退出）：请核实 `stop_reason` / `stop_trigger_reason` 与已过期 Gate 保持关闭，再显式使用 `hoopa ring up`（已提交模板）或 `--mode ... --for <dur>` / `hoopa ring up --for <duration>`（有界会话或 Relay）重新授权，并按需以新的有界 TTL 重新开启 Gate。
 
 ## 处理 `revocation_unconfirmed` 与强制回收插件
 

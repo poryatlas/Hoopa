@@ -89,6 +89,9 @@ func (s *Server) narrow(keep Capabilities, peers, ids []string) (RevokeOutcome, 
 	for _, id := range ids {
 		s.closeLease(id)
 	}
+	// Publish the narrowed authorization snapshot atomically BEFORE invoking
+	// potentially blocking resource cleanup so affected Gates stop immediately.
+	s.publishAdmissionLocked(s.clock.last)
 	out := RevokeOutcome{Bindings: bindings(), RevokedCounts: counts(), RelayRevocation: &RelayRevocation{}}
 	if r := s.hooks.Resources; r != nil {
 		raw, code := r.Revoke(s.gen, s.effective, peers, ids)
@@ -160,12 +163,14 @@ func (s *Server) revokeLocked(a attempt, v Revoke, deferStop bool) (any, string)
 		if !deferStop {
 			s.stop()
 		}
+		s.publishAdmissionLocked(s.clock.last)
 		return nil, "revocation_unconfirmed"
 	}
 	s.desired = s.effective
 	if s.effective == (Capabilities{}) {
 		s.active = nil
 	}
+	s.publishAdmissionLocked(s.clock.last)
 	return object{
 		"effective":        s.effective,
 		"policy_hash":      s.hash,
@@ -187,20 +192,27 @@ func (s *Server) validate(p Policy, now sample, issued uint64) (*grant, string) 
 	if !ok {
 		return nil, "window_closed"
 	}
-	if id.KeyExpiry != nil && outer.utc > *id.KeyExpiry {
-		return nil, "window_closed"
+	if s.active != nil && s.active.outer.utc == outer.utc {
+		outer = outer.earlier(s.active.outer)
+	}
+	if id.KeyExpiry != nil {
+		if outer.utc > *id.KeyExpiry {
+			return nil, "window_closed"
+		}
+		if keyCut := s.observeKeyExpiry(*id.KeyExpiry, now.reading()); keyCut.Active() && keyCut.Expired(now.reading()) {
+			return nil, "window_closed"
+		}
 	}
 	g := &grant{policy: p, outer: outer, leases: map[string]leaseDeadline{}}
 	for j, d := range []*Deadline{p.Outbound.Deadline, p.Inbound.Deadline, p.Relay.Deadline, p.Diagnostics.Deadline} {
 		g.limits[j] = outer
-		if d == nil {
-			continue
+		if d != nil {
+			c, ok := d.bound(now, maxGrant)
+			if !ok || d.End > p.Deadline.End || c.utc > outer.utc {
+				return nil, "window_closed"
+			}
+			g.limits[j] = c.earlier(outer)
 		}
-		c, ok := d.bound(now, maxGrant)
-		if !ok || d.End > p.Deadline.End || c.utc > outer.utc {
-			return nil, "window_closed"
-		}
-		g.limits[j] = c.earlier(outer)
 		// Preserve the original boot and monotonic cutoffs when the
 		// daemon rebinds an unchanged right across generations.
 		if s.active != nil && s.active.limits[j].utc == g.limits[j].utc {
@@ -353,6 +365,7 @@ func (s *Server) commit(ctx context.Context, a attempt, v Commit, now sample) (a
 	// fence. While unlocked, expiry only moves live IDs to closed.
 	s.spent[p.ID] = true
 	s.phase = "ACTIVATING"
+	s.publishAdmissionLocked(now)
 	var evidence any = bindings()
 	if r := s.hooks.Resources; r != nil {
 		ctx, s.cancel = context.WithCancel(ctx)
@@ -373,6 +386,7 @@ func (s *Server) commit(ctx context.Context, a attempt, v Commit, now sample) (a
 	s.active, s.ready, s.leases, s.phase = g, nil, g.leases, "COMMITTED"
 	s.effective = g.policy.vector()
 	s.transition = cutoff{}
+	s.publishAdmissionLocked(now)
 	policy := g.policy
 	return object{"instance_id": s.instance, "auth_generation": s.gen, "policy_hash": s.hash, "effective": s.effective, "bindings": evidence, "deadline": policy.Deadline,
 		"capability_deadlines": object{"outbound": policy.Outbound.Deadline, "inbound": policy.Inbound.Deadline, "relay": policy.Relay.Deadline}}, ""
@@ -416,11 +430,13 @@ func (s *Server) expire(now sample) bool {
 	}
 	if k != s.effective || len(ids) > 0 {
 		if _, code := s.narrow(k, nil, ids); code != "" {
+			s.publishAdmissionLocked(now)
 			return false
 		}
 		if s.phase == "COMMITTED" {
 			s.desired = s.effective
 		}
+		s.publishAdmissionLocked(now)
 	}
 	return k != (Capabilities{})
 }

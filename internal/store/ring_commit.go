@@ -38,15 +38,36 @@ func RingConfigDigest(c RingConfiguration) string {
 	return SHA256Hex(raw)
 }
 
-// RingServiceDigest is the consent scope of one service. Unrelated edits
-// change the publication digest but do not invalidate this approval.
-func RingServiceDigest(c RingConfiguration, name string) string {
+// RingServiceDigestV1 is the legacy v1 consent digest that includes the full
+// schedule (including schedule.max_session).
+func RingServiceDigestV1(c RingConfiguration, name string) string {
 	s, ok := c.Inbound.Services[name]
 	if !ok {
 		return ""
 	}
 	raw, _ := json.Marshal([]any{name, s, c.Node, c.Inbound.RingSources, c.Inbound.MaxTTL, c.Inbound.Enabled, c.Schedule})
 	return SHA256Hex(raw)
+}
+
+// RingServiceDigestV2 is the v2 consent digest of one service. It excludes
+// schedule.max_session so bounded-session ceiling edits do not invalidate
+// existing v2 service approvals, while RingConfigDigest still includes it.
+func RingServiceDigestV2(c RingConfiguration, name string) string {
+	s, ok := c.Inbound.Services[name]
+	if !ok {
+		return ""
+	}
+	sched := c.Schedule
+	sched.MaxSession = 0
+	raw, _ := json.Marshal([]any{name, s, c.Node, c.Inbound.RingSources, c.Inbound.MaxTTL, c.Inbound.Enabled, sched})
+	return SHA256Hex(raw)
+}
+
+// RingServiceDigest is the consent scope of one service for new plans and
+// commits. Unrelated edits change the publication digest but do not invalidate
+// this approval.
+func RingServiceDigest(c RingConfiguration, name string) string {
+	return RingServiceDigestV2(c, name)
 }
 
 func NewRingCommit(c RingConfiguration, coreInputs, binding string) RingCommit {

@@ -4,9 +4,8 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"maps"
 	"reflect"
-	"slices"
+	"sort"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
@@ -133,8 +132,8 @@ func DryRun(ctx context.Context, paths store.Paths, daemonListen string, run cor
 	defer binary.Close()
 	validationBinary := binary
 	if live != nil && !ephemeral && live.LoadedGeoDataDigests != nil &&
-		maps.Equal(live.LoadedGeoDataDigests, manifest.GeoDataDigests) &&
-		maps.Equal(live.LoadedRuleSetDigests, manifest.RuleSetDigests) &&
+		equalStringMaps(live.LoadedGeoDataDigests, manifest.GeoDataDigests) &&
+		equalStringMaps(live.LoadedRuleSetDigests, manifest.RuleSetDigests) &&
 		(identity.Dev != live.ExeDev || identity.Ino != live.ExeIno) {
 		taint, err := route.ReadSelectorTaint(state)
 		if err != nil {
@@ -260,11 +259,11 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 		}
 		diff.GlobalChanges = changedFields(
 			fieldChange{"controller_listen", prior.Manifest.ControllerListen != candidate.Manifest.ControllerListen},
-			fieldChange{"geodata_digests", !maps.Equal(prior.Manifest.GeoDataDigests, candidate.Manifest.GeoDataDigests)},
-			fieldChange{"ruleset_digests", !maps.Equal(prior.Manifest.RuleSetDigests, candidate.Manifest.RuleSetDigests)},
+			fieldChange{"geodata_digests", !equalStringMaps(prior.Manifest.GeoDataDigests, candidate.Manifest.GeoDataDigests)},
+			fieldChange{"ruleset_digests", !equalStringMaps(prior.Manifest.RuleSetDigests, candidate.Manifest.RuleSetDigests)},
 			fieldChange{"log_level", oldConfig.LogLevel != newConfig.LogLevel},
-			fieldChange{"override", !maps.EqualFunc(oldConfig.Extra, newConfig.Extra, reflect.DeepEqual)},
-			fieldChange{"proxy_definitions", !slices.EqualFunc(oldConfig.Proxies, newConfig.Proxies, reflect.DeepEqual)},
+			fieldChange{"override", !equalAnyMaps(oldConfig.Extra, newConfig.Extra)},
+			fieldChange{"proxy_definitions", !equalAnySlices(oldConfig.Proxies, newConfig.Proxies)},
 		)
 	}
 	oldGroups := selectorByName(oldConfig.ProxyGroups)
@@ -281,7 +280,7 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 		}
 		if poolsChanged {
 			diff.GlobalChanges = append(diff.GlobalChanges, "pools")
-			slices.Sort(diff.GlobalChanges)
+			sort.Strings(diff.GlobalChanges)
 		}
 	}
 	for _, r := range prior.Manifest.Routes {
@@ -296,9 +295,9 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 		delete(oldRoutes, r.Name)
 		strategyOptsChanged := old.AutoGroupName != "" && r.AutoGroupName != "" &&
 			!autoGroupOptionsEqual(oldGroups[old.AutoGroupName], newGroups[r.AutoGroupName])
-		if !strategyOptsChanged && slices.Equal(old.TierGroupNames, r.TierGroupNames) {
+		if !strategyOptsChanged && equalStrings(old.TierGroupNames, r.TierGroupNames) {
 			for _, tn := range r.TierGroupNames {
-				if !autoGroupOptionsEqual(oldGroups[tn], newGroups[tn]) || !slices.Equal(oldGroups[tn].Proxies, newGroups[tn].Proxies) {
+				if !autoGroupOptionsEqual(oldGroups[tn], newGroups[tn]) || !equalStrings(oldGroups[tn].Proxies, newGroups[tn].Proxies) {
 					strategyOptsChanged = true
 					break
 				}
@@ -307,18 +306,18 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 		fields := changedFields(
 			fieldChange{"auto_group_name", old.AutoGroupName != r.AutoGroupName},
 			fieldChange{"breaker_tripped", old.BreakerTripped != r.BreakerTripped},
-			fieldChange{"candidates", !slices.Equal(old.Candidates, r.Candidates)},
+			fieldChange{"candidates", !equalStrings(old.Candidates, r.Candidates)},
 			fieldChange{"default_target", old.DefaultTarget != r.DefaultTarget},
 			fieldChange{"empty_policy", old.EmptyPolicy != r.EmptyPolicy},
 			fieldChange{"empty_rejected", old.EmptyRejected != r.EmptyRejected},
 			fieldChange{"listen_host", old.ListenHost != r.ListenHost},
 			fieldChange{"listen_port", old.ListenPort != r.ListenPort},
-			fieldChange{"no_proxy", !slices.Equal(old.NoProxy, r.NoProxy)},
-			fieldChange{"policy_rules", !slices.Equal(oldConfig.SubRules[old.SubruleName], newConfig.SubRules[r.SubruleName])},
+			fieldChange{"no_proxy", !equalStrings(old.NoProxy, r.NoProxy)},
+			fieldChange{"policy_rules", !equalStrings(oldConfig.SubRules[old.SubruleName], newConfig.SubRules[r.SubruleName])},
 			fieldChange{"rule_mode", old.RuleMode != r.RuleMode},
 			fieldChange{"strategy", old.Strategy != r.Strategy},
 			fieldChange{"strategy_options", strategyOptsChanged},
-			fieldChange{"tier_group_names", !slices.Equal(old.TierGroupNames, r.TierGroupNames)},
+			fieldChange{"tier_group_names", !equalStrings(old.TierGroupNames, r.TierGroupNames)},
 			fieldChange{"type", old.Type != r.Type},
 			fieldChange{"target", old.Type == "pinned" && r.Type == "pinned" && (old.GroupName == "") != (r.GroupName == "")},
 		)
@@ -328,7 +327,12 @@ func compareSnapshots(prior, candidate store.SnapshotBundle) (routeDiff, error) 
 			diff.Changed = append(diff.Changed, routeChange{r.Name, fields})
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(oldRoutes)) {
+	removedNames := make([]string, 0, len(oldRoutes))
+	for name := range oldRoutes {
+		removedNames = append(removedNames, name)
+	}
+	sort.Strings(removedNames)
+	for _, name := range removedNames {
 		diff.Removed = append(diff.Removed, name)
 	}
 	return diff, nil

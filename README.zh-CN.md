@@ -248,7 +248,7 @@ hoopa deps check hoopa-ring --strict
 
 ### 严格安全管控与定时生命周期
 
-- **独立开关与快捷模式**：`hoopa ring up`、`down`、`mode <stopped|outbound-only|inbound-only|relay-only|bidirectional>` 以及单能力开关 `hoopa ring outbound|inbound|relay enable|disable`（每个 `enable --for <dur>` 绑定各自独立截止时间并受 `schedule.max_session` 上限约束；三项全关后自动退出并回收 `hoopa-ring` 进程）。
+- **独立开关与快捷模式**：`hoopa ring up`、`down`、`mode <stopped|outbound-only|inbound-only|relay-only|bidirectional>` 以及单能力开关 `hoopa ring outbound|inbound|relay enable|disable`（非零手动覆盖必须显式传入 `--for <dur>`，受 `schedule.max_session` 默认 `12h`、上限 `72h` 约束；无参 `hoopa ring up` 仅激活非零已提交模板，三项全关后自动退出并回收 `hoopa-ring` 进程）。
 - **先撤权语义**：关闭能力、收紧 `allowed_peers`、关闭/过期 Gate 或执行 `lockdown` 时，立即阻断新请求并在 `<= 2s` 内主动断开受影响的活跃连接与在途拨号，同时不干扰未变更的能力与其他非 Ring 路由。
 - **持久化紧急锁定**：`hoopa ring lockdown` 立即关闭全部能力、确认断开与 Relay 端口释放、回收 `hoopa-ring` 并落盘锁定状态，优先级高于守护进程重启、`hoopa apply` 和定时窗，直到显式执行 `hoopa ring unlock`（解锁后落入持久化停机保护，不会自动启动 Ring）。
 - **五级优先级、定时窗与休眠保护**：
@@ -261,7 +261,7 @@ hoopa deps check hoopa-ring --strict
 
 ### Ring 首次登录
 
-守护进程运行且 Ring 未锁定时，如果工作区尚未绑定 Tailnet，也未配置 `node.tailnet_id`，可直接运行 `hoopa ring login` 入网。登录会按已启用的能力准备临时请求，没有已启用的能力时仅请求出站，有效期取 `2h` 和 `schedule.max_session` 中的较短值。若要指定能力和时长，可先运行 `hoopa ring up --mode outbound-only --for 1h`，收到 `needs_login` 后再运行 `hoopa ring login`。
+守护进程运行且 Ring 未锁定时，如果工作区尚未绑定 Tailnet，也未配置 `node.tailnet_id`，可直接运行 `hoopa ring login` 入网。`hoopa ring login` 仅做身份认证：绑定或刷新 Tailnet 身份后，Ring 保持 `stopped`（`template_armed=false`，零活跃能力）。认证完成后，执行无参 `hoopa ring up` 激活非零已提交模板（或显式指定 `--for` 运行如 `hoopa ring up --mode outbound-only --for 1h`）。若 `hoopa ring up` 返回 `needs_login`，请先完成 `hoopa ring login`。
 
 打开终端显示的一次性链接，在浏览器完成登录后，核对终端显示的 Tailnet StableID 和 MagicDNS 后缀，再确认绑定。等待确认时，Ring 处于 `needs_confirmation`，所有业务权限保持关闭，直到确认并成功提交原请求的策略。入网仍须在原来的五分钟内完成；若请求剩余时间更短，以较短者为准。输入 `y` 或 `yes` 确认。拒绝或按 Ctrl+C 会取消本次尝试，也可以运行 `hoopa ring login --cancel <operation-id>` 或 `hoopa ring down`。
 

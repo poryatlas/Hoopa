@@ -3,11 +3,10 @@ package daemon
 import (
 	"context"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -115,7 +114,7 @@ func projectConnections(snapshot core.Connections, routes map[string]store.Activ
 			host = m.DestinationIP
 		}
 		if (filter.route != "" && filter.route != name) ||
-			(filter.pool != "" && !slices.Contains(conn.Chains, "hoopa-pool::"+filter.pool)) ||
+			(filter.pool != "" && !containsString(conn.Chains, "hoopa-pool::"+filter.pool)) ||
 			!strings.Contains(strings.ToLower(host), filter.host) {
 			continue
 		}
@@ -239,7 +238,12 @@ func (s *Server) closeMatchingConnections(ctx context.Context, filter connection
 			return closeConnectionsResult{}, err
 		}
 	} else {
-		for _, id := range slices.Sorted(maps.Keys(matches)) {
+		ids := make([]string, 0, len(matches))
+		for id := range matches {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
 			rpc, cancel := context.WithTimeout(ctx, activationWait)
 			err := client.CloseConnection(rpc, id)
 			cancel()

@@ -195,6 +195,10 @@ inbound:
 	}
 	l.cliJSON(0, "ring", "login", "--confirm-tailnet", candidate.TailnetID, "--operation-id", candidate.ID)
 	identity := l.identity()
+	if snap := m.Snapshot(); snap.Phase != "stopped" || snap.Effective != (wire.Capabilities{}) {
+		t.Fatalf("AuthN-only login started Ring: phase=%s effective=%+v", snap.Phase, snap.Effective)
+	}
+	l.cliJSON(0, "ring", "up", "--mode", "inbound-only", "--for", "1h")
 	inbound := wire.Capabilities{Inbound: true}
 	first := plan()
 	if first.Capabilities != inbound || first.Authorization != "manual" || first.Approved || !store.IsSHA256(first.PlanDigest) ||

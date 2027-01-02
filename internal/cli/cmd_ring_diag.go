@@ -736,8 +736,79 @@ func renderRingStatusHuman(w io.Writer, data json.RawMessage) error {
 		st.Phase, fmtStrPtr(st.Mode), st.AuthGeneration, fmtBoolPtr(st.Lockdown))
 	fmt.Fprintf(w, "Capabilities: desired=%s  effective=%s\n",
 		fmtCaps(st.Desired), fmtCapsPtr(st.Effective))
-	if st.StopReason != nil && *st.StopReason != "" {
-		fmt.Fprintf(w, "Stop reason: %s\n", *st.StopReason)
+	if st.TemplateArmed != nil {
+		fmt.Fprintf(w, "Template armed: %t\n", *st.TemplateArmed)
+	}
+	if (st.StopReason != nil && *st.StopReason != "") || (st.StopProtection != nil && *st.StopProtection != "") || (st.StopTriggerReason != nil && *st.StopTriggerReason != "") {
+		fmt.Fprintf(w, "Stop: reason=%s  protection=%s  trigger=%s\n",
+			fmtStrPtr(st.StopReason), fmtStrPtr(st.StopProtection), fmtStrPtr(st.StopTriggerReason))
+	}
+	if st.AuthorizationKind != nil && *st.AuthorizationKind != "" {
+		hardEnd := fmtStrPtr(st.HardEnd)
+		if st.HardEnd == nil && st.Effective != nil && *st.Effective != (wire.Capabilities{}) {
+			hardEnd = "unbounded"
+		}
+		line := fmt.Sprintf("Authorization: kind=%s hard_end=%s wire_end=%s",
+			*st.AuthorizationKind, hardEnd, fmtStrPtr(st.WireEnd))
+		if st.RotateAt != nil && *st.RotateAt != "" {
+			line += fmt.Sprintf(" rotate_at=%s", *st.RotateAt)
+		}
+		if st.AutoRenew != nil {
+			line += fmt.Sprintf(" auto_renew=%t", *st.AutoRenew)
+		}
+		if st.TicketRotation != nil {
+			line += fmt.Sprintf(" ticket_rotation=%t", *st.TicketRotation)
+		}
+		if len(st.LimitedBy) > 0 {
+			line += fmt.Sprintf(" limited_by=%s", strings.Join(st.LimitedBy, ","))
+		}
+		fmt.Fprintln(w, line)
+	}
+	if st.CapabilityDetails != nil && (st.CapabilityDetails.Outbound != nil || st.CapabilityDetails.Inbound != nil || st.CapabilityDetails.Relay != nil) {
+		fmt.Fprintln(w, "Capability details:")
+		for _, entry := range []struct {
+			name   string
+			detail *ring.PublicCapabilityDetail
+		}{
+			{"outbound", st.CapabilityDetails.Outbound},
+			{"inbound", st.CapabilityDetails.Inbound},
+			{"relay", st.CapabilityDetails.Relay},
+		} {
+			if entry.detail == nil {
+				continue
+			}
+			d := entry.detail
+			hardEnd := fmtStrPtr(d.HardEnd)
+			if d.HardEnd == nil {
+				hardEnd = "unbounded"
+			}
+			line := fmt.Sprintf("  - %s: kind=%s hard_end=%s wire_end=%s auto_renew=%t ticket_rotation=%t",
+				entry.name, d.AuthorizationKind, hardEnd, fmtStrPtr(d.WireEnd), d.AutoRenew, d.TicketRotation)
+			if d.RotateAt != nil && *d.RotateAt != "" {
+				line += fmt.Sprintf(" rotate_at=%s", *d.RotateAt)
+			}
+			if len(d.LimitedBy) > 0 {
+				line += fmt.Sprintf(" limited_by=%s", strings.Join(d.LimitedBy, ","))
+			}
+			fmt.Fprintln(w, line)
+		}
+	}
+	if cd := st.ClockDiagnostics; cd != nil && ((cd.RecoveryState != "" && cd.RecoveryState != "healthy") || cd.ClockFaultKind != "") {
+		line := fmt.Sprintf("Clock diagnostics: fault_kind=%s recovery_state=%s recovery_blocker=%s",
+			fmtStrOrDash(cd.ClockFaultKind), fmtStrOrDash(cd.RecoveryState), fmtStrOrDash(cd.RecoveryBlocker))
+		if cd.BootMinusMonoMS != nil {
+			line += fmt.Sprintf(" boot_minus_mono_ms=%d", *cd.BootMinusMonoMS)
+		}
+		if cd.UTCMinusBootMS != nil {
+			line += fmt.Sprintf(" utc_minus_boot_ms=%d", *cd.UTCMinusBootMS)
+		}
+		if cd.UTCDeltaMS != nil {
+			line += fmt.Sprintf(" utc_delta_ms=%d", *cd.UTCDeltaMS)
+		}
+		if cd.KernelWakeKnown && cd.KernelWakeCounter != nil {
+			line += fmt.Sprintf(" kernel_wake_counter=%d", *cd.KernelWakeCounter)
+		}
+		fmt.Fprintln(w, line)
 	}
 	fmt.Fprintf(w, "Plugin: state=%s version=%s backend=%s identity_match=%s\n",
 		st.Plugin.State, fmtStrPtr(st.Plugin.Version), fmtStrPtr(st.Plugin.BackendState), fmtBoolPtr(st.Plugin.IdentityMatch))
@@ -804,6 +875,12 @@ func fmtStrPtr(p *string) string {
 		return "-"
 	}
 	return *p
+}
+func fmtStrOrDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 func fmtBoolPtr(p *bool) string {
 	if p == nil {

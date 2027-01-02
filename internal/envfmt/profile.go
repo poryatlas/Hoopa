@@ -1,7 +1,7 @@
 package envfmt
 
 import (
-	"slices"
+	"sort"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/route"
@@ -97,7 +97,7 @@ func profileAssignments(resolved route.ResolvedRoute, profile Profile) []assignm
 		for k := range profile.ExtraEnv {
 			keys = append(keys, k)
 		}
-		slices.Sort(keys)
+		sort.Strings(keys)
 		replacer := strings.NewReplacer(
 			"{{proxy_url}}", resolved.ProxyURL,
 			"{{no_proxy}}", resolved.NoProxy,

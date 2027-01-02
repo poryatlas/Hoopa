@@ -292,4 +292,43 @@ func TestInboundControlCancelsPrepareOnPostCallbackRejection(t *testing.T) {
 			t.Fatalf("got status=%d cancelCalls=%d, want 403 and 0 cancels", rep.status, cancelCalls)
 		}
 	})
+
+	t.Run("boot_pause_exceeds_prep_bound_cancels", func(t *testing.T) {
+		s, now, req := authorizedService(t)
+		req.NotAfterUnixMS = uint64(now.Add(200 * time.Millisecond).UnixMilli())
+		cur := now
+		s.sample = func() sample { return cur }
+		s.clock.trust(now)
+		var cancelCalls int
+		s.hooks.Control = map[string]func(context.Context, uint64, url.Values, json.RawMessage) (any, string){
+			path: func(ctx context.Context, gen uint64, _ url.Values, raw json.RawMessage) (any, string) {
+				var q CertificateRequest
+				if !decode(raw, &q) {
+					t.Fatal("invalid control payload")
+				}
+				switch q.Action {
+				case "prepare":
+					// Masked 205ms boot pause (<250ms wake threshold) while UTC/mono
+					// advance only 10ms (<200ms NotAfterUnixMS): prepBound must expire on boot.
+					cur = sample{cur.Add(10 * time.Millisecond), cur.boot + 205*time.Millisecond}
+					return CertificateResponse{State: "cert_pending"}, ""
+				case "cancel":
+					cancelCalls++
+					return CertificateResponse{State: "cancelled"}, ""
+				default:
+					t.Fatalf("unexpected action %q", q.Action)
+					return nil, "invalid_request"
+				}
+			},
+		}
+		s.mu.Lock()
+		rep := s.process(attempt{gen: 1, id: NewID()}, newReq(t, marshal(req)), marshal(req), nil, "", now)
+		s.mu.Unlock()
+		if rep.status != 410 || !strings.Contains(string(rep.body), `"request_expired"`) {
+			t.Fatalf("got status=%d body=%s, want 410 request_expired", rep.status, rep.body)
+		}
+		if cancelCalls != 1 {
+			t.Fatalf("cancelCalls = %d, want 1", cancelCalls)
+		}
+	})
 }

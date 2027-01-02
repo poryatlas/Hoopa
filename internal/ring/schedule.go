@@ -2,7 +2,6 @@ package ring
 
 import (
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -47,7 +46,7 @@ func NewScheduleEvaluator(scope string, cfg store.RingConfiguration) (*ScheduleE
 	c := cfg.Schedule
 	loc, err := time.LoadLocation(c.Timezone)
 	if err != nil || (c.Timezone != "UTC" && !strings.Contains(c.Timezone, "/")) ||
-		scope == "" || c.MaxSession < time.Minute || c.MaxSession > ContinuousSlice ||
+		scope == "" || c.MaxSession < time.Minute || c.MaxSession > store.RingMaxSessionCap ||
 		c.IdleTimeout != 0 && (c.IdleTimeout < time.Minute || c.IdleTimeout > dayLength) || len(c.Windows) > 64 {
 		return nil, ErrValidation
 	}
@@ -71,7 +70,7 @@ func NewScheduleEvaluator(scope string, cfg store.RingConfiguration) (*ScheduleE
 			duration += dayLength
 		}
 		for _, name := range w.Days {
-			day := slices.Index(days, name)
+			day := indexString(days, name)
 			if day < 0 {
 				return nil, ErrValidation
 			}

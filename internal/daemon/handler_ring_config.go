@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"slices"
+	"sort"
 
 	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/core"
@@ -16,11 +16,12 @@ import (
 // A configuration publication can only narrow existing grants. A separate
 // approval transaction owns every new listener, target proof and certificate.
 type ringConfigPublication struct {
-	config       store.RingConfiguration
-	prior, next  store.RingCommit
-	ports        []uint16
-	coreRequired bool
-	coreReady    bool
+	config              store.RingConfiguration
+	prior, next         store.RingCommit
+	ports               []uint16
+	approvalRevocations []string
+	coreRequired        bool
+	coreReady           bool
 }
 
 type readOnlyCoreObservationKey struct{}
@@ -117,6 +118,7 @@ func (s *Server) ringConfigApply(ctx context.Context, desiredDigest string, expe
 	lock.Close()
 	if err != nil {
 		if dirSyncUnconfirmed(err) {
+			_ = s.ring.ReconcileCommittedArmedTemplate(p.config)
 			s.invalidateCoreEvidence()
 		}
 		return ringConfigFailure(err)
@@ -124,6 +126,7 @@ func (s *Server) ringConfigApply(ctx context.Context, desiredDigest string, expe
 	settlement, cancel := s.settlement(ctx)
 	defer cancel()
 	if err := s.installRingConfig(settlement, p.config, p.ports, ringReceiptFor("", commit)); err != nil {
+		_ = s.ring.ReconcileCommittedArmedTemplate(p.config)
 		s.invalidateCoreEvidence()
 		return s.ringErrorResponse(ringCommand{}, err)
 	}
@@ -168,15 +171,15 @@ func (p ringConfigPublication) summary(applied bool) map[string]any {
 			removed = append(removed, name)
 		}
 	}
-	slices.Sort(added)
-	slices.Sort(changed)
-	slices.Sort(removed)
+	sort.Strings(added)
+	sort.Strings(changed)
+	sort.Strings(removed)
 	return map[string]any{
 		"desired_digest": p.next.Digest, "committed_digest": p.prior.Digest, "committed_revision": p.prior.Revision,
 		"changed": p.next.Digest != p.prior.Digest, "applied": applied, "core_required": p.coreRequired,
 		"core_ready": p.coreReady, "global_apply_required": !p.coreReady,
 		"services_added": added, "services_changed": changed, "services_removed": removed,
-		"requires_revocation": sortedUnion(changed, removed), "starts": 0, "reloads": 0,
+		"requires_revocation": sortedUnion(changed, removed, p.approvalRevocations), "starts": 0, "reloads": 0,
 	}
 }
 
@@ -212,10 +215,17 @@ func (s *Server) standaloneRingConfig(ctx context.Context, lock *store.ConfigLoc
 		return zero, err
 	}
 	c := p.config
+	hasScheduleCap := false
+	for _, w := range c.Schedule.Windows {
+		if w.Outbound || w.Relay {
+			hasScheduleCap = true
+			break
+		}
+	}
 	p.coreRequired = rt != nil || s.current.ActiveSnapshotID != "" || s.current.LKGSnapshotID != "" ||
 		len(s.current.Routes) != 0 || s.current.CoreHealth != "stopped" || p.prior.CoreInputsDigest != "" ||
 		candidate.RingReferenced || len(candidate.Manifest.Routes) > 0 || c.Outbound.Enabled || c.Relay.Enabled ||
-		slices.ContainsFunc(c.Schedule.Windows, func(w store.RingWindow) bool { return w.Outbound || w.Relay })
+		hasScheduleCap
 	if !p.coreRequired {
 		p.next.CoreInputsDigest, p.next.BindingDigest = "", ""
 		p.coreReady = true
@@ -294,6 +304,11 @@ func (s *Server) buildRingPublication(ctx context.Context, lock *store.ConfigLoc
 	}
 	p.next = store.NewRingCommit(cfg, candidate.CoreInputsSHA256, bindingDigest)
 	p.ports = manifestReservedPorts(candidate.Manifest)
+	services, err := store.LoadRingServices(s.state)
+	if err != nil {
+		return p, err
+	}
+	p.approvalRevocations = store.RingServiceRevocations(services.Approvals, cfg)
 	return p, nil
 }
 
@@ -302,14 +317,14 @@ func (s *Server) ringBindingDigest(ctx context.Context) (string, error) {
 		return "", store.ErrRingStateUnsafe
 	}
 	binding, err := store.FrozenRingBinding(s.state)
-	if err != nil || binding != s.ring.Snapshot().Binding {
+	if err != nil || !binding.Equal(s.ring.Snapshot().Binding) {
 		s.invalidateObservedCore(ctx)
 		return "", store.ErrRingStateUnsafe
 	}
 	if !binding.Valid() {
 		return "", nil
 	}
-	raw, _ := store.CanonicalJSON(binding)
+	raw, _ := store.CanonicalJSON(binding.Identity())
 	return store.SHA256Hex(raw), nil
 }
 

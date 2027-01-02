@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/store"
@@ -197,7 +196,13 @@ func (f Fetcher) resolve(ctx context.Context, name string) (ResolvedRoute, error
 	if err != nil {
 		return ResolvedRoute{}, err
 	}
-	index := slices.IndexFunc(file.Routes, func(r Route) bool { return r.Name == name })
+	index := -1
+	for i, r := range file.Routes {
+		if r.Name == name {
+			index = i
+			break
+		}
+	}
 	if index < 0 {
 		return ResolvedRoute{}, &UnavailableError{Route: name, Code: "route_not_found"}
 	}

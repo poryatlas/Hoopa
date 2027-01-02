@@ -26,9 +26,9 @@
 ## 三、单一发布路径与时间
 
 - 新入口、普通 Gate、缩权、提前轮换使用同一套注册表及完整策略事务。Manager 独占原子发布不可变完整提交投影（`gateProjection`），注册表入口在持自身锁前无反向锁追平最新投影，严禁增量回填或事后借用全局代次。保持注册表锁、事务串行锁、管理锁的顺序。只有属于当前实例的注册表可以发布。收紧遇代次变化时仅重放撤销意图。过期计时器、Relay 采样与配置/监听观察均绑定原运行段及版本。
-- 服务每期受配置上限、十二小时、能力和会话上限、窗口及身份期限共同约束。短周期在剩余 10% 或十五分钟两者较小时尝试换期。普通 Gate 的上限始终从首次接受请求起算。换期与心跳互不授权。
-- UTC、单调时钟和包含休眠的启动时钟独立约束。插件对准入与写入另行检查。唤醒监视独立于 Relay，要求内核记录可信、旧插件退出、原限制与基线仍允许，才可重新评估。无法确证时需人工核对。不提供主机休眠前首包拦截保证。
-- 私有 IPC 已升至协议 2。握手校验特性，心跳绑定实例、序列、随机量与代次。短期去重集合与 `spent`（随更高代次围栏清空）有界；daemon 与插件均对每实例不同 LeaseID 实施 65,536 预算上限（满额返回 `budget_exhausted`，保留既有连续轮换与全部撤销能力）。失联十三秒截止，独立退出看门狗再留两秒。保留 [v1 历史样本](../../contracts/ring/v1/README.md)，当前两模块共用 [v2 样本](../../contracts/ring/v2/README.md)。
+- 服务每期受配置上限、十二小时、能力和会话上限、窗口及身份期限共同约束（008-B 将 `schedule.max_session` 默认调整为 `12h`、支持 `1m..72h` 整秒配置，并将持久化 `hard_end` 与 `<= 12h` `wire_end` 切片解耦，提前 15 分钟内部轮换凭证且不延长 `hard_end` 或临时 Gate）。短周期在剩余 10% 或十五分钟两者较小时尝试换期。普通 Gate 的上限始终从首次接受请求起算（`inbound.max_ttl` 严格保持 `<= 12h`）。换期与心跳互不授权。
+- **§30（008-C 修订：250ms 三分支时钟策略与无计数非 Relay 有限自动恢复）**：UTC、单调时钟和包含休眠的启动时钟独立约束；插件在 `ipc` 统一无锁只读 `AdmissionState` / `CheckAdmissionAt` 对 `gate` 准入/转发/TLS 握手/异步拨号返回及 `certificate` 许可另行检查。周期采样按 `sleep_gap = dBoot - dMono` 与 `utc_skew = dUTC - dBoot` 执行 250ms 三分支故障分型：`>= 250ms` 强制隔离；`<= -10ms` 判为负向休眠差矛盾；`< 250ms` 正向抖动不熔断 tracker，同时所有截止时间继续独立校验三时钟。唤醒监视独立于 Relay：当且仅当**非 Relay** 且内核唤醒计数自启动起即不可用（`kernel_wake_known=false`）时，在确认旧插件进程退出、完成 3×500ms 稳定性采样、重建全新 tracker/代次并复核持久限制（`limits.json`、`consumed_windows`、`lockdown`、`stop_protection`、`services.json`）后，允许对**已提交策略**执行有界退避（`1s/2s/4s`）有限自动恢复（临时手动会话与临时 Gate **绝不**自动重建；曾观测到计数后发生消失或回退一律以 `wake_counter_contradiction` 阻断）。**Relay 严格保留**休眠前 3-way 撤销证明与人工重新授权要求。不提供主机休眠前首包拦截保证。
+- 私有 IPC 已升至协议 2，握手除原有能力外显式协商并密码学绑定 `"clock_policy_v2"` 能力（不兼容对端拒绝激活）。心跳绑定实例、序列、随机量与代次。短期去重集合与 `spent`（随更高代次围栏清空）有界；daemon 与插件均对每实例不同 LeaseID 实施 65,536 预算上限（满额返回 `budget_exhausted`，保留既有连续轮换与全部撤销能力）。失联十三秒截止，独立退出看门狗再留两秒。保留 [v1 历史样本](../../contracts/ring/v1/README.md)，当前两模块共用 [v2 样本](../../contracts/ring/v2/README.md)。
 
 运行时见[发布与轮换](../../internal/ring/ingress_reconcile.go)、[策略事务](../../internal/ring/transaction.go)、[独立唤醒监视](../../internal/ring/wake.go)及[插件入口](../../plugins/hoopa-ring/internal/gate/gate.go)。
 

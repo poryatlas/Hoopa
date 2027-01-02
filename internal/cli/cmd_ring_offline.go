@@ -3,9 +3,8 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"maps"
 	"regexp"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -59,7 +58,12 @@ func offlineRingPreview(ctx context.Context, paths store.Paths, endpoint, name s
 			}
 		}
 		services := make([]map[string]any, 0, len(in.Services))
-		for _, key := range slices.Sorted(maps.Keys(in.Services)) {
+		svcKeys := make([]string, 0, len(in.Services))
+		for key := range in.Services {
+			svcKeys = append(svcKeys, key)
+		}
+		sort.Strings(svcKeys)
+		for _, key := range svcKeys {
 			svc := map[string]any{}
 			staticService(svc, in, key)
 			staticServicePublication(svc, summary)
@@ -67,7 +71,9 @@ func offlineRingPreview(ctx context.Context, paths store.Paths, endpoint, name s
 		}
 		out["services"] = services
 		if endpoint == "config/plan" {
-			maps.Copy(out, summary)
+			for k, v := range summary {
+				out[k] = v
+			}
 		}
 	case "services/plan", "services/status":
 		if _, ok := in.Services[name]; !ok {

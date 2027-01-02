@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -164,8 +164,8 @@ func ValidateOutageTargets(targets []string, allowLoopback, requireMinTwo bool) 
 // OutageTargetsDigest returns a canonical SHA-256 digest of the sorted outage
 // target list and loopback policy for outage epoch identity.
 func OutageTargetsDigest(targets []string, allowLoopback bool) string {
-	sorted := slices.Clone(targets)
-	slices.Sort(sorted)
+	sorted := cloneStrings(targets)
+	sort.Strings(sorted)
 	h := sha256.New()
 	if allowLoopback {
 		h.Write([]byte("loopback=1\n"))

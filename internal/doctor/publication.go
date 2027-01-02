@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -72,10 +71,17 @@ func (inv Inventory) projectPublication(ctx context.Context, manifest store.Runt
 	// Canonical provenance preserves the original node order within each
 	// subscription. Only use unambiguous, digest-backed lists for comparison.
 	for name, s := range subs {
-		if s.PayloadSHA256 != "" && !slices.ContainsFunc(s.AllNodes, func(node string) bool {
-			return owners[node] != name || route.ValidateNamespacedNode(node) != nil
-		}) {
-			publishedNodes[name] = s.AllNodes
+		if s.PayloadSHA256 != "" {
+			valid := true
+			for _, node := range s.AllNodes {
+				if owners[node] != name || route.ValidateNamespacedNode(node) != nil {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				publishedNodes[name] = s.AllNodes
+			}
 		}
 	}
 	// Read each subscription at most once even if many routes share its nodes.
@@ -86,7 +92,7 @@ func (inv Inventory) projectPublication(ctx context.Context, manifest store.Runt
 			continue
 		}
 		p, ok := routes[m.Name]
-		if !ok || p.Type != m.Type || p.EmptyRejected != m.EmptyRejected || !slices.Equal(p.EligibleCandidates, m.Candidates) {
+		if !ok || p.Type != m.Type || p.EmptyRejected != m.EmptyRejected || !equalStrings(p.EligibleCandidates, m.Candidates) {
 			continue
 		}
 		snap.Membership = Result("pass", "matched", "")

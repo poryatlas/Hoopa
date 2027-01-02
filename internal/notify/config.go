@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"unicode"
 
@@ -492,10 +491,10 @@ func MatchRules(cfg NotifyConfig, ev MatchEventInput) []MatchedRecipient {
 		if rule.MinSeverity == "" {
 			minimum = SeverityRank(SeverityWarning)
 		}
-		if minimum == 0 || severity < minimum || (len(rule.Events) > 0 && !slices.Contains(rule.Events, ev.EventType)) || !matchRuleScope(rule, ev) {
+		if minimum == 0 || severity < minimum || (len(rule.Events) > 0 && !containsString(rule.Events, ev.EventType)) || !matchRuleScope(rule, ev) {
 			continue
 		}
-		sendRecovery := ev.Transition == TransitionOpened && (len(rule.Events) == 0 || slices.Contains(rule.Events, "recovery"))
+		sendRecovery := ev.Transition == TransitionOpened && (len(rule.Events) == 0 || containsString(rule.Events, "recovery"))
 		for _, name := range rule.Channels {
 			ch, ok := channels[name]
 			if !ok {
@@ -520,7 +519,7 @@ func MatchRules(cfg NotifyConfig, ev MatchEventInput) []MatchedRecipient {
 func matchRuleScope(rule RuleConfig, ev MatchEventInput) bool {
 	switch ev.ScopeKind {
 	case "route":
-		return len(rule.Subscriptions) == 0 && len(rule.Gates) == 0 && (len(rule.Routes) == 0 || slices.Contains(rule.Routes, ev.ScopeName))
+		return len(rule.Subscriptions) == 0 && len(rule.Gates) == 0 && (len(rule.Routes) == 0 || containsString(rule.Routes, ev.ScopeName))
 	case "pool":
 		if len(rule.Subscriptions) > 0 || len(rule.Gates) > 0 {
 			return false
@@ -528,28 +527,37 @@ func matchRuleScope(rule RuleConfig, ev MatchEventInput) bool {
 		if len(rule.Routes) == 0 {
 			return true
 		}
-		return slices.ContainsFunc(ev.AffectedRoutes, func(route string) bool { return slices.Contains(rule.Routes, route) })
+		return anyRouteIn(ev.AffectedRoutes, rule.Routes)
 	case "subscription":
 		if len(rule.Gates) > 0 {
 			return false
 		}
-		if len(rule.Subscriptions) > 0 && !slices.Contains(rule.Subscriptions, ev.SubscriptionName) {
+		if len(rule.Subscriptions) > 0 && !containsString(rule.Subscriptions, ev.SubscriptionName) {
 			return false
 		}
 		if len(rule.Routes) == 0 {
 			return true
 		}
-		return slices.ContainsFunc(ev.AffectedRoutes, func(route string) bool { return slices.Contains(rule.Routes, route) })
+		return anyRouteIn(ev.AffectedRoutes, rule.Routes)
 	case "core", "ring", "ring_peer":
 		return len(rule.Routes) == 0 && len(rule.Subscriptions) == 0 && len(rule.Gates) == 0
 	case "gate":
 		if len(rule.Routes) > 0 || len(rule.Subscriptions) > 0 {
 			return false
 		}
-		return len(rule.Gates) == 0 || slices.Contains(rule.Gates, ev.ScopeName)
+		return len(rule.Gates) == 0 || containsString(rule.Gates, ev.ScopeName)
 	default:
 		return false
 	}
+}
+
+func anyRouteIn(affected, routes []string) bool {
+	for _, route := range affected {
+		if containsString(routes, route) {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateSecretFiles verifies a channel's references without retaining their contents.

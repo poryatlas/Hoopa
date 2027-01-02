@@ -5,10 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
-	"maps"
 	"net/netip"
 	"regexp"
-	"slices"
+	"sort"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/store"
@@ -143,7 +142,12 @@ func Parse(name string, data []byte) (Subscription, error) {
 	}
 	// Reserve the unambiguous names first and allocate collision suffixes in
 	// raw-name order so reordering the provider list preserves each label.
-	for _, raw := range slices.Sorted(maps.Keys(rawToSafe)) {
+	rawNames := make([]string, 0, len(rawToSafe))
+	for raw := range rawToSafe {
+		rawNames = append(rawNames, raw)
+	}
+	sort.Strings(rawNames)
+	for _, raw := range rawNames {
 		safe := rawToSafe[raw]
 		if usedNames[safe] > 1 || safe != raw {
 			digest := store.SHA256Hex([]byte(raw))[:8]
@@ -476,7 +480,7 @@ func copyProxyNode(raw *yaml.Node, headers bool, depth int, budget *expansionBud
 		keys = append(keys, spelling)
 		values[spelling] = value
 	}
-	slices.Sort(keys)
+	sort.Strings(keys)
 	for _, key := range keys {
 		node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, values[key])
 	}

@@ -1,10 +1,7 @@
 package health
 
 import (
-	"cmp"
 	"encoding/json"
-	"maps"
-	"slices"
 	"sort"
 	"time"
 
@@ -73,8 +70,19 @@ func CandidateDigestWithPools(routes []store.ProvenanceRoute, subs []store.Prove
 
 func sortedSet(values []string) []string {
 	result := append([]string{}, values...)
-	slices.Sort(result)
-	return slices.Compact(result)
+	sort.Strings(result)
+	if len(result) < 2 {
+		return result
+	}
+	k := 1
+	for i := 1; i < len(result); i++ {
+		if result[i] != result[i-1] {
+			result[k] = result[i]
+			k++
+		}
+	}
+	clear(result[k:])
+	return result[:k]
 }
 
 type OutageTrackState struct {
@@ -217,9 +225,18 @@ func ReconcileOutageInventoryWithPools(inventory OutageInventory, previousRoutes
 		}
 		state := previousSubscriptions[id]
 		reason := s.IneligibleReason
-		if reason == "" && !slices.ContainsFunc(s.AllNodes, func(node string) bool { return backedCandidates[node] }) {
-			// Supersession requires explicit lifecycle evidence from the inventory.
-			reason = "no_tested_candidates"
+		if reason == "" {
+			hasBacked := false
+			for _, node := range s.AllNodes {
+				if backedCandidates[node] {
+					hasBacked = true
+					break
+				}
+			}
+			if !hasBacked {
+				// Supersession requires explicit lifecycle evidence from the inventory.
+				reason = "no_tested_candidates"
+			}
 		}
 		out.Subscriptions[id] = out.reconcileScope(state, id, reason, s.CurrentCandidateDigest, SupersedeSubscriptionOutage)
 	}
@@ -274,7 +291,13 @@ func (out *RoundEvaluationOutput) reconcileScope(state OutageTrackState, scope, 
 		priorDigest := state.CandidateDigest
 		if state.State == "unknown" && state.Reason == "skipped_capacity" {
 			// A skipped round is tied to inventory, even before the first probe.
-			priorDigest = cmp.Or(state.CurrentCandidateDigest, state.CandidateDigest, currentDigest)
+			priorDigest = state.CurrentCandidateDigest
+			if priorDigest == "" {
+				priorDigest = state.CandidateDigest
+			}
+			if priorDigest == "" {
+				priorDigest = currentDigest
+			}
 		}
 		state.CurrentCandidateDigest = currentDigest
 		if candidateEvidenceChanged(priorDigest, currentDigest) {
@@ -300,7 +323,12 @@ func (out *RoundEvaluationOutput) reconcileScope(state OutageTrackState, scope, 
 }
 
 func (out *RoundEvaluationOutput) supersedeMissing(previous, current map[string]OutageTrackState, kind OutageTransitionKind, reason string) {
-	for _, scope := range slices.Sorted(maps.Keys(previous)) {
+	scopes := make([]string, 0, len(previous))
+	for scope := range previous {
+		scopes = append(scopes, scope)
+	}
+	sort.Strings(scopes)
+	for _, scope := range scopes {
 		if _, exists := current[scope]; !exists && previous[scope].Open {
 			out.Transitions = append(out.Transitions, OutageTransition{Kind: kind, ScopeName: scope, Reason: reason})
 		}
@@ -503,7 +531,15 @@ func explainingSubscriptions(nodes []string, owners map[string]string, states ma
 		}
 		ids[id] = struct{}{}
 	}
-	return slices.Sorted(maps.Keys(ids))
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	for id := range ids {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (out *RoundEvaluationOutput) markHealthy(state *OutageTrackState, scope string, kind OutageTransitionKind) {

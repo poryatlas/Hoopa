@@ -193,19 +193,138 @@ func TestChallengeSequenceFence(t *testing.T) {
 }
 
 func TestShortSuspend(t *testing.T) {
-	s, _ := fixture(t)
-	start, code := s.check()
-	if code != "" {
-		t.Fatal(code)
+	t.Run("249ms_within_deadline_trusted", func(t *testing.T) {
+		s, _ := fixture(t)
+		start, code := s.check()
+		if code != "" {
+			t.Fatal(code)
+		}
+		s.confirmed, s.live = true, after(start, lifetime)
+		s.publishAdmissionLocked(start)
+		// 249ms short pause does not fuse the tracker when no deadline is crossed.
+		s.sample = func() sample {
+			return sample{start.Add(time.Second), start.boot + time.Second + 249*time.Millisecond}
+		}
+		if _, code := s.check(); code != "" || s.ctx.Err() != nil {
+			t.Fatalf("249ms short pause fused tracker prematurely: code=%q err=%v", code, s.ctx.Err())
+		}
+	})
+
+	t.Run("249ms_crossing_50ms_deadline_expires", func(t *testing.T) {
+		s, _ := fixture(t)
+		start, code := s.check()
+		if code != "" {
+			t.Fatal(code)
+		}
+		s.confirmed, s.live = true, after(start, 50*time.Millisecond)
+		s.publishAdmissionLocked(start)
+		// Boot jumps 249ms across a 50ms remaining deadline even though mono/UTC did not cross.
+		paused := sample{start.Add(10 * time.Millisecond), start.boot + 249*time.Millisecond}
+		s.sample = func() sample { return paused }
+		if err := s.CheckAdmissionAt(paused.reading()); err != ErrDeadlineExpired {
+			t.Fatalf("lock-free CheckAdmissionAt missed boot deadline crossing: got %v", err)
+		}
+		if _, code := s.check(); code != "plugin_not_ready" && code != "request_expired" {
+			t.Fatalf("expected expiry or fenced after crossing deadline, got %q", code)
+		}
+		if s.ctx.Err() == nil {
+			t.Fatal("instance stayed open after boot deadline crossed")
+		}
+	})
+
+	t.Run("250ms_masked_suspend_isolates", func(t *testing.T) {
+		s, _ := fixture(t)
+		start, code := s.check()
+		if code != "" {
+			t.Fatal(code)
+		}
+		// A wall correction cancels the 250ms suspend: UTC and process mono read 1s,
+		// while the suspend-aware boot clock advances by 1.25s.
+		s.sample = func() sample { return sample{start.Add(time.Second), start.boot + time.Second + WakeThreshold} }
+		if _, code := s.check(); code != "clock_untrusted" || s.ctx.Err() == nil {
+			t.Fatalf("admitted after 250ms masked suspend: code=%q err=%v", code, s.ctx.Err())
+		}
+		s.sample = func() sample { return sample{start.Add(2 * time.Second), start.boot + 2*time.Second} }
+		if _, code := s.check(); code != "plugin_not_ready" {
+			t.Fatalf("clock recovery revived old instance: code=%q", code)
+		}
+	})
+}
+
+func TestClockPolicy250msBoundariesAndDeadlineCrossing(t *testing.T) {
+	cases := []struct {
+		name              string
+		wall, mono, boot  time.Duration
+		wantTrusted       bool
+		wantClass         ClockElapsedClass
+		wantSuspendedFlag bool
+	}{
+		{"gap_9ms", 1009 * time.Millisecond, 1000 * time.Millisecond, 1009 * time.Millisecond, true, ClockElapsedTrusted, false},
+		{"gap_10ms", 1010 * time.Millisecond, 1000 * time.Millisecond, 1010 * time.Millisecond, true, ClockElapsedTrusted, false},
+		{"gap_249ms", 1249 * time.Millisecond, 1000 * time.Millisecond, 1249 * time.Millisecond, true, ClockElapsedTrusted, false},
+		{"gap_250ms", 1250 * time.Millisecond, 1000 * time.Millisecond, 1250 * time.Millisecond, false, ClockElapsedSuspend, true},
+		{"gap_500ms", 1500 * time.Millisecond, 1000 * time.Millisecond, 1500 * time.Millisecond, false, ClockElapsedSuspend, true},
+		{"masked_250ms", 1000 * time.Millisecond, 1000 * time.Millisecond, 1250 * time.Millisecond, false, ClockElapsedSuspend, true},
+		{"boot_lag_9ms_trusted", 1000 * time.Millisecond, 1000 * time.Millisecond, 991 * time.Millisecond, true, ClockElapsedTrusted, false},
+		{"boot_lag_10ms_contradiction", 1000 * time.Millisecond, 1000 * time.Millisecond, 990 * time.Millisecond, false, ClockElapsedNegativeSleepGap, false},
+		{"utc_backward", -1 * time.Millisecond, 1000 * time.Millisecond, 1000 * time.Millisecond, false, ClockElapsedUTCBackward, false},
+		{"mono_backward", 1000 * time.Millisecond, -1 * time.Millisecond, 1000 * time.Millisecond, false, ClockElapsedMonoBackward, false},
+		{"boot_backward", 1000 * time.Millisecond, 1000 * time.Millisecond, -1 * time.Millisecond, false, ClockElapsedBootBackward, false},
+		{"skew_2000ms_limit", 1000 * time.Millisecond, 3000 * time.Millisecond, 3000 * time.Millisecond, true, ClockElapsedTrusted, false},
+		{"skew_2001ms_exceeded", 1000 * time.Millisecond, 3001 * time.Millisecond, 3001 * time.Millisecond, false, ClockElapsedUTCSkew, false},
+		{"skew_pos_2001ms_exceeded", 3001 * time.Millisecond, 1000 * time.Millisecond, 1000 * time.Millisecond, false, ClockElapsedUTCSkew, false},
 	}
-	// A wall correction exactly cancels the 10ms suspend. Both UTC and
-	// process monotonic read 1s, while the boot clock advances by 1.01s.
-	s.sample = func() sample { return sample{start.Add(time.Second), start.boot + time.Second + 10*time.Millisecond} }
-	if _, code := s.check(); code != "clock_untrusted" || s.ctx.Err() == nil {
-		t.Fatal("admitted after a masked suspend", code)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotClass := ClassifyClockElapsed(tc.wall, tc.mono, tc.boot)
+			gotTrusted := TrustedElapsed(tc.wall, tc.mono, tc.boot)
+			gotSusp := Suspended(tc.wall, tc.mono, tc.boot)
+			if gotClass != tc.wantClass || gotTrusted != tc.wantTrusted || gotSusp != tc.wantSuspendedFlag {
+				t.Fatalf("got (class=%s trusted=%v susp=%v), want (class=%s trusted=%v susp=%v)",
+					gotClass, gotTrusted, gotSusp, tc.wantClass, tc.wantTrusted, tc.wantSuspendedFlag)
+			}
+		})
 	}
-	s.sample = func() sample { return sample{start.Add(2 * time.Second), start.boot + 2*time.Second} }
-	if _, code := s.check(); code != "plugin_not_ready" {
-		t.Fatal("clock recovery revived the old instance", code)
-	}
+
+	t.Run("sub_250ms_pause_crosses_heartbeat_deadline", func(t *testing.T) {
+		s, _ := fixture(t)
+		start, code := s.check()
+		if code != "" {
+			t.Fatal(code)
+		}
+		s.confirmed, s.started = true, true
+		s.live = after(start, 50*time.Millisecond)
+		s.publishAdmissionLocked(start)
+
+		// 150ms boot jump (<250ms so clock is trusted), but crosses the 50ms heartbeat cutoff.
+		jumped := sample{start.Add(10 * time.Millisecond), start.boot + 150*time.Millisecond}
+		s.sample = func() sample { return jumped }
+		if _, code := s.check(); code != "request_expired" || s.ctx.Err() == nil {
+			t.Fatalf("heartbeat deadline did not expire on 150ms boot pause: code=%q err=%v", code, s.ctx.Err())
+		}
+	})
+
+	t.Run("sub_250ms_pause_crosses_policy_deadline", func(t *testing.T) {
+		s, _ := fixture(t)
+		start, code := s.check()
+		if code != "" {
+			t.Fatal(code)
+		}
+		s.confirmed, s.started = true, true
+		s.live = after(start, lifetime)
+		s.effective = Capabilities{Outbound: true}
+		policyCut := after(start, 50*time.Millisecond)
+		s.active = &grant{outer: policyCut, limits: [4]cutoff{policyCut, policyCut, policyCut, policyCut}}
+		s.publishAdmissionLocked(start)
+
+		// 150ms boot jump (<250ms so clock is trusted) crosses the 50ms policy cutoff
+		// even though heartbeat still has >12s remaining and mono/UTC only moved 10ms.
+		jumped := sample{start.Add(10 * time.Millisecond), start.boot + 150*time.Millisecond}
+		if err := s.CheckAdmissionAt(jumped.reading()); err != ErrWindowClosed {
+			t.Fatalf("CheckAdmissionAt did not enforce policy boot cutoff: got %v, want %v", err, ErrWindowClosed)
+		}
+		if s.ctx.Err() == nil || !s.AdmissionSnapshot().Fenced {
+			t.Fatal("CheckAdmissionAt failure did not fence server")
+		}
+	})
 }

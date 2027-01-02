@@ -15,7 +15,6 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -276,7 +275,14 @@ func (b *Bridge) authenticate(c net.Conn) bool {
 	if h == nil || h[0] != 5 {
 		return false
 	}
-	if !slices.Contains(readPart(c, int(h[1])), byte(2)) {
+	if func() bool {
+		for _, b := range readPart(c, int(h[1])) {
+			if b == 2 {
+				return false
+			}
+		}
+		return true
+	}() {
 		_, _ = c.Write([]byte{5, 255})
 		return false
 	}

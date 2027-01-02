@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"maps"
 	"reflect"
-	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -70,7 +68,7 @@ func (i *ingressState) setFeedbackLocked(name string, a store.RingApproval, reas
 
 func (i *ingressState) installServicesLocked(s store.RingServiceState) {
 	i.disk = s
-	snapshot := maps.Clone(s.Approvals)
+	snapshot := cloneApprovals(s.Approvals)
 	i.approvals.Store(&snapshot)
 	i.pendingJournal.Store(s.Pending != "")
 	for name, version := range i.feedback {
@@ -158,11 +156,21 @@ func (m *Manager) initIngress() {
 	i.pendingStop = new(serviceStop)
 	stop := store.RingStop{Active: true, RecordedAt: s.StoppedAt, Reason: s.Pending}
 	switch s.Pending {
-	case "manual", "logout":
+	case "manual":
+		if m.state.ManualStop.Active && m.state.ManualStop.Reason == "pre_sleep" {
+			stop.Reason = "pre_sleep"
+			if m.state.ManualStop.RecordedAt.After(stop.RecordedAt) {
+				stop.RecordedAt = m.state.ManualStop.RecordedAt
+			}
+			stop.NextStart = m.state.ManualStop.NextStart
+		}
+		err = m.disk.SetManualStop(stop)
+	case "logout":
 		err = m.disk.SetManualStop(stop)
 	case "lockdown":
 		err = m.disk.SetLockdown("lockdown", s.StoppedAt)
 	case "inbound":
+		stop = limitStop(m.state.PerCapabilityStops.Inbound, store.RingTimeLimit{Deadline: stop.RecordedAt}, stop.Reason)
 		err = m.disk.SetCapabilityStop("inbound", stop)
 	}
 	if err != nil || m.refreshLocked() != nil || m.completeStopLocked(stopProof{Owner: i.pendingStop, Durable: true}) != nil {
@@ -252,7 +260,7 @@ func (m *Manager) beginStopTakeoverLocked(reason string, match func(string, stor
 func (m *Manager) stoppedServicesLocked(reason string, match func(string, store.RingApproval) bool, disable bool, at time.Time) store.RingServiceState {
 	i := &m.ingress
 	s := i.disk
-	s.Approvals = maps.Clone(s.Approvals)
+	s.Approvals = cloneApprovals(s.Approvals)
 	changed := false
 	for name, a := range s.Approvals {
 		if a.ID == "" || !match(name, a) {
@@ -326,9 +334,12 @@ func hasTargetLease(leases []wire.Lease, remove map[string]bool, all bool) bool 
 	if all {
 		return len(leases) > 0
 	}
-	return slices.ContainsFunc(leases, func(l wire.Lease) bool {
-		return l.Kind == "service" && remove[l.GateName]
-	})
+	for _, l := range leases {
+		if l.Kind == "service" && remove[l.GateName] {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) ingressStopNeeded(c *child, name string, all bool) bool {
@@ -434,7 +445,7 @@ func (m *Manager) withdrawIngress(ctx context.Context, match func(string, store.
 	var committedLeases []wire.Lease
 	m.mu.Lock()
 	if all {
-		committedLeases = slices.Clone(m.state.Inbound.ActiveLeases)
+		committedLeases = cloneLeases(m.state.Inbound.ActiveLeases)
 	}
 	admission, stopAdmission := context.WithDeadline(context.WithoutCancel(ctx), end)
 	for {
@@ -481,8 +492,17 @@ func (m *Manager) withdrawIngress(ctx context.Context, match func(string, store.
 		}
 	}
 	targetLease := func(leases []wire.Lease) bool {
-		return hasTargetLease(leases, remove, all) ||
-			only != nil && slices.ContainsFunc(leases, func(l wire.Lease) bool { return l.LeaseID == only.leaseID })
+		if hasTargetLease(leases, remove, all) {
+			return true
+		}
+		if only != nil {
+			for _, l := range leases {
+				if l.LeaseID == only.leaseID {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	var works []*ingressWork
 	for name, id := range i.active {
@@ -491,8 +511,17 @@ func (m *Manager) withdrawIngress(ctx context.Context, match func(string, store.
 			works = append(works, w)
 		}
 	}
-	if only != nil && !slices.Contains(works, only) {
-		works = append(works, only)
+	if only != nil {
+		foundOnly := false
+		for _, w := range works {
+			if w == only {
+				foundOnly = true
+				break
+			}
+		}
+		if !foundOnly {
+			works = append(works, only)
+		}
 	}
 	if len(remove) == 0 && !all && only == nil {
 		watch.confirm()
@@ -720,10 +749,10 @@ func (m *Manager) ReconcileServiceConfig(ctx context.Context, c store.RingConfig
 	}
 	m.mu.Lock()
 	observation := m.ingressObservationLocked(digest, commit)
-	prior := maps.Clone(m.ingress.disk.Approvals)
+	prior := cloneApprovals(m.ingress.disk.Approvals)
 	m.mu.Unlock()
 	return m.stopServices(context.WithValue(ctx, ingressObservationKey{}, observation), func(name string, a store.RingApproval) bool {
-		return versionOf(a) == versionOf(prior[name]) && store.RingServiceDigest(cfg, name) != a.PolicyDigest
+		return versionOf(a) == versionOf(prior[name]) && !store.RingServiceApprovalMatches(a, cfg, name)
 	}, true, false)
 }
 
@@ -733,7 +762,7 @@ func (r *GateRegistry) withdraw(ctx context.Context, remove map[string]bool, mis
 	defer r.finish(&warnings)
 	r.catchUpLocked()
 	intent := make(map[string]uint64)
-	next := maps.Clone(r.live)
+	next := cloneGateEntries(r.live)
 	for id, e := range next {
 		if e.Kind == "service" && remove[e.GateName] {
 			intent[id] = 0
@@ -776,13 +805,16 @@ func (m *Manager) ServiceList(ctx context.Context, name string) ([]ServiceStatus
 	i := &m.ingress
 	list := []ServiceStatus{}
 	approvals := make(map[string]approvalVersion)
-	keys := slices.Collect(maps.Keys(cfg.Inbound.Services))
+	keys := make([]string, 0, len(cfg.Inbound.Services))
+	for key := range cfg.Inbound.Services {
+		keys = append(keys, key)
+	}
 	for key, a := range i.disk.Approvals {
 		if _, declared := cfg.Inbound.Services[key]; !declared && a.ID != "" {
 			keys = append(keys, key)
 		}
 	}
-	slices.Sort(keys)
+	sort.Strings(keys)
 	for _, key := range keys {
 		if name != "" && name != key {
 			continue
@@ -797,6 +829,8 @@ func (m *Manager) ServiceList(ctx context.Context, name string) ([]ServiceStatus
 		if !declared {
 			s.Resume = a.Resume
 		}
+		commitMatches := commit.Services[key] != "" &&
+			(commit.Services[key] == store.RingServiceDigest(cfg, key) || commit.Services[key] == store.RingServiceDigestV1(cfg, key))
 		switch {
 		case !committed:
 			s.Reason = "config_uncommitted"
@@ -804,7 +838,7 @@ func (m *Manager) ServiceList(ctx context.Context, name string) ([]ServiceStatus
 			s.Reason = "declaration_missing"
 		case i.fault || i.revoking || i.disk.Pending != "":
 			s.Reason = "persistence_unconfirmed"
-		case !s.Approved || a.PolicyDigest != commit.Services[key] || a.PolicyDigest != store.RingServiceDigest(cfg, key):
+		case !s.Approved || !commitMatches || !store.RingServiceApprovalMatches(a, cfg, key):
 			s.Reason = "approval_required"
 		case a.Paused:
 			s.Reason = "service_paused"
@@ -825,7 +859,7 @@ func (m *Manager) ServiceList(ctx context.Context, name string) ([]ServiceStatus
 				LeaseID: l.LeaseID, LeaseRevision: l.LeaseRevision, State: "unknown"}
 			if s.Committed && !i.fault && !i.revoking && i.disk.Pending == "" && i.core.permitsIngress() &&
 				state.Phase == "ready" && state.Effective.Inbound &&
-				a.PolicyDigest == commit.Services[key] && a.PolicyDigest == store.RingServiceDigest(cfg, key) &&
+				commitMatches && store.RingServiceApprovalMatches(a, cfg, key) &&
 				m.serviceApprovalValidLocked(l) && l.Protocol == d.Protocol && l.ListenPort == d.Port && l.Target == d.Target {
 				s.Listener, s.GrantSeq, s.Reason = "ready", l.GrantSeq, ""
 				s.Deadline = time.UnixMilli(int64(l.NotAfterUnixMS)).UTC()

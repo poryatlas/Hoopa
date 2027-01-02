@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -65,7 +64,7 @@ func (p PublicationProvenance) Canonical() (PublicationProvenance, []byte, strin
 			Name:           s.Name,
 			RegistrationID: s.RegistrationID,
 			PayloadSHA256:  s.PayloadSHA256,
-			AllNodes:       slices.Clone(nonNilSlice(s.AllNodes)),
+			AllNodes:       cloneStrings(nonNilSlice(s.AllNodes)),
 		}
 	}
 	sort.Slice(norm.Subscriptions, func(i, j int) bool {
@@ -80,7 +79,7 @@ func (p PublicationProvenance) Canonical() (PublicationProvenance, []byte, strin
 			Name:               r.Name,
 			Type:               r.Type,
 			EmptyRejected:      r.EmptyRejected,
-			EligibleCandidates: slices.Clone(nonNilSlice(r.EligibleCandidates)),
+			EligibleCandidates: cloneStrings(nonNilSlice(r.EligibleCandidates)),
 		}
 	}
 	sort.Slice(norm.Routes, func(i, j int) bool { return norm.Routes[i].Name < norm.Routes[j].Name })
@@ -91,7 +90,7 @@ func (p PublicationProvenance) Canonical() (PublicationProvenance, []byte, strin
 				Name:               pool.Name,
 				Kind:               pool.Kind,
 				EmptyRejected:      pool.EmptyRejected,
-				EligibleCandidates: slices.Clone(nonNilSlice(pool.EligibleCandidates)),
+				EligibleCandidates: cloneStrings(nonNilSlice(pool.EligibleCandidates)),
 			}
 		}
 		sort.Slice(norm.Pools, func(i, j int) bool { return norm.Pools[i].Name < norm.Pools[j].Name })
@@ -317,7 +316,7 @@ func ListPendingEvents(state *Root, prefix string) ([]string, error) {
 			out = append(out, name)
 		}
 	}
-	slices.Sort(out)
+	sort.Strings(out)
 	return out, nil
 }
 

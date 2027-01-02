@@ -72,6 +72,8 @@ Every row below also takes the common `request_id`. Include `expected_auth_gener
 
 Automatically prepared requests use configured capabilities, or outbound-only when none are enabled, and are bounded by `min(2h, schedule.max_session)`. The enrollment deadline remains `min(5m, remaining request duration)` from the initial request. Polling, browser sign-in and candidate confirmation leave that deadline in force. Effective business capabilities remain closed until successful policy commit. `POST /down` stops enrollment.
 
+> **Superseded / Revised by Feature 008**: See [Feature 008 Spec](../../008-ring-session-ergonomics/spec.md). `POST /login` is AuthN-only (persists `template_armed=false` with zero capabilities). Explicit non-zero capability grants on `POST /up`, `PUT /mode`, `PUT /capabilities`, and `POST /relay/on` require `for` (missing `for` returns HTTP 400 `invalid_request`, removing the implicit `2h` fallback), while bare `POST /up` activates only a non-zero committed template (freezing commit digests, window bounds, and approved services when unbound across `needs_login`).
+
 An explicit `confirm_tailnet` may still be supplied before browser sign-in. A configured or bound StableID also supplies the expected identity. Key authentication requires an expected StableID. An auth URL may appear only in the response that initiates the authenticated interactive operation, with no-store. A key is bounded to 16 KiB, confined to transient memory, transferred once and excluded from retry or audit payloads. Status and watch exclude the URL and candidate network identifiers. URLs and keys stay out of persisted state and logs.
 
 `Gate` is `{name,lease_id,lease_revision,state:"open" or "closed" or "expired",target,port:uint16,opened_at,requested_expires_at,expires_at,remaining_sec,shortened_by:string or null,source_summary:SourceLayerSummary[],active_connections,counts:GateCounts,observation:Evidence}`. `SourceLayerSummary` is `{layer:"global" or "preset" or "invocation",state:"omitted" or "empty_deny_all" or "restricted",peers:uint64,tags:uint64}` and ordered global/preset/invocation. `GateCounts` is `{accepted,allowed,rejected_by_code:map[string]uint64,target_failures,app_rx_bytes,app_tx_bytes}` with numeric counters. Keep identifiers disjoint between reopened leases. Neither close nor expiry can be reversed by a stale extend.
@@ -168,6 +170,8 @@ Use the stable `error.code`, safe `message`, `exit_code` and operation-specific 
 | 503 | `daemon_stopping`, `daemon_offline` (offline normally originates at the client) | 4 |
 | 503 | `netstack_unavailable`, `peer_view_stale`, `relay_unavailable`, `relay_suspend_guard_unavailable` | 6 |
 | 504 | `operation_timeout`, `request_timeout` | 1 |
+
+> **Superseded / Revised by Feature 008**: See [Feature 008 Spec](../../008-ring-session-ergonomics/spec.md). Feature 008 adds `outside_window` (HTTP 403, exit 6) and `template_empty` (HTTP 409, exit 6) for bare `POST /up` template activation, and extends `Status` with additive transparency fields (`template_armed`, `stop_protection`, `stop_trigger_reason`, `authorization_kind`, `session_deadline`, `hard_end`, `wire_end`, `rotate_at`, `auto_renew`, `ticket_rotation`, `limited_by`, `capability_details`, `clock_diagnostics`).
 
 A diagnostic run that completes with a conclusive failed check returns HTTP 422 and `diagnostic_failed` with exit 1 and safe evidence. Existing verified apply rollback and recovery failure codes remain on the existing apply surface.
 

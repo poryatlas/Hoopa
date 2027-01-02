@@ -193,9 +193,9 @@ func TestRingLifecycleCommands(t *testing.T) {
 		args, path string
 		grant      bool
 	}{
-		{"mode stopped", "mode", false}, {"mode outbound-only --for 1m", "mode", true}, {"mode inbound-only", "mode", true},
-		{"mode relay-only", "mode", true}, {"mode bidirectional", "mode", true},
-		{"outbound enable", "capabilities", true}, {"inbound enable --for 1m", "capabilities", true}, {"relay enable", "capabilities", true},
+		{"mode stopped", "mode", false}, {"mode outbound-only --for 1m", "mode", true}, {"mode inbound-only --for 1m", "mode", true},
+		{"mode relay-only --for 1m", "mode", true}, {"mode bidirectional --for 1m", "mode", true},
+		{"outbound enable --for 1m", "capabilities", true}, {"inbound enable --for 1m", "capabilities", true}, {"relay enable --for 1m", "capabilities", true},
 		{"outbound disable", "capabilities", false}, {"inbound disable", "capabilities", false}, {"relay disable", "capabilities", false},
 		{"relay on --for 1m", "relay/on", true}, {"relay off", "relay/off", false}, {"lockdown", "lockdown", false}, {"unlock", "unlock", true},
 	} {
@@ -446,5 +446,312 @@ func TestRingGateAndRelayCLICommands(t *testing.T) {
 	// Help works cleanly for all new subcommands!
 	for _, op := range []string{"open", "list", "extend", "close", "audit", "relay"} {
 		runRingCLI(t, home, "", 0, "ring", op, "--help")
+	}
+}
+
+func TestRingCLIExplicitOverridesRequireFor(t *testing.T) {
+	home := t.TempDir()
+	paths, err := store.ResolvePaths(home)
+	opsMust(t, err)
+
+	var daemonCalls atomic.Int64
+	type recordedCall struct {
+		method, path string
+		body         map[string]any
+	}
+	var lastCall atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		sub := strings.TrimPrefix(r.URL.Path, "/v2/ring/")
+		if sub == "status" {
+			io.WriteString(w, `{"schema_version":"v2","ok":true,"data":{"auth_generation":42}}`)
+			return
+		}
+		daemonCalls.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode %s %s: %v", r.Method, sub, err)
+		}
+		lastCall.Store(recordedCall{method: r.Method, path: sub, body: body})
+		io.WriteString(w, `{"schema_version":"v2","ok":true,"data":{}}`)
+	}))
+	defer srv.Close()
+	writeTestDiscovery(t, paths, liveTestDiscovery(t, paths, srv.Listener.Addr().String()))
+
+	// Non-zero explicit overrides without --for MUST fail with exit 2 and explain both explicit paths,
+	// without contacting the daemon.
+	for _, args := range []string{
+		"up --mode outbound-only",
+		"up --mode inbound-only",
+		"up --mode relay-only",
+		"up --mode bidirectional",
+		"up --outbound=true --inbound=false --relay=false",
+		"mode outbound-only",
+		"mode bidirectional",
+		"outbound enable",
+		"inbound enable",
+		"relay enable",
+		"relay on",
+	} {
+		// JSON mode check
+		var out, stderr bytes.Buffer
+		app := App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &stderr}
+		exit := app.Run(append([]string{"--home", home, "--json", "ring"}, strings.Fields(args)...))
+		if exit != ExitUsage || stderr.Len() != 0 {
+			t.Fatalf("%q (--json): exit=%d stderr=%q stdout=%q", args, exit, stderr.String(), out.String())
+		}
+		var env struct {
+			OK    bool             `json:"ok"`
+			Error *store.ErrorInfo `json:"error"`
+		}
+		opsMust(t, json.Unmarshal(out.Bytes(), &env))
+		if env.OK || env.Error == nil || env.Error.Code != "invalid_request" || env.Error.ExitCode != ExitUsage {
+			t.Fatalf("%q (--json): unexpected error envelope %s", args, out.String())
+		}
+		if !strings.Contains(env.Error.Message, "--for") || !strings.Contains(env.Error.Message, "hoopa ring up") {
+			t.Fatalf("%q (--json): message missing two-path guidance: %q", args, env.Error.Message)
+		}
+
+		// Human mode check
+		out.Reset()
+		stderr.Reset()
+		exit = app.Run(append([]string{"--home", home, "ring"}, strings.Fields(args)...))
+		if exit != ExitUsage || !strings.Contains(stderr.String(), "--for") || !strings.Contains(stderr.String(), "hoopa ring up") {
+			t.Fatalf("%q (human): exit=%d stderr=%q stdout=%q", args, exit, stderr.String(), out.String())
+		}
+	}
+	if daemonCalls.Load() != 0 {
+		t.Fatalf("missing --for usage errors contacted daemon %d times", daemonCalls.Load())
+	}
+
+	// Stop/disable commands and bare/bounded template up MUST succeed without --for (or with --for for template up).
+	for _, tc := range []struct {
+		args    string
+		wantFor any
+	}{
+		{"down", nil},
+		{"up --mode stopped", nil},
+		{"up --outbound=false --inbound=false --relay=false", nil},
+		{"mode stopped", nil},
+		{"outbound disable", nil},
+		{"inbound disable", nil},
+		{"relay disable", nil},
+		{"relay off", nil},
+		{"up", nil},
+		{"up --for 1h", "1h"},
+	} {
+		runRingCLI(t, home, "", 0, append([]string{"ring"}, strings.Fields(tc.args)...)...)
+		call := lastCall.Load().(recordedCall)
+		if call.body["for"] != tc.wantFor {
+			t.Fatalf("%q: body[for]=%v, want %v", tc.args, call.body["for"], tc.wantFor)
+		}
+	}
+}
+
+func TestRingCLIStatusTransparencyAndClockDiagnostics(t *testing.T) {
+	home := t.TempDir()
+	paths, err := store.ResolvePaths(home)
+	opsMust(t, err)
+
+	var payload atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, payload.Load().(string))
+	}))
+	defer srv.Close()
+	writeTestDiscovery(t, paths, liveTestDiscovery(t, paths, srv.Listener.Addr().String()))
+
+	// 1. session_expired distinguished from manual_stop, with template_armed=false.
+	payload.Store(`{"schema_version":"v2","ok":true,"data":{
+		"phase":"stopped","mode":"stopped","auth_generation":5,"lockdown":false,
+		"desired":{"outbound":true,"inbound":false,"relay":false},
+		"effective":{"outbound":false,"inbound":false,"relay":false},
+		"stop_reason":"session_expired",
+		"stop_protection":"manual_stop",
+		"stop_trigger_reason":"session_expired",
+		"template_armed":false,
+		"authorization_kind":"none",
+		"clock_diagnostics":{"recovery_state":"healthy","kernel_wake_known":true,"kernel_wake_counter":1},
+		"plugin":{"state":"stopped","observation":{"source":"local","freshness":"fresh","confidence":"high","coverage":"partial"}},
+		"bridge":{"state":"rejecting","verified":true},
+		"control_observation":{"source":"local","freshness":"unknown","confidence":"unknown","coverage":"unknown"},
+		"degradation_warnings":[],"degradation_warnings_truncated":false,
+		"gate_count":0,"active_gates":[],"active_gates_truncated":false,
+		"relay":{"configured":false,"effective":false},
+		"legacy_exposure":{"ready":true,"scope_count":0,"blocker_count":0,"scopes":[],"blockers":[],"truncated":false},
+		"observation":{"source":"local","freshness":"fresh","confidence":"high","coverage":"partial"}
+	}}`)
+
+	exit, stdout, stderr := runCLIWithOutput(t, home, "ring", "status")
+	if exit != 0 || stderr != "" {
+		t.Fatalf("human status (session_expired) exit=%d stderr=%q", exit, stderr)
+	}
+	for _, want := range []string{
+		"Template armed: false",
+		"Stop: reason=session_expired  protection=manual_stop  trigger=session_expired",
+		"Authorization: kind=none",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("human status (session_expired) missing %q:\n%s", want, stdout)
+		}
+	}
+	if strings.Contains(stdout, "Clock diagnostics:") {
+		t.Fatalf("healthy status should omit clock diagnostics line:\n%s", stdout)
+	}
+
+	raw := runRingCLI(t, home, "", 0, "ring", "status")
+	var decoded map[string]any
+	opsMust(t, json.Unmarshal(raw, &decoded))
+	if decoded["stop_reason"] != "session_expired" || decoded["stop_protection"] != "manual_stop" ||
+		decoded["stop_trigger_reason"] != "session_expired" || decoded["template_armed"] != false {
+		t.Fatalf("JSON status (session_expired) mismatch: %s", raw)
+	}
+
+	// 2. Active continuous template + manual capability details.
+	payload.Store(`{"schema_version":"v2","ok":true,"data":{
+		"phase":"ready","mode":"bidirectional","auth_generation":9,"lockdown":false,
+		"desired":{"outbound":true,"inbound":true,"relay":false},
+		"effective":{"outbound":true,"inbound":true,"relay":false},
+		"template_armed":true,
+		"authorization_kind":"template_continuous",
+		"wire_end":"2030-01-01T12:00:00Z",
+		"rotate_at":"2030-01-01T11:45:00Z",
+		"auto_renew":true,
+		"ticket_rotation":true,
+		"limited_by":["wire_slice"],
+		"capability_details":{
+			"outbound":{"authorization_kind":"template_continuous","wire_end":"2030-01-01T12:00:00Z","rotate_at":"2030-01-01T11:45:00Z","auto_renew":true,"ticket_rotation":true,"limited_by":["wire_slice"]},
+			"inbound":{"authorization_kind":"manual_capability","hard_end":"2030-01-01T00:30:00Z","wire_end":"2030-01-01T00:30:00Z","auto_renew":false,"ticket_rotation":false,"limited_by":["requested_duration"]}
+		},
+		"plugin":{"state":"running","identity_match":true,"observation":{"source":"local","freshness":"fresh","confidence":"high","coverage":"partial"}},
+		"bridge":{"state":"ready","verified":true},
+		"control_observation":{"source":"local","freshness":"unknown","confidence":"unknown","coverage":"unknown"},
+		"degradation_warnings":[],"degradation_warnings_truncated":false,
+		"gate_count":0,"active_gates":[],"active_gates_truncated":false,
+		"relay":{"configured":false,"effective":false},
+		"legacy_exposure":{"ready":true,"scope_count":0,"blocker_count":0,"scopes":[],"blockers":[],"truncated":false},
+		"observation":{"source":"local","freshness":"fresh","confidence":"high","coverage":"partial"}
+	}}`)
+
+	exit, stdout, stderr = runCLIWithOutput(t, home, "ring", "status")
+	if exit != 0 || stderr != "" {
+		t.Fatalf("human status (active) exit=%d stderr=%q", exit, stderr)
+	}
+	for _, want := range []string{
+		"Template armed: true",
+		"Authorization: kind=template_continuous hard_end=unbounded wire_end=2030-01-01T12:00:00Z rotate_at=2030-01-01T11:45:00Z auto_renew=true ticket_rotation=true limited_by=wire_slice",
+		"Capability details:",
+		"- outbound: kind=template_continuous hard_end=unbounded wire_end=2030-01-01T12:00:00Z auto_renew=true ticket_rotation=true rotate_at=2030-01-01T11:45:00Z limited_by=wire_slice",
+		"- inbound: kind=manual_capability hard_end=2030-01-01T00:30:00Z wire_end=2030-01-01T00:30:00Z auto_renew=false ticket_rotation=false limited_by=requested_duration",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("human status (active) missing %q:\n%s", want, stdout)
+		}
+	}
+
+	// 3. Clock fault diagnostics rendered with fault_kind, recovery_state, recovery_blocker, deltas.
+	payload.Store(`{"schema_version":"v2","ok":true,"data":{
+		"phase":"blocked","mode":"stopped","auth_generation":10,"lockdown":false,
+		"desired":{"outbound":false,"inbound":false,"relay":false},
+		"effective":{"outbound":false,"inbound":false,"relay":false},
+		"stop_reason":"clock_untrusted",
+		"stop_trigger_reason":"clock_untrusted",
+		"template_armed":true,
+		"authorization_kind":"none",
+		"clock_diagnostics":{
+			"boot_minus_mono_ms":1200,
+			"utc_minus_boot_ms":-5000,
+			"utc_delta_ms":-5000,
+			"kernel_wake_counter":3,
+			"kernel_wake_known":true,
+			"clock_fault_kind":"utc_backward",
+			"recovery_state":"terminal_restart_required",
+			"recovery_blocker":"tracker_terminal"
+		},
+		"plugin":{"state":"unverified","observation":{"source":"local","freshness":"fresh","confidence":"high","coverage":"partial"}},
+		"bridge":{"state":"rejecting","verified":true},
+		"control_observation":{"source":"local","freshness":"unknown","confidence":"unknown","coverage":"unknown"},
+		"degradation_warnings":[],"degradation_warnings_truncated":false,
+		"gate_count":0,"active_gates":[],"active_gates_truncated":false,
+		"relay":{"configured":false,"effective":false},
+		"legacy_exposure":{"ready":true,"scope_count":0,"blocker_count":0,"scopes":[],"blockers":[],"truncated":false},
+		"observation":{"source":"local","freshness":"fresh","confidence":"high","coverage":"partial"}
+	}}`)
+
+	exit, stdout, stderr = runCLIWithOutput(t, home, "ring", "status")
+	if exit != 0 || stderr != "" {
+		t.Fatalf("human status (clock fault) exit=%d stderr=%q", exit, stderr)
+	}
+	for _, want := range []string{
+		"Clock diagnostics: fault_kind=utc_backward recovery_state=terminal_restart_required recovery_blocker=tracker_terminal",
+		"boot_minus_mono_ms=1200",
+		"utc_minus_boot_ms=-5000",
+		"utc_delta_ms=-5000",
+		"kernel_wake_counter=3",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("human status (clock fault) missing %q:\n%s", want, stdout)
+		}
+	}
+
+	// 4. --require-ready propagates template_empty and outside_window with exit 6.
+	for _, reason := range []string{"template_empty", "outside_window"} {
+		payload.Store(`{"schema_version":"v2","ok":true,"data":{
+			"phase":"stopped","mode":"stopped","auth_generation":10,"lockdown":false,
+			"desired":{"outbound":false,"inbound":false,"relay":false},
+			"effective":{"outbound":false,"inbound":false,"relay":false},
+			"stop_reason":"` + reason + `",
+			"stop_trigger_reason":"` + reason + `"
+		}}`)
+		var out, errBuf bytes.Buffer
+		app := App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}
+		exit := app.Run([]string{"--home", home, "--json", "ring", "status", "--require-ready"})
+		if exit != ExitRouteUnavailable || !strings.Contains(out.String(), `"`+reason+`"`) {
+			t.Fatalf("require-ready %s: exit=%d stdout=%s stderr=%s", reason, exit, out.String(), errBuf.String())
+		}
+	}
+}
+
+func TestRingCLI72hForVs12hGateTTL(t *testing.T) {
+	home := t.TempDir()
+	paths, err := store.ResolvePaths(home)
+	opsMust(t, err)
+
+	var daemonCalls atomic.Int64
+	var lastFor atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		sub := strings.TrimPrefix(r.URL.Path, "/v2/ring/")
+		if sub == "status" {
+			io.WriteString(w, `{"schema_version":"v2","ok":true,"data":{"auth_generation":42}}`)
+			return
+		}
+		daemonCalls.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode %s %s: %v", r.Method, sub, err)
+		}
+		lastFor.Store(body["for"])
+		io.WriteString(w, `{"schema_version":"v2","ok":true,"data":{}}`)
+	}))
+	defer srv.Close()
+	writeTestDiscovery(t, paths, liveTestDiscovery(t, paths, srv.Listener.Addr().String()))
+
+	// 1. CLI accepts ring up --mode outbound-only --for 72h.
+	runRingCLI(t, home, "", 0, "ring", "up", "--mode", "outbound-only", "--for", "72h")
+	if daemonCalls.Load() != 1 || lastFor.Load() != "72h" {
+		t.Fatalf("72h up call mismatch: calls=%d for=%v", daemonCalls.Load(), lastFor.Load())
+	}
+
+	// 2. CLI rejects --for 73h (exit 2) without contacting daemon.
+	runRingCLI(t, home, "", ExitUsage, "ring", "up", "--mode", "outbound-only", "--for", "73h")
+	if daemonCalls.Load() != 1 {
+		t.Fatalf("73h up should not contact daemon: calls=%d", daemonCalls.Load())
+	}
+
+	// 3. CLI still rejects temporary Gate open --ttl 13h (exit 2) without contacting daemon.
+	runRingCLI(t, home, "", ExitUsage, "ring", "open", "g1", "--protocol", "tcp", "--port", "8443", "--target", "127.0.0.1:3000", "--allow-peer", "n-admin", "--ttl", "13h")
+	if daemonCalls.Load() != 1 {
+		t.Fatalf("13h gate open should not contact daemon: calls=%d", daemonCalls.Load())
 	}
 }

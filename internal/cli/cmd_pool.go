@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,7 +70,13 @@ func poolCommand(inv Invocation, args []string) error {
 	}
 
 	name := args[0]
-	index := slices.IndexFunc(poolsFile.Pools, func(p route.Pool) bool { return p.Name == name })
+	index := -1
+	for i, p := range poolsFile.Pools {
+		if p.Name == name {
+			index = i
+			break
+		}
+	}
 	if op != "add" && index < 0 {
 		return store.ControlError("not_found", fmt.Sprintf("pool %q not found", name), map[string]any{"pool": name})
 	}
@@ -83,7 +88,9 @@ func poolCommand(inv Invocation, args []string) error {
 		if err := checkPoolRemovalRefs(lock, poolsFile.Pools, routesFile.Routes, name); err != nil {
 			return err
 		}
-		poolsFile.Pools = slices.Delete(poolsFile.Pools, index, index+1)
+		copy(poolsFile.Pools[index:], poolsFile.Pools[index+1:])
+		clear(poolsFile.Pools[len(poolsFile.Pools)-1:])
+		poolsFile.Pools = poolsFile.Pools[:len(poolsFile.Pools)-1]
 		if err := savePools(lock.Root(), poolsFile); err != nil {
 			return err
 		}
@@ -102,7 +109,7 @@ func poolCommand(inv Invocation, args []string) error {
 
 func checkPoolRemovalRefs(lock *store.ConfigLock, pools []route.Pool, routes []route.Route, name string) error {
 	for _, p := range pools {
-		if p.Name != name && slices.Contains(p.Pools, name) {
+		if p.Name != name && containsString(p.Pools, name) {
 			return fmt.Errorf("%w: pool %q is referenced by composite pool %q", store.ErrValidation, name, p.Name)
 		}
 	}
@@ -190,7 +197,7 @@ func checkPoolNameReservation(name string, txs route.InFlightTxReader, state rou
 	if err != nil {
 		return err
 	}
-	if tx != nil && slices.Contains(tx.CandidateRouteNames, name) {
+	if tx != nil && containsString(tx.CandidateRouteNames, name) {
 		return fmt.Errorf("%w: pool name %q is reserved by an in-flight managed route", store.ErrValidation, name)
 	}
 	published, err := state.ReadRuntimeState()
@@ -359,7 +366,11 @@ func savePools(config *store.Root, file route.PoolsFile) error {
 }
 
 func listPools(inv Invocation, pools []route.Pool) error {
-	sorted := slices.Clone(pools)
+	var sorted []route.Pool
+	if pools != nil {
+		sorted = make([]route.Pool, len(pools))
+		copy(sorted, pools)
+	}
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 	if inv.JSON {
 		return WriteSuccess(inv.Stdout, map[string]any{"pools": sorted})

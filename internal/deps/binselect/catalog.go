@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,7 +60,13 @@ func Catalog(arch string) []Release {
 	var out []Release
 	for _, r := range catalog {
 		if r.Arch == arch {
-			r.Files = maps.Clone(r.Files)
+			if r.Files != nil {
+				files := make(map[string]string, len(r.Files))
+				for k, v := range r.Files {
+					files[k] = v
+				}
+				r.Files = files
+			}
 			out = append(out, r)
 		}
 	}
@@ -74,7 +79,13 @@ func Find(tool, version string) (Release, bool) {
 	}
 	for _, r := range catalog {
 		if r.Tool == tool && r.Arch == runtime.GOARCH && (version == "" || version == r.Version) {
-			r.Files = maps.Clone(r.Files)
+			if r.Files != nil {
+				files := make(map[string]string, len(r.Files))
+				for k, v := range r.Files {
+					files[k] = v
+				}
+				r.Files = files
+			}
 			return r, true
 		}
 	}

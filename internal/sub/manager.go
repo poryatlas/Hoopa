@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -296,7 +296,7 @@ func sourceNames(config *store.Root) ([]string, error) {
 			names = append(names, name)
 		}
 	}
-	slices.Sort(names)
+	sort.Strings(names)
 	return names, nil
 }
 
@@ -530,7 +530,7 @@ func (m Manager) Remove(name string) error {
 		return err
 	}
 	for _, r := range file.Routes {
-		if slices.Contains(r.AllSubscriptions(), name) {
+		if containsString(r.AllSubscriptions(), name) {
 			return invalidf("subscription %q is referenced by route %q", name, r.Name)
 		}
 	}
@@ -539,7 +539,7 @@ func (m Manager) Remove(name string) error {
 		return err
 	}
 	for _, p := range poolsFile.Pools {
-		if slices.Contains(p.Subscriptions, name) {
+		if containsString(p.Subscriptions, name) {
 			return invalidf("subscription %q is referenced by pool %q", name, p.Name)
 		}
 	}

@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -221,7 +220,7 @@ func (r Route) validateManaged() error {
 		}
 		if r.RuleSource != "" {
 			if !subscriptionName.MatchString(r.RuleSource) || strings.HasPrefix(r.RuleSource, "hoopa-") ||
-				!slices.Contains(r.Subscriptions, r.RuleSource) {
+				!containsString(r.Subscriptions, r.RuleSource) {
 				return invalidf("route %q rule_source must reference a subscription bound to the route", r.Name)
 			}
 		} else if len(r.Subscriptions) != 1 {
@@ -354,7 +353,7 @@ func CheckNameReservation(lock *store.ConfigLock, candidate Route, isNew bool, t
 	if err != nil {
 		return err
 	}
-	if tx != nil && (isNew || candidate.Type == External) && slices.Contains(tx.CandidateRouteNames, candidate.Name) {
+	if tx != nil && (isNew || candidate.Type == External) && containsString(tx.CandidateRouteNames, candidate.Name) {
 		return invalidf("route name %q is reserved by an in-flight managed route", candidate.Name)
 	}
 	published, err := state.ReadRuntimeState()

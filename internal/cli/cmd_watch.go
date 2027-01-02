@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/store"
@@ -79,7 +78,13 @@ func readWatchSnapshot(ctx context.Context, client *controlClient, name string) 
 	params := url.Values{}
 	if name != "" {
 		params.Set("route", name)
-		snapshot.Routes = slices.DeleteFunc(snapshot.Routes, func(row watchRoute) bool { return row.Name != name })
+		kept := snapshot.Routes[:0]
+		for _, row := range snapshot.Routes {
+			if row.Name == name {
+				kept = append(kept, row)
+			}
+		}
+		snapshot.Routes = kept
 	}
 	data, err = client.call(ctx, http.MethodGet, withQuery(connectionsAPI, params), nil)
 	if err != nil {

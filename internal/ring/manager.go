@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -258,6 +257,8 @@ type RingAuthorizationState struct {
 	Phase, Mode, PolicyHash string
 	CommitPermit            *wire.CommitPermit
 	wire.Policy
+	Authorization        AuthorizationMetadata
+	ClockDiagnostics     ClockDiagnosticsDTO
 	IdentityAndDirectory IdentityAndDirectory
 	HeartbeatSeq         uint64
 	PolicyGeneration     map[string]uint64
@@ -274,6 +275,7 @@ type child struct {
 	authGeneration atomic.Uint64
 	inboundRevoked atomic.Uint64
 	stopTimedOut   atomic.Bool
+	refreshing     atomic.Bool
 	live           *Liveness
 	node           store.RingNodeConfig
 	enrollment     *enrollment
@@ -293,70 +295,84 @@ func (c *child) exited() bool {
 // serial orders launches, generation allocation and revocation fences. It is
 // never held across Prepare or Commit. mu is the admission/registry lock.
 type Manager struct {
-	serial, mu              sync.Mutex
-	ingress                 ingressState
-	paths                   store.Paths
-	root                    *store.Root
-	disk                    *store.RingStateStore
-	checker                 InterlockChecker
-	clock                   *managerClock
-	sleepMonitor            platform.SleepMonitor
-	portReservations        func() PortReservationInput
-	onGateExpiring          func(RingInboundLease)
-	onGateExpired           func(RingInboundLease)
-	onBackgroundProbeTick   func(context.Context)
-	bgProbeInterval         time.Duration
-	bgProbeCancel           context.CancelFunc
-	launch                  func(context.Context) (*child, error)
-	labURL, labCA           string
-	labSliceEnd             time.Time
-	labDiagEnd              time.Time
-	observe                 *ObserveHub
-	l6                      *L6Coordinator
-	logs                    *RingLogStore
-	diagMu                  sync.Mutex
-	diagSeq                 uint64
-	diagCancels             map[uint64]context.CancelFunc
-	state                   RingAuthorizationState
-	child                   *child
-	stopChild               atomic.Pointer[child]
-	activeLogin             atomic.Pointer[activeLoginOp]
-	stopAfterFunc           func(time.Duration, func()) *time.Timer // optional test clock
-	closed                  bool
-	stopping                int // admitted terminal revocations take priority over grants
-	pending                 context.CancelFunc
-	streams                 map[*Stream]struct{}
-	bounds                  map[string]EffectiveDeadline
-	active                  *lifecyclePolicy
-	configFence             *configApplyFence
-	configEpoch             uint64
-	configReceipt           ConfigCommitReceipt
-	committedConfig         *store.RingConfiguration
-	idle                    IdleTracker
-	windowTimer             *time.Timer
-	schedule                *ScheduleEvaluator
-	gates                   *GateRegistry
-	gateProjection          atomic.Pointer[gateProjection]
-	leaseHistoryLimit       int
-	beforeGateInstall       func(*gateProjection) // test barrier, called outside manager locks
-	afterConfigDecision     func()                // test barrier, called outside manager locks
-	beforeIngressPermit     func()                // test barrier, called outside manager locks
-	beforeIngressCommit     func()                // test barrier, called outside manager locks
-	afterIngressObservation func()                // test barrier, called outside manager locks
-	retiredLeases           map[string]bool
-	retiredGateNames        map[string]string
-	relay                   *RelayCoordinator
-	relayCancel             context.CancelFunc
-	relayServiceGen         uint64
-	pendingRelayOwner       *relayOwner
-	activeRelayOwner        *relayOwner
-	lastRelayStatus         RingRelayStatus
-	retryBackoffs           []time.Duration
-	retryTimer              *time.Timer
-	retryCancel             context.CancelFunc
-	retryDone               chan struct{}
-	retryCount              int
-	retrySeq                uint64
+	serial, mu                  sync.Mutex
+	ingress                     ingressState
+	paths                       store.Paths
+	root                        *store.Root
+	disk                        *store.RingStateStore
+	checker                     InterlockChecker
+	clock                       *managerClock
+	bootID                      func() (string, error)
+	sleepMonitor                platform.SleepMonitor
+	portReservations            func() PortReservationInput
+	onGateExpiring              func(RingInboundLease)
+	onGateExpired               func(RingInboundLease)
+	onBackgroundProbeTick       func(context.Context)
+	bgProbeInterval             time.Duration
+	bgProbeCancel               context.CancelFunc
+	launch                      func(context.Context) (*child, error)
+	labURL, labCA               string
+	labSliceEnd                 time.Time
+	labDiagEnd                  time.Time
+	observe                     *ObserveHub
+	l6                          *L6Coordinator
+	logs                        *RingLogStore
+	diagMu                      sync.Mutex
+	diagSeq                     uint64
+	diagCancels                 map[uint64]context.CancelFunc
+	state                       RingAuthorizationState
+	child                       *child
+	stopChild                   atomic.Pointer[child]
+	activeLogin                 atomic.Pointer[activeLoginOp]
+	stopAfterFunc               func(time.Duration, func()) *time.Timer // optional test clock
+	closed                      bool
+	stopping                    int // admitted terminal revocations take priority over grants
+	pending                     context.CancelFunc
+	streams                     map[*Stream]struct{}
+	bounds                      map[string]EffectiveDeadline
+	keyExpiryBound              EffectiveDeadline
+	pendingKeyExpiryChild       *child
+	pendingKeyExpiryGen         uint64
+	pendingKeyExpiryAt          time.Time
+	active                      *lifecyclePolicy
+	configFence                 *configApplyFence
+	configEpoch                 uint64
+	configReceipt               ConfigCommitReceipt
+	committedConfig             *store.RingConfiguration
+	idle                        IdleTracker
+	windowTimer                 *time.Timer
+	schedule                    *ScheduleEvaluator
+	gates                       *GateRegistry
+	gateProjection              atomic.Pointer[gateProjection]
+	leaseHistoryLimit           int
+	beforeGateInstall           func(*gateProjection) // test barrier, called outside manager locks
+	afterConfigDecision         func()                // test barrier, called outside manager locks
+	beforeIngressPermit         func()                // test barrier, called outside manager locks
+	beforeIngressCommit         func()                // test barrier, called outside manager locks
+	afterIngressObservation     func()                // test barrier, called outside manager locks
+	retiredLeases               map[string]bool
+	retiredGateNames            map[string]string
+	relay                       *RelayCoordinator
+	relayCancel                 context.CancelFunc
+	relayServiceGen             uint64
+	pendingRelayOwner           *relayOwner
+	activeRelayOwner            *relayOwner
+	lastRelayStatus             RingRelayStatus
+	retryBackoffs               []time.Duration
+	refreshRetryBackoffs        []time.Duration
+	wakeStabilityInterval       time.Duration
+	wakeRetryBackoffs           []time.Duration
+	wakeRetryCancel             context.CancelFunc
+	wakeRetrySeq                uint64
+	wakeManualReauthRequired    bool
+	identityUncertain           bool
+	relayPreSleepPending        bool
+	latchedRelayBeforeReconcile bool
+	retryTimer                  *time.Timer
+	retryCancel                 context.CancelFunc
+	retryDone                   chan struct{}
+	retryCount                  int
+	retrySeq                    uint64
 }
 
 // NewManager takes the lifetime Ring lock, never initializes or repairs
@@ -387,7 +403,7 @@ func NewManager(paths store.Paths, root *store.Root, opts Options) (*Manager, er
 	}
 	m := &Manager{
 		paths: paths, root: root, disk: disk, checker: opts.Interlock,
-		clock: newManagerClock(opts.Clock), sleepMonitor: sleepMon,
+		clock: newManagerClock(opts.Clock), bootID: platform.BootID, sleepMonitor: sleepMon,
 		portReservations: opts.PortReservations, onGateExpiring: opts.OnGateExpiring, onGateExpired: opts.OnGateExpired,
 		onBackgroundProbeTick: opts.OnBackgroundProbeTick, bgProbeInterval: bgInterval,
 		observe:     NewObserveHub(ObserveHubOptions{OnEvent: opts.OnWatchEvent}),
@@ -395,14 +411,22 @@ func NewManager(paths store.Paths, root *store.Root, opts Options) (*Manager, er
 		logs:        NewRingLogStore(root),
 		diagCancels: make(map[uint64]context.CancelFunc),
 		streams:     make(map[*Stream]struct{}), retiredLeases: make(map[string]bool),
-		leaseHistoryLimit: opts.LeaseHistoryLimit,
-		lastRelayStatus:   RingRelayStatus{Freshness: "unknown", Coverage: "unknown"},
-		retryBackoffs:     []time.Duration{time.Second, 2 * time.Second, 4 * time.Second},
+		leaseHistoryLimit:     opts.LeaseHistoryLimit,
+		lastRelayStatus:       RingRelayStatus{Freshness: "unknown", Coverage: "unknown"},
+		retryBackoffs:         []time.Duration{time.Second, 2 * time.Second, 4 * time.Second},
+		refreshRetryBackoffs:  []time.Duration{500 * time.Millisecond, time.Second},
+		wakeStabilityInterval: defaultWakeStabilityInterval,
+		wakeRetryBackoffs:     []time.Duration{time.Second, 2 * time.Second, 4 * time.Second},
 	}
 	if m.checker == nil {
 		m.checker = FilesystemInterlock{}
 	}
-	m.state = RingAuthorizationState{RingAuthorizationState: s, Phase: "stopped", Mode: "stopped", PolicyGeneration: map[string]uint64{}}
+	m.state = RingAuthorizationState{
+		RingAuthorizationState: s, Phase: "stopped", Mode: "stopped",
+		Authorization:    AuthorizationMetadata{AuthorizationKind: "none"},
+		PolicyGeneration: map[string]uint64{},
+	}
+	m.relayPreSleepPending = s.ManualStop.Active && s.ManualStop.Reason == "pre_sleep"
 	m.labURL, m.labCA = opts.LabControlURL, opts.LabControlCAPEM
 	if m.labURL != "" {
 		m.labSliceEnd = opts.LabSliceEnd
@@ -428,17 +452,73 @@ func NewManager(paths store.Paths, root *store.Root, opts Options) (*Manager, er
 		return c, err
 	}
 	m.initIngress()
+	if m.state.Binding.TemplateArmed {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		commit, commitErr := store.LoadRingCommit(m.root)
+		if lock, lockErr := m.paths.LockConfigReadOnly(ctx); lockErr == nil {
+			cfg, _, cfgErr := store.LoadRingConfig(lock.Root())
+			lock.Close()
+			if commitErr == nil {
+				if cfgErr == nil {
+					_ = m.reconcileArmedTemplateLocked(cfg, commit)
+				} else if commit.Revision != m.state.Binding.ArmedCommitRevision {
+					_ = m.disarmTemplateLocked()
+				}
+			}
+		} else if commitErr == nil && commit.Revision != m.state.Binding.ArmedCommitRevision {
+			_ = m.disarmTemplateLocked()
+		}
+		cancel()
+	}
 	m.startWakeMonitor()
-	if s.Binding.StableID != "" && opts.Binary.Path != "" {
-		go m.baseline(s.AuthGeneration)
+	if m.state.Binding.StableID != "" && opts.Binary.Path != "" {
+		go m.baseline(m.state.AuthGeneration)
 	}
 	return m, nil
 }
 
+func (m *Manager) currentBootID() string {
+	fn := m.bootID
+	if fn == nil {
+		fn = platform.BootID
+	}
+	id, err := fn()
+	if err != nil || len(id) > 128 {
+		return ""
+	}
+	return id
+}
+
 func (m *Manager) Snapshot() RingAuthorizationState {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.state.clone()
+	state := m.state.clone()
+	m.mu.Unlock()
+	state.ClockDiagnostics = m.ClockDiagnostics()
+	return state
+}
+
+// ClockDiagnostics returns the manager's current three-clock telemetry and
+// wake/fault recovery diagnostics without mutating authorization state.
+func (m *Manager) ClockDiagnostics() ClockDiagnosticsDTO {
+	if m == nil || m.clock == nil {
+		return ClockDiagnosticsDTO{}
+	}
+	dto := m.clock.ClockDiagnostics()
+	m.mu.Lock()
+	relayActive := m.activeRelayOwner != nil || m.pendingRelayOwner != nil || m.state.Effective.Relay
+	relayPreSleep := m.relayPreSleepPending || m.latchedRelayBeforeReconcile || (m.state.ManualStop.Active && m.state.ManualStop.Reason == "pre_sleep")
+	needsReauth := m.state.Phase == "needs_login" || m.state.Phase == "needs_confirmation" || m.wakeManualReauthRequired
+	m.mu.Unlock()
+	if dto.RecoveryState == "reconciling" && (relayActive || relayPreSleep) && dto.RecoveryBlocker == "" {
+		dto.RecoveryBlocker = "relay_active"
+	}
+	if dto.RecoveryState == "healthy" && (needsReauth || relayPreSleep) {
+		dto.RecoveryState = "manual_reauth_required"
+		if relayPreSleep && dto.RecoveryBlocker == "" {
+			dto.RecoveryBlocker = "relay_active"
+		}
+	}
+	return dto
 }
 
 func (m *Manager) refreshLocked() error {
@@ -942,7 +1022,7 @@ func (m *Manager) supervise(ctx context.Context, c *child) {
 				m.mu.Unlock()
 				return
 			}
-			if m.state.Phase == "revoking" {
+			if m.state.Phase == "revoking" || m.identityUncertain {
 				m.mu.Unlock()
 				continue
 			}
@@ -968,10 +1048,16 @@ func (m *Manager) supervise(ctx context.Context, c *child) {
 			}()
 		case r := <-replies:
 			m.mu.Lock()
-			if m.child == c && r.err == nil && r.gen == m.state.AuthGeneration && c.live.Accept(r.gen, r.ack) == nil {
+			if m.child == c && r.err == nil && !m.identityUncertain && r.gen == m.state.AuthGeneration && c.live.Accept(r.gen, r.ack) == nil {
 				m.state.HeartbeatSeq = r.ack.AcceptedHeartbeatSeq
 				if m.state.Phase == "ready" && time.Since(m.state.IdentityAndDirectory.LastChecked) >= 10*time.Second {
-					go m.refreshIdentity(ctx, c, r.gen)
+					if c.refreshing.CompareAndSwap(false, true) {
+						gen := r.gen
+						go func() {
+							defer c.refreshing.Store(false)
+							m.refreshIdentity(ctx, c, gen)
+						}()
+					}
 				}
 			}
 			m.mu.Unlock()
@@ -989,35 +1075,604 @@ func (m *Manager) supervise(ctx context.Context, c *child) {
 
 // Status is a passive read. It must never initialize a node or change its
 // generation. Discard observations from an older policy or replaced child.
+// Definite identity failures abort immediately with zero retry; transient RPC
+// errors seal admission immediately and retry with bounded backoff before
+// aborting fail-closed.
 func (m *Manager) refreshIdentity(ctx context.Context, c *child, g uint64) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	status, err := c.Status(ctx, g, true)
-	m.serial.Lock()
-	defer m.serial.Unlock()
 	m.mu.Lock()
-	if m.child != c || m.state.AuthGeneration != g || m.state.Phase != "ready" {
-		m.mu.Unlock()
-		return
-	}
-	if now, clockErr := m.clock.check(false); clockErr == nil && m.expiredLocked(now) != (wire.Capabilities{}) {
-		// The plugin can observe a cutoff before the daemon. The deadline
-		// watcher reconciles this generation without dropping other bits.
-		m.mu.Unlock()
-		return
-	}
-	if err == nil && validStatus(status, m.state.Effective) && status.ObservationGeneration >= m.state.IdentityAndDirectory.DirectoryVersion {
-		m.state.IdentityAndDirectory.LastChecked = time.Now().UTC()
-		m.state.IdentityAndDirectory.DirectoryVersion = status.ObservationGeneration
-		if status.KeyExpiryAtUnixMS != nil && *status.KeyExpiryAtUnixMS > 0 {
-			m.state.IdentityAndDirectory.KeyExpiryAt = time.UnixMilli(int64(*status.KeyExpiryAtUnixMS)).UTC()
-		}
-		m.mu.Unlock()
-		return
-	}
-	_ = m.allocateLocked()
+	backoffs := cloneDurations(m.refreshRetryBackoffs)
 	m.mu.Unlock()
-	_ = m.abort(c)
+	if backoffs == nil {
+		backoffs = []time.Duration{500 * time.Millisecond, time.Second}
+	}
+	maxAttempts := 1 + len(backoffs)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := backoffs[attempt-1]
+			select {
+			case <-ctx.Done():
+				return
+			case <-c.done:
+				return
+			case <-time.After(delay):
+			}
+			m.mu.Lock()
+			stale := m.closed || m.child != c || m.state.AuthGeneration != g || m.state.Phase != "ready"
+			m.mu.Unlock()
+			if stale {
+				return
+			}
+		}
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		status, err := c.Status(callCtx, g, true)
+		cancel()
+
+		m.serial.Lock()
+		m.mu.Lock()
+		if m.closed || m.child != c || m.state.AuthGeneration != g || m.state.Phase != "ready" {
+			m.mu.Unlock()
+			m.serial.Unlock()
+			return
+		}
+		now, clockErr := m.clock.check(false)
+		if err == nil {
+			var expired wire.Capabilities
+			if clockErr == nil {
+				expired = m.expiredLocked(now)
+			}
+			keyValid := status.KeyExpiryAtUnixMS == nil || *status.KeyExpiryAtUnixMS == 0 ||
+				(clockErr == nil && *status.KeyExpiryAtUnixMS > uint64(now.UTC.UnixMilli()))
+			identityOK := status.IdentityMatch != nil && *status.IdentityMatch &&
+				statusMatchesBinding(status, m.state.Binding) &&
+				isRunningBackendState(status.BackendState) && !status.LoginRequired &&
+				keyValid &&
+				status.ObservationGeneration >= m.state.IdentityAndDirectory.DirectoryVersion &&
+				(status.KeyExpiryAtUnixMS == nil || *status.KeyExpiryAtUnixMS > uint64(time.Now().UnixMilli()))
+			if !identityOK {
+				// Definite identity failure: abort immediately with zero retry,
+				// even when one or more capabilities also reached their cutoff.
+				_ = m.allocateLocked()
+				m.mu.Unlock()
+				_ = m.abort(c)
+				m.serial.Unlock()
+				return
+			}
+			if expired != (wire.Capabilities{}) {
+				// Identity is confirmed valid. Defer to the deadline watcher
+				// only if status.Effective matches surviving non-expired bits,
+				// while still applying any observed monotone KeyExpiryAt
+				// tightening so surviving capabilities cannot lose it.
+				if statusEffectiveMatchesExpiry(status.Effective, m.state.Effective, expired) {
+					var keyExpiry time.Time
+					if status.KeyExpiryAtUnixMS != nil && *status.KeyExpiryAtUnixMS > 0 {
+						keyExpiry = time.UnixMilli(int64(*status.KeyExpiryAtUnixMS)).UTC()
+						m.state.IdentityAndDirectory.KeyExpiryAt = earlierEnd(m.state.IdentityAndDirectory.KeyExpiryAt, keyExpiry)
+					}
+					if !keyExpiry.IsZero() {
+						var sched *ScheduleEvaluator
+						if m.active != nil && m.active.input.Schedule != nil {
+							sched = m.active.input.Schedule
+						} else {
+							sched = m.schedule
+						}
+						tightenedLimits, limErr := m.tightenDiskLimitsForKeyExpiryLocked(keyExpiry, now, sched)
+						if limErr != nil {
+							_ = m.allocateLocked()
+							m.mu.Unlock()
+							_ = m.abort(c)
+							m.serial.Unlock()
+							return
+						}
+						m.tightenBoundsForKeyExpiryLocked(now, keyExpiry)
+						if m.active != nil {
+							nextActive := *m.active
+							nextActive.input.Limits = tightenedLimits
+							nextActive.input.IdentityExpiry = earlierEnd(nextActive.input.IdentityExpiry, keyExpiry)
+							m.active = &nextActive
+						}
+						if policyExceedsKeyExpiry(m.state.Policy, keyExpiry) {
+							m.deferKeyExpiryTightenLocked(c, g, keyExpiry)
+						}
+					}
+					m.mu.Unlock()
+					m.serial.Unlock()
+					return
+				}
+				_ = m.allocateLocked()
+				m.mu.Unlock()
+				_ = m.abort(c)
+				m.serial.Unlock()
+				return
+			}
+			if validStatus(status, m.state.Effective) {
+				m.identityUncertain = false
+				m.state.IdentityAndDirectory.IdentityMatch = true
+				m.state.IdentityAndDirectory.LastChecked = time.Now().UTC()
+				m.state.IdentityAndDirectory.DirectoryVersion = status.ObservationGeneration
+				m.state.IdentityAndDirectory.BackendState = status.BackendState
+				var keyExpiry time.Time
+				if status.KeyExpiryAtUnixMS != nil && *status.KeyExpiryAtUnixMS > 0 {
+					keyExpiry = time.UnixMilli(int64(*status.KeyExpiryAtUnixMS)).UTC()
+					m.state.IdentityAndDirectory.KeyExpiryAt = keyExpiry
+				}
+				needsWireTighten := false
+				if !keyExpiry.IsZero() {
+					var sched *ScheduleEvaluator
+					if m.active != nil && m.active.input.Schedule != nil {
+						sched = m.active.input.Schedule
+					} else {
+						sched = m.schedule
+					}
+					tightenedLimits, limErr := m.tightenDiskLimitsForKeyExpiryLocked(keyExpiry, now, sched)
+					if limErr != nil {
+						_ = m.allocateLocked()
+						m.mu.Unlock()
+						_ = m.abort(c)
+						m.serial.Unlock()
+						return
+					}
+					m.tightenBoundsForKeyExpiryLocked(now, keyExpiry)
+					if policyExceedsKeyExpiry(m.state.Policy, keyExpiry) {
+						if m.configFence != nil {
+							m.deferKeyExpiryTightenLocked(c, g, keyExpiry)
+						} else {
+							needsWireTighten = true
+						}
+					} else if m.active != nil {
+						m.tightenActiveKeyExpiryMetadataWithLimitsLocked(keyExpiry, now.UTC, tightenedLimits)
+					}
+				}
+				m.mu.Unlock()
+				m.serial.Unlock()
+				if needsWireTighten {
+					m.tightenForKeyExpiry(ctx, c, g, keyExpiry)
+				}
+				return
+			}
+			// Definite identity failure: abort immediately with zero retry.
+			_ = m.allocateLocked()
+			m.mu.Unlock()
+			_ = m.abort(c)
+			m.serial.Unlock()
+			return
+		}
+
+		// Transient RPC error: immediately seal admission while identity is uncertain.
+		m.state.IdentityAndDirectory.IdentityMatch = false
+		m.identityUncertain = true
+		if m.state.Effective.Inbound || m.state.Effective.Relay {
+			// Plugin independently accepts inbound/Relay traffic from tsnet without
+			// consulting daemon; immediately revoke plugin-side admission before
+			// aborting fail-closed rather than leaving listeners unfenced during retry.
+			old := m.state.clone()
+			if m.allocateLocked() != nil {
+				m.mu.Unlock()
+				_ = m.abort(c)
+				m.serial.Unlock()
+				return
+			}
+			hash, _ := wire.PolicyDigest(wire.Policy{
+				Outbound: wire.Outbound{PolicyMode: "allowlist", AllowedPeers: []string{}, Aliases: map[string]string{}},
+				Inbound:  wire.Inbound{GlobalSourceFilter: wire.SourceFilter{State: "empty_deny_all"}},
+			})
+			r := wire.RevokeRequest{AuthGeneration: m.state.AuthGeneration, PolicyHash: hash, Terminate: true, RemovePeers: []string{}, RemoveLeaseIDs: []string{}}
+			for _, l := range old.Inbound.ActiveLeases {
+				r.RemoveLeaseIDs = append(r.RemoveLeaseIDs, l.LeaseID)
+			}
+			done := m.fenceLocked(r)
+			end := time.Now().Add(HardExitWatchdog)
+			m.cancelFrozenInboundWorkLocked(end)
+			oldGates := m.gates
+			m.gates = nil
+			m.publishGateProjectionLocked(nil, 0)
+			m.mu.Unlock()
+			if oldGates != nil {
+				go oldGates.Reset()
+			}
+			_, proof, revokeErr := m.revoke(c, r, old, done, end)
+			if revokeErr == nil && old.Effective.Relay {
+				m.mu.Lock()
+				oldRelay, oldRelayCancel := m.relay, m.relayCancel
+				var relayBinding RelayBinding
+				if oldRelay != nil {
+					relayBinding = oldRelay.Status().RelayBinding
+					oldRelay.Finish(proof, nil)
+				}
+				m.relay, m.relayCancel = nil, nil
+				m.clearRelayOwnersLocked()
+				m.lastRelayStatus = RingRelayStatus{
+					RelayBinding: relayBinding,
+					Effective:    new(false), Bound: new(false), Active: new(false), Authorized: new(false),
+					Freshness: "unknown", Coverage: "unknown", Revocation: cloneProof(proof),
+				}
+				m.mu.Unlock()
+				if oldRelayCancel != nil {
+					oldRelayCancel()
+				}
+			}
+			_ = m.abortUntil(c, end)
+			m.serial.Unlock()
+			return
+		}
+		if ctx.Err() != nil {
+			m.mu.Unlock()
+			m.serial.Unlock()
+			return
+		}
+		if attempt+1 < maxAttempts && !c.exited() {
+			m.mu.Unlock()
+			m.serial.Unlock()
+			continue
+		}
+		// Retries exhausted: fail-closed abort.
+		_ = m.allocateLocked()
+		m.mu.Unlock()
+		_ = m.abort(c)
+		m.serial.Unlock()
+		return
+	}
+}
+
+func statusEffectiveMatchesExpiry(got, expected, expired wire.Capabilities) bool {
+	okBit := func(g, e, exp bool) bool {
+		if !e {
+			return !g
+		}
+		return g || exp
+	}
+	return okBit(got.Outbound, expected.Outbound, expired.Outbound) &&
+		okBit(got.Inbound, expected.Inbound, expired.Inbound) &&
+		okBit(got.Relay, expected.Relay, expired.Relay)
+}
+
+func clampBoundToKeyExpiry(d EffectiveDeadline, now ClockSample, keyExpiry time.Time) EffectiveDeadline {
+	if d.tracker == nil || keyExpiry.IsZero() {
+		return d
+	}
+	keyUTC := time.UnixMilli(keyExpiry.UTC().UnixMilli()).UTC()
+	if !keyUTC.Before(d.utc) {
+		return d
+	}
+	left := keyUTC.Sub(now.UTC)
+	d.utc = keyUTC
+	if monoEnd := now.Monotonic + left; monoEnd < d.mono {
+		d.mono = monoEnd
+	}
+	if bootEnd := now.Boot + left; bootEnd < d.boot {
+		d.boot = bootEnd
+	}
+	return d
+}
+
+func (m *Manager) tightenBoundsForKeyExpiryLocked(now ClockSample, keyExpiry time.Time) {
+	if keyExpiry.IsZero() {
+		return
+	}
+	for name, d := range m.bounds {
+		m.bounds[name] = clampBoundToKeyExpiry(d, now, keyExpiry)
+	}
+	keyUTC := time.UnixMilli(keyExpiry.UTC().UnixMilli()).UTC()
+	left := keyUTC.Sub(now.UTC)
+	var tracker *ClockTracker
+	if m.child != nil && m.child.live != nil && m.child.live.current.tracker != nil {
+		tracker = m.child.live.current.tracker
+	} else if m.clock != nil {
+		tracker = m.clock.current.Load()
+	}
+	if tracker == nil {
+		return
+	}
+	next := EffectiveDeadline{
+		tracker: tracker,
+		utc:     keyUTC,
+		mono:    now.Monotonic + left,
+		boot:    now.Boot + left,
+	}
+	if m.keyExpiryBound.tracker != tracker {
+		m.keyExpiryBound = next
+		return
+	}
+	if next.utc.Before(m.keyExpiryBound.utc) {
+		m.keyExpiryBound.utc = next.utc
+	}
+	if next.mono < m.keyExpiryBound.mono {
+		m.keyExpiryBound.mono = next.mono
+	}
+	if next.boot < m.keyExpiryBound.boot {
+		m.keyExpiryBound.boot = next.boot
+	}
+}
+
+func (m *Manager) deferKeyExpiryTightenLocked(c *child, gen uint64, keyExpiry time.Time) {
+	if c == nil || keyExpiry.IsZero() {
+		return
+	}
+	if m.pendingKeyExpiryChild == c && m.pendingKeyExpiryGen <= gen &&
+		!m.pendingKeyExpiryAt.IsZero() && !keyExpiry.Before(m.pendingKeyExpiryAt) {
+		return
+	}
+	m.pendingKeyExpiryChild = c
+	m.pendingKeyExpiryGen = gen
+	m.pendingKeyExpiryAt = keyExpiry
+}
+
+func (m *Manager) clearDeferredKeyExpiryTightenLocked() {
+	m.pendingKeyExpiryChild = nil
+	m.pendingKeyExpiryGen = 0
+	m.pendingKeyExpiryAt = time.Time{}
+}
+
+func (m *Manager) takeDeferredKeyExpiryTightenLocked() (*child, uint64, time.Time) {
+	c := m.pendingKeyExpiryChild
+	gen := m.pendingKeyExpiryGen
+	at := m.pendingKeyExpiryAt
+	m.clearDeferredKeyExpiryTightenLocked()
+	if m.closed || m.configFence != nil || c == nil || m.child != c || m.state.Phase != "ready" ||
+		m.state.AuthGeneration < gen || at.IsZero() || !policyExceedsKeyExpiry(m.state.Policy, at) {
+		return nil, 0, time.Time{}
+	}
+	m.ingress.workers.Add(1)
+	return c, m.state.AuthGeneration, at
+}
+
+func (m *Manager) startDeferredKeyExpiryTighten(c *child, gen uint64, keyExpiry time.Time) {
+	go func() {
+		defer m.ingress.workers.Done()
+		parent := c.life
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+		defer cancel()
+		m.tightenForKeyExpiry(ctx, c, gen, keyExpiry)
+	}()
+}
+
+func statusMatchesBinding(s wire.StatusResponse, b store.RingTailnetBinding) bool {
+	if !b.Valid() {
+		return true
+	}
+	return s.SelfStableID == b.StableID &&
+		s.NodeKeyHash == b.NodeKeyHash &&
+		s.TailnetID == b.TailnetID &&
+		s.MagicDNSSuffix == b.MagicDNSSuffix
+}
+
+func publishedWireEndFor(live wire.Policy, d *wire.Deadline) time.Time {
+	if d == nil {
+		d = &live.Deadline
+	}
+	if d.NotAfterUnixMS == 0 {
+		return time.Time{}
+	}
+	endMS := d.NotAfterUnixMS
+	if d.IssuedAtUnixMS > 0 && d.TTLMS > 0 && d.IssuedAtUnixMS+d.TTLMS < endMS {
+		endMS = d.IssuedAtUnixMS + d.TTLMS
+	}
+	return time.UnixMilli(int64(endMS)).UTC()
+}
+
+// syncPublishedWireRotation evaluates whether ticket rotation is still needed
+// against the already-published wire deadlines in live (never a hypothetical
+// new 12h slice) BEFORE lifecyclePolicy.update runs, so metadata refreshes
+// after RotateAt cannot clamp HardEnd down to the old WireEnd or cancel the
+// final necessary ticket rotation.
+func syncPublishedWireRotation(d *EffectiveDecision, prev EffectiveDecision, live wire.Policy) {
+	syncCap := func(cur, old *CapabilityAuthorization, dl *wire.Deadline) {
+		if cur == nil {
+			return
+		}
+		wireEnd := publishedWireEndFor(live, dl)
+		if wireEnd.IsZero() {
+			return
+		}
+		if old != nil && !old.HardEnd.IsZero() && (cur.HardEnd.IsZero() || cur.HardEnd.After(old.HardEnd)) {
+			cur.HardEnd = old.HardEnd
+		}
+		cur.WireEnd = wireEnd
+		if cur.HardEnd.IsZero() || msAt(cur.HardEnd) > msAt(wireEnd) {
+			cur.TicketRotation = true
+			switch {
+			case old != nil && !old.RotateAt.IsZero():
+				cur.RotateAt = old.RotateAt
+			case !prev.RotateAt.IsZero():
+				cur.RotateAt = prev.RotateAt
+			default:
+				cur.RotateAt = wireEnd.Add(-RotateEarly)
+			}
+			hasWireSlice := false
+			for _, item := range cur.LimitedBy {
+				if item == "wire_slice" {
+					hasWireSlice = true
+					break
+				}
+			}
+			if !hasWireSlice {
+				cur.LimitedBy = dedupeSortedStrings(append(cur.LimitedBy, "wire_slice"))
+			}
+		} else {
+			cur.TicketRotation = false
+			cur.RotateAt = time.Time{}
+			kept := cur.LimitedBy[:0]
+			for _, item := range cur.LimitedBy {
+				if item != "wire_slice" {
+					kept = append(kept, item)
+				}
+			}
+			cur.LimitedBy = kept
+		}
+	}
+	syncCap(d.Authorization.Outbound, prev.Authorization.Outbound, live.Outbound.Deadline)
+	syncCap(d.Authorization.Inbound, prev.Authorization.Inbound, live.Inbound.Deadline)
+	syncCap(d.Authorization.Relay, prev.Authorization.Relay, live.Relay.Deadline)
+}
+
+func (m *Manager) tightenActiveKeyExpiryMetadataLocked(keyExpiry, now time.Time) {
+	if m.active == nil || keyExpiry.IsZero() {
+		return
+	}
+	sched := m.active.input.Schedule
+	if sched == nil {
+		sched = m.schedule
+	}
+	limits, err := m.tightenDiskLimitsForKeyExpiryLocked(keyExpiry, ClockSample{UTC: now}, sched)
+	if err != nil {
+		return
+	}
+	m.tightenActiveKeyExpiryMetadataWithLimitsLocked(keyExpiry, now, limits)
+}
+
+func (m *Manager) tightenActiveKeyExpiryMetadataWithLimitsLocked(keyExpiry, now time.Time, limits store.RingLimits) {
+	if m.active == nil || keyExpiry.IsZero() {
+		return
+	}
+	prev := m.active.decision
+	nextActive := *m.active
+	nextActive.input.IdentityExpiry = keyExpiry
+	nextActive.input.Limits = limits
+	in := nextActive.input
+	in.Now = now
+	in.State = m.state.RingAuthorizationState
+	if !m.state.Effective.Outbound {
+		in.State.PerCapabilityStops.Outbound = store.RingStop{Active: true}
+	}
+	if !m.state.Effective.Inbound {
+		in.State.PerCapabilityStops.Inbound = store.RingStop{Active: true}
+	}
+	if !m.state.Effective.Relay {
+		in.State.PerCapabilityStops.Relay = store.RingStop{Active: true}
+	}
+	in.SliceEnd = prev.SliceEnd
+	d := ResolveEffectivePolicy(in)
+	if d.Effective == m.state.Effective {
+		// Preserve the already-published wire deadlines, SliceEnd, and RotateAt
+		// because no replacement wire ticket was published.
+		d.Deadline = prev.Deadline
+		d.CapabilityDeadlines = prev.CapabilityDeadlines
+		p := m.state.Policy
+		syncPublishedWireRotation(&d, prev, p)
+		nextActive.decision = d
+		nextActive.update(&p)
+		if nextActive.decision.Authorization.TicketRotation {
+			if !prev.SliceEnd.IsZero() {
+				nextActive.decision.SliceEnd = prev.SliceEnd
+			}
+			if !prev.RotateAt.IsZero() && (nextActive.decision.RotateAt.IsZero() || nextActive.decision.RotateAt.After(prev.RotateAt)) {
+				nextActive.decision.RotateAt = prev.RotateAt
+			}
+			if !prev.Authorization.RotateAt.IsZero() && (nextActive.decision.Authorization.RotateAt.IsZero() || nextActive.decision.Authorization.RotateAt.After(prev.Authorization.RotateAt)) {
+				nextActive.decision.Authorization.RotateAt = prev.Authorization.RotateAt
+			}
+			if nextActive.decision.Authorization.RotateAt.IsZero() {
+				nextActive.decision.Authorization.RotateAt = nextActive.decision.RotateAt
+			}
+		} else {
+			nextActive.decision.SliceEnd = time.Time{}
+			nextActive.decision.RotateAt = time.Time{}
+			nextActive.decision.Authorization.RotateAt = time.Time{}
+		}
+		m.active = &nextActive
+		m.state.Authorization = nextActive.decision.Authorization.clone()
+	}
+}
+
+func (m *Manager) tightenForKeyExpiry(ctx context.Context, c *child, gen uint64, keyExpiry time.Time) {
+	m.mu.Lock()
+	if m.closed || m.child != c || m.state.AuthGeneration != gen || m.state.Phase != "ready" {
+		m.mu.Unlock()
+		return
+	}
+	if m.configFence != nil {
+		m.deferKeyExpiryTightenLocked(c, gen, keyExpiry)
+		m.mu.Unlock()
+		return
+	}
+	now, clockErr := m.clock.check(false)
+	if clockErr != nil || !keyExpiry.After(now.UTC) {
+		m.mu.Unlock()
+		m.serial.Lock()
+		m.mu.Lock()
+		if m.child == c && m.state.AuthGeneration == gen {
+			_ = m.allocateLocked()
+			m.mu.Unlock()
+			_ = m.abort(c)
+		} else {
+			m.mu.Unlock()
+		}
+		m.serial.Unlock()
+		return
+	}
+	old := m.state.clone()
+	var active *lifecyclePolicy
+	if m.active != nil {
+		cp := *m.active
+		active = &cp
+	}
+	limits, limErr := m.disk.Limits()
+	m.mu.Unlock()
+	if limErr != nil {
+		m.serial.Lock()
+		m.mu.Lock()
+		if m.child == c && m.state.AuthGeneration == gen {
+			m.state.Lockdown.Active = true
+			_ = m.allocateLocked()
+			m.mu.Unlock()
+			_ = m.abort(c)
+		} else {
+			m.mu.Unlock()
+		}
+		m.serial.Unlock()
+		return
+	}
+	var err error
+	if active != nil {
+		plan := *active
+		plan.input.Now = now.UTC
+		plan.input.State = old.RingAuthorizationState
+		if !old.Effective.Outbound {
+			plan.input.State.PerCapabilityStops.Outbound = store.RingStop{Active: true}
+		}
+		if !old.Effective.Inbound {
+			plan.input.State.PerCapabilityStops.Inbound = store.RingStop{Active: true}
+		}
+		if !old.Effective.Relay {
+			plan.input.State.PerCapabilityStops.Relay = store.RingStop{Active: true}
+		}
+		plan.input.IdentityExpiry = keyExpiry
+		plan.input.Limits = limits
+		plan.input.SliceEnd = plan.decision.SliceEnd
+		plan.decision = ResolveEffectivePolicy(plan.input)
+		if plan.decision.Effective != old.Effective {
+			err = ErrIdentity
+		} else {
+			p := old.Policy
+			if !clampPolicyToKeyExpiry(&p, keyExpiry, now.UTC) {
+				err = ErrIdentity
+			} else {
+				plan.update(&p)
+				err = m.rollIngressWith(ctx, gen, plan, p, true, true)
+			}
+		}
+	} else {
+		p := old.Policy
+		if !clampPolicyToKeyExpiry(&p, keyExpiry, now.UTC) {
+			err = ErrIdentity
+		} else {
+			err = m.apply(ctx, wire.NewID(), gen, p, policyChange{reduction: true})
+		}
+	}
+	if err != nil && !errors.Is(err, ErrGeneration) {
+		m.serial.Lock()
+		m.mu.Lock()
+		if m.child == c && m.state.AuthGeneration == gen {
+			_ = m.allocateLocked()
+			m.mu.Unlock()
+			_ = m.abort(c)
+		} else {
+			m.mu.Unlock()
+		}
+		m.serial.Unlock()
+	}
 }
 
 func isRunningBackendState(state string) bool {
@@ -1049,6 +1704,12 @@ func (m *Manager) cancelRetryLocked(resetCount bool) {
 	}
 	if resetCount {
 		m.retryCount = 0
+		m.wakeRetrySeq++
+		if m.wakeRetryCancel != nil {
+			m.wakeRetryCancel()
+			m.wakeRetryCancel = nil
+		}
+		m.wakeManualReauthRequired = false
 	}
 }
 
@@ -1056,6 +1717,21 @@ func (m *Manager) lost(c *child) {
 	shouldRetry, gen := m.handleLostChild(c)
 	if shouldRetry {
 		m.maybeScheduleRetry(gen)
+	}
+}
+
+func (m *Manager) relayParticipatingLocked() bool {
+	return m.activeRelayOwner != nil ||
+		m.pendingRelayOwner != nil ||
+		m.relay != nil ||
+		m.state.Effective.Relay ||
+		m.state.Desired.Relay ||
+		(m.active != nil && m.active.decision.Effective.Relay)
+}
+
+func (m *Manager) latchRelayBeforeReconcileLocked() {
+	if m.relayParticipatingLocked() && !m.relayPreSleepPending {
+		m.latchedRelayBeforeReconcile = true
 	}
 }
 
@@ -1070,6 +1746,7 @@ func (m *Manager) handleLostChild(c *child) (bool, uint64) {
 		m.mu.Unlock()
 		return false, 0
 	}
+	m.latchRelayBeforeReconcileLocked()
 	wasActive := m.state.Phase == "ready" || m.state.Phase == "starting"
 	now, clockErr := m.clock.check(false)
 	expired := m.expiredLocked(now)
@@ -1104,7 +1781,7 @@ func (m *Manager) persistentPolicyWantsPlugin(ctx context.Context) bool {
 		return false
 	}
 	defer lock.Close()
-	cfg, err := m.loadGrantConfig(lock.Root())
+	cfg, commit, err := m.loadCommittedGrantConfigWithCommit(lock.Root())
 	if err != nil {
 		return false
 	}
@@ -1123,10 +1800,13 @@ func (m *Manager) persistentPolicyWantsPlugin(ctx context.Context) bool {
 	defer m.serial.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || m.stopping > 0 || m.configFence != nil || m.child != nil || m.refreshLocked() != nil || m.state.Lockdown.Active || m.state.Binding.StableID == "" {
+	if m.closed || m.stopping > 0 || m.configFence != nil || m.child != nil || m.refreshLocked() != nil || m.state.Lockdown.Active || m.state.Binding.StableID == "" || m.relayPreSleepPending || m.latchedRelayBeforeReconcile {
 		return false
 	}
-	plan, err := m.baselinePolicyLocked(cfg, s, now.UTC)
+	if m.reconcileArmedTemplateLocked(cfg, commit) != nil || !m.state.Binding.ArmedTemplateAllows(cfg) {
+		return false
+	}
+	plan, err := m.baselinePolicyLocked(cfg, s, now)
 	return err == nil && plan.decision.ShouldRunPlugin
 }
 
@@ -1142,7 +1822,7 @@ func (m *Manager) maybeScheduleRetry(expectedGen uint64) {
 		m.state.Lockdown.Active || m.state.ManualStop.Active || m.state.Binding.StableID == "" {
 		return
 	}
-	if m.retryTimer != nil {
+	if m.retryTimer != nil || m.wakeRetryCancel != nil {
 		return
 	}
 	backoffs := m.retryBackoffs
@@ -1190,7 +1870,7 @@ func (m *Manager) runRetry(seq uint64) {
 		return
 	}
 	defer lock.Close()
-	cfg, err := m.loadGrantConfig(lock.Root())
+	cfg, commit, err := m.loadCommittedGrantConfigWithCommit(lock.Root())
 	if err != nil {
 		return
 	}
@@ -1207,7 +1887,7 @@ func (m *Manager) runRetry(seq uint64) {
 	}
 	m.serial.Lock()
 	m.mu.Lock()
-	if m.closed || m.stopping > 0 || m.configFence != nil || m.child != nil || m.retrySeq != seq || m.state.AuthGeneration != g || m.state.Binding.StableID == "" {
+	if m.closed || m.stopping > 0 || m.configFence != nil || m.child != nil || m.retrySeq != seq || m.state.AuthGeneration != g || m.state.Binding.StableID == "" || m.relayPreSleepPending || m.latchedRelayBeforeReconcile {
 		m.mu.Unlock()
 		m.serial.Unlock()
 		return
@@ -1218,7 +1898,12 @@ func (m *Manager) runRetry(seq uint64) {
 		m.serial.Unlock()
 		return
 	}
-	plan, err := m.baselinePolicyLocked(cfg, s, now.UTC)
+	if m.reconcileArmedTemplateLocked(cfg, commit) != nil || !m.state.Binding.ArmedTemplateAllows(cfg) {
+		m.mu.Unlock()
+		m.serial.Unlock()
+		return
+	}
+	plan, err := m.baselinePolicyLocked(cfg, s, now)
 	m.mu.Unlock()
 	m.serial.Unlock()
 	if err != nil || !plan.decision.ShouldRunPlugin {
@@ -1338,6 +2023,7 @@ func (b PluginBinary) open() (*os.File, unix.Stat_t, error) {
 
 var requiredPluginCapabilities = []string{
 	"bounded_heartbeat",
+	"clock_policy_v2",
 	"disco_ping",
 	"https_gate",
 	"ipn_watch",
@@ -1463,7 +2149,7 @@ func (b PluginBinary) launch(ctx context.Context, lab, labRelayGuard, daemonSlee
 	}
 	client, err := wire.Hello(ctx, wire.ClientConfig{
 		LabMode: lab, Sockets: dir, PluginPID: uint32(pid), SpawnedAt: spawned, HoopaVersion: buildinfo.Version, TailscaleVersion: "v1.106.8",
-		RequiredCapabilities: slices.Clone(requiredPluginCapabilities),
+		RequiredCapabilities: cloneStrings(requiredPluginCapabilities),
 		DeathWriter:          pipes.DeathWrite, OnStop: func() { time.AfterFunc(HardExitWatchdog, c.kill) },
 		VerifyPeer: func(_ *net.UnixConn, p uint32) error {
 			exited, err := handle.Exited()
@@ -1502,6 +2188,7 @@ func (m *Manager) watchPolicy(ctx context.Context, c *child) {
 		}
 		now, err := m.clock.check(false)
 		if err != nil {
+			m.latchRelayBeforeReconcileLocked()
 			m.mu.Unlock()
 			m.lost(c)
 			return
@@ -1521,6 +2208,7 @@ func (m *Manager) watchPolicy(ctx context.Context, c *child) {
 		}
 		var suppression store.RingSuppression
 		var idle, rotate bool
+		var idleWin *WindowInstance
 		serviceRotate := serviceDue(m.state, active, now.UTC)
 		if active != nil {
 			d := active.decision
@@ -1537,6 +2225,10 @@ func (m *Manager) watchPolicy(ctx context.Context, c *child) {
 					Complete: false, OutboundFlows: uint64(len(m.streams)), GateLeases: uint64(len(m.state.Inbound.ActiveLeases)),
 				})
 			}
+			if idle && d.CurrentWindow != nil {
+				w := *d.CurrentWindow
+				idleWin = &w
+			}
 		}
 		// Briefly back off when an earlier cutoff cannot yet be moved,
 		// or a configuration writer prevents signing a replacement. Never
@@ -1544,12 +2236,14 @@ func (m *Manager) watchPolicy(ctx context.Context, c *child) {
 		if m.configFence != nil {
 			rotate, serviceRotate = false, false
 		}
+		var activeCopy *lifecyclePolicy
 		if rotate || serviceRotate {
 			if attemptedGen == gen && now.UTC.Sub(lastAttempt) < time.Second {
 				rotate, serviceRotate = false, false
-			} else {
+			} else if active != nil {
 				attemptedGen, lastAttempt = gen, now.UTC
-				active = new(*active)
+				cp := *active
+				activeCopy = &cp
 			}
 		}
 		m.mu.Unlock()
@@ -1562,43 +2256,103 @@ func (m *Manager) watchPolicy(ctx context.Context, c *child) {
 			_ = m.reduce(ctx, wire.NewID(), expired, &gen)
 		case idle:
 			_, _ = m.stopAttempt(ctx, wire.NewID(), "idle", func() error {
-				return m.disk.SetSuppression(suppression.SuppressedWindowID, suppression.SuppressionEnd)
+				if err := m.disk.SetSuppression(suppression.SuppressedWindowID, suppression.SuppressionEnd); err != nil {
+					return err
+				}
+				return m.recordConsumedWindowLocked(idleWin, "idle_suppressed")
 			}, "", &gen)
-		case rotate:
-			m.rotate(ctx, gen, *active, now.UTC)
-		case serviceRotate:
-			_ = m.rollIngress(ctx, gen, *active, m.Snapshot().Policy, false)
+		case rotate && activeCopy != nil:
+			m.rotate(ctx, gen, *activeCopy, now.UTC)
+		case serviceRotate && activeCopy != nil:
+			_ = m.rollIngress(ctx, gen, *activeCopy, m.Snapshot().Policy, false)
 		}
 	}
 }
 
-func (m *Manager) rotate(ctx context.Context, gen uint64, plan lifecyclePolicy, now time.Time) {
+func (m *Manager) rotate(ctx context.Context, gen uint64, plan lifecyclePolicy, _ time.Time) {
+	sample, err := m.clock.check(false)
+	if err != nil {
+		return
+	}
+	m.serial.Lock()
 	m.mu.Lock()
 	if m.state.AuthGeneration != gen || m.state.Phase != "ready" || m.configFence != nil {
 		m.mu.Unlock()
+		m.serial.Unlock()
+		return
+	}
+	sched := plan.input.Schedule
+	if sched == nil {
+		sched = m.schedule
+	}
+	limits, err := m.recoverLimitsLocked(sched, sample)
+	if err != nil {
+		c := m.child
+		m.mu.Unlock()
+		if (errors.Is(err, ErrLockdown) || errors.Is(err, ErrClockUntrusted)) && c != nil {
+			_ = m.abort(c)
+		}
+		m.serial.Unlock()
 		return
 	}
 	old := m.state.clone()
 	m.mu.Unlock()
-	plan.input.Now = now
+	m.serial.Unlock()
+	plan.input.Now = sample.UTC
 	plan.input.State = old.RingAuthorizationState
+	if !old.Effective.Outbound {
+		plan.input.State.PerCapabilityStops.Outbound = store.RingStop{Active: true}
+	}
+	if !old.Effective.Inbound {
+		plan.input.State.PerCapabilityStops.Inbound = store.RingStop{Active: true}
+	}
+	if !old.Effective.Relay {
+		plan.input.State.PerCapabilityStops.Relay = store.RingStop{Active: true}
+	}
+	plan.input.IdentityExpiry = old.IdentityAndDirectory.KeyExpiryAt
+	plan.input.Limits = limits
 	plan.input.SliceEnd = plan.decision.SliceEnd
+	captureTemplateCeilings(plan.decision, &plan.input)
 	plan.decision = ResolveEffectivePolicy(plan.input)
 	if plan.decision.Effective != old.Effective {
 		return
 	}
 	p := old.Policy
 	d := plan.decision
-	// Reissue only the rolling rights. A bounded override is immutable
-	// and a rotation must not import different peers, aliases or leases.
-	if plan.input.Outbound == nil {
-		p.Outbound.Deadline, p.Diagnostics = d.CapabilityDeadlines.Outbound, d.DiagnosticGrant
+	// Reissue rolling wire deadlines for ALL rolling capabilities (template,
+	// >12h manual sessions, and >12h manual capability overrides) without
+	// changing IssuedAt, hard_end, capability vector, peers, aliases, or
+	// temporary Gate deadlines. Preserve unchanged shorter cutoffs verbatim.
+	rollDeadline := func(cur, next *wire.Deadline) *wire.Deadline {
+		if next == nil {
+			return nil
+		}
+		if cur != nil && cur.NotAfterUnixMS == next.NotAfterUnixMS && cur.IssuedAtUnixMS <= next.IssuedAtUnixMS {
+			return cur
+		}
+		return next
 	}
-	if plan.input.Inbound == nil {
-		p.Inbound.Deadline = d.CapabilityDeadlines.Inbound
+	changed := false
+	if nextOut := rollDeadline(p.Outbound.Deadline, d.CapabilityDeadlines.Outbound); nextOut != p.Outbound.Deadline {
+		p.Outbound.Deadline = nextOut
+		p.Diagnostics = d.DiagnosticGrant
+		changed = true
+	} else if p.Diagnostics.Deadline != nil {
+		if d.DiagnosticGrant.Deadline == nil || d.DiagnosticGrant.Deadline.NotAfterUnixMS < p.Diagnostics.Deadline.NotAfterUnixMS {
+			p.Diagnostics = d.DiagnosticGrant
+			changed = true
+		}
 	}
-	if plan.input.Relay == nil {
-		p.Relay.Deadline = d.CapabilityDeadlines.Relay
+	if nextIn := rollDeadline(p.Inbound.Deadline, d.CapabilityDeadlines.Inbound); nextIn != p.Inbound.Deadline {
+		p.Inbound.Deadline = nextIn
+		changed = true
+	}
+	if nextRel := rollDeadline(p.Relay.Deadline, d.CapabilityDeadlines.Relay); nextRel != p.Relay.Deadline {
+		p.Relay.Deadline = nextRel
+		changed = true
+	}
+	if !changed {
+		return
 	}
 	plan.update(&p)
 	_ = m.rollIngress(ctx, gen, plan, p, true)
@@ -1641,10 +2395,12 @@ func (m *Manager) baseline(g uint64) {
 		return
 	}
 	defer lock.Close()
-	cfg, err := m.loadGrantConfig(lock.Root())
+	cfg, _, err := store.LoadRingConfig(lock.Root())
 	if err != nil {
 		return
 	}
+	commit, commitErr := m.loadRingCommit()
+	committed := commitErr == nil && commit.Revision > 0 && commit.Digest == store.RingConfigDigest(cfg)
 	s, err := NewScheduleEvaluator(m.paths.StateDir, cfg)
 	if err != nil {
 		return
@@ -1655,7 +2411,7 @@ func (m *Manager) baseline(g uint64) {
 	}
 	m.serial.Lock()
 	m.mu.Lock()
-	if m.closed || m.state.AuthGeneration != g || m.state.Binding.StableID == "" || m.stopping > 0 || m.configFence != nil {
+	if m.closed || m.state.AuthGeneration != g || m.state.Binding.StableID == "" || m.stopping > 0 || m.configFence != nil || m.relayPreSleepPending || m.latchedRelayBeforeReconcile {
 		m.mu.Unlock()
 		m.serial.Unlock()
 		return
@@ -1666,7 +2422,26 @@ func (m *Manager) baseline(g uint64) {
 		m.serial.Unlock()
 		return
 	}
-	plan, err := m.baselinePolicyLocked(cfg, s, now.UTC)
+	if commitErr == nil {
+		if m.reconcileArmedTemplateLocked(cfg, commit) != nil {
+			m.mu.Unlock()
+			m.serial.Unlock()
+			return
+		}
+	}
+	if !committed {
+		_, _ = m.recoverLimitsLocked(s, now)
+		m.mu.Unlock()
+		m.serial.Unlock()
+		return
+	}
+	if !m.state.Binding.ArmedTemplateAllows(cfg) {
+		_, _ = m.recoverLimitsLocked(s, now)
+		m.mu.Unlock()
+		m.serial.Unlock()
+		return
+	}
+	plan, err := m.baselinePolicyLocked(cfg, s, now)
 	m.mu.Unlock()
 	m.serial.Unlock()
 	if err != nil || !plan.decision.ShouldRunPlugin {
@@ -1773,6 +2548,9 @@ func (m *Manager) gateBoundsLocked() GateBounds {
 		b.SessionDeadline = m.active.input.Session.Deadline
 	case m.active != nil && m.active.decision.CurrentWindow != nil:
 		b.WindowEnd = m.active.decision.CurrentWindow.EndsAt
+		if !m.active.input.TemplateCeilings[1].IsZero() {
+			b.WindowEnd = earlierEnd(b.WindowEnd, m.active.input.TemplateCeilings[1])
+		}
 	case m.active != nil && m.active.input.Inbound != nil && m.active.input.Schedule != nil:
 		b.SessionDeadline = m.active.input.Inbound.IssuedAt.Add(m.active.input.Schedule.maxSession)
 	default:
@@ -1796,8 +2574,8 @@ func (m *Manager) currentInboundConfigLocked(p wire.Policy) store.RingInboundCon
 		cfg.RingSources = store.RingSources{AllowPeers: []string{}}
 	case "restricted":
 		cfg.RingSources = store.RingSources{
-			AllowPeers: slices.Clone(p.Inbound.GlobalSourceFilter.Peers),
-			AllowTags:  slices.Clone(p.Inbound.GlobalSourceFilter.Tags),
+			AllowPeers: cloneStrings(p.Inbound.GlobalSourceFilter.Peers),
+			AllowTags:  cloneStrings(p.Inbound.GlobalSourceFilter.Tags),
 		}
 	}
 	return cfg

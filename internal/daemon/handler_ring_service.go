@@ -41,7 +41,15 @@ func OfflineRingConfigSummary(paths store.Paths, cfg store.RingConfiguration, pr
 	if !present && prior.Revision == 0 {
 		return nil, &store.RingConfigError{Code: "invalid_ring_config", Field: store.RingConfigFile, Hint: "provide a Ring declaration"}
 	}
-	p := ringConfigPublication{prior: prior, next: store.NewRingCommit(cfg, "", "")}
+	var approvalRevocations []string
+	if state != nil {
+		services, err := store.LoadRingServices(state)
+		if err != nil {
+			return nil, err
+		}
+		approvalRevocations = store.RingServiceRevocations(services.Approvals, cfg)
+	}
+	p := ringConfigPublication{config: cfg, prior: prior, next: store.NewRingCommit(cfg, "", ""), approvalRevocations: approvalRevocations}
 	out := p.summary(false)
 	out["config_present"] = present
 	out["core_required"], out["core_ready"], out["global_apply_required"] = nil, nil, nil

@@ -1,8 +1,7 @@
 package compiler
 
 import (
-	"maps"
-	"slices"
+	"sort"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/core"
@@ -39,7 +38,12 @@ func scanGeoData(topo topology) geoDataNeeds {
 
 func (n geoDataNeeds) load(cache *store.Root, fallback string) (map[string][]byte, error) {
 	geodata := make(map[string][]byte, len(n))
-	for _, file := range slices.Sorted(maps.Keys(n)) {
+	files := make([]string, 0, len(n))
+	for file := range n {
+		files = append(files, file)
+	}
+	sort.Strings(files)
+	for _, file := range files {
 		data, _, err := core.ReadGeoData(cache, fallback, file)
 		if err != nil {
 			return nil, invalidf("required %s is unreadable: %v", file, store.Redact(err.Error()))

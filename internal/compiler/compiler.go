@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -116,7 +114,12 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 		GeoDataDigests: make(map[string]string), Routes: []store.SnapshotRoute{},
 	}
 	proxies := []*yaml.Node{}
-	for _, name := range slices.Sorted(maps.Keys(subscriptions)) {
+	subNames := make([]string, 0, len(subscriptions))
+	for name := range subscriptions {
+		subNames = append(subNames, name)
+	}
+	sort.Strings(subNames)
+	for _, name := range subNames {
 		source := subscriptions[name]
 		if source.SHA256 != "" {
 			manifest.SubscriptionDigests[name] = source.SHA256
@@ -161,7 +164,12 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 			compiled.Groups = append(compiled.Groups, poolGroups...)
 		}
 		manifest.Pools = make([]store.SnapshotPool, 0, len(poolSnapshots))
-		for _, name := range slices.Sorted(maps.Keys(poolSnapshots)) {
+		poolNames := make([]string, 0, len(poolSnapshots))
+		for name := range poolSnapshots {
+			poolNames = append(poolNames, name)
+		}
+		sort.Strings(poolNames)
+		for _, name := range poolNames {
 			manifest.Pools = append(manifest.Pools, poolSnapshots[name])
 		}
 	}
@@ -188,7 +196,12 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 		if len(rsDigests) > 0 {
 			manifest.RuleSetDigests = rsDigests
 			ruleProviders = make([]yamlField, 0, len(rsDigests))
-			for _, name := range slices.Sorted(maps.Keys(rsDigests)) {
+			rsDigestNames := make([]string, 0, len(rsDigests))
+			for name := range rsDigests {
+				rsDigestNames = append(rsDigestNames, name)
+			}
+			sort.Strings(rsDigestNames)
+			for _, name := range rsDigestNames {
 				cfgRS := rsInput.MRS[name]
 				digest := rsDigests[name]
 				ruleProviders = append(ruleProviders, yamlField{
@@ -202,12 +215,18 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 				})
 			}
 		}
-		for _, name := range slices.Sorted(maps.Keys(rsInput.Inlined)) {
-			usedRuleSets = append(usedRuleSets, name)
+		inlinedNames := make([]string, 0, len(rsInput.Inlined))
+		for name := range rsInput.Inlined {
+			inlinedNames = append(inlinedNames, name)
 		}
-		for _, name := range slices.Sorted(maps.Keys(rsInput.MRS)) {
-			usedRuleSets = append(usedRuleSets, name)
+		sort.Strings(inlinedNames)
+		usedRuleSets = append(usedRuleSets, inlinedNames...)
+		mrsNames := make([]string, 0, len(rsInput.MRS))
+		for name := range rsInput.MRS {
+			mrsNames = append(mrsNames, name)
 		}
+		sort.Strings(mrsNames)
+		usedRuleSets = append(usedRuleSets, mrsNames...)
 	}
 
 	var subrules []yamlField
@@ -333,8 +352,8 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 				// The final group is always the manual selector. Its automatic
 				// child retains only ordinary candidates.
 				outer := &compiled.Groups[len(compiled.Groups)-1]
-				outer.Proxies = append(slices.Clone(outer.Proxies), store.RingProxy)
-				sr.Candidates = append(slices.Clone(candidates), store.RingTarget)
+				outer.Proxies = append(cloneStrings(outer.Proxies), store.RingProxy)
+				sr.Candidates = append(cloneStrings(candidates), store.RingTarget)
 			}
 			if r.Type == route.Pinned {
 				inbound.Proxy = target
@@ -434,7 +453,12 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 
 func buildProvenance(manifest store.RuntimeSnapshot, subscriptions map[string]sub.Subscription, subSources map[string]sub.SubscriptionSource) (store.PublicationProvenance, string, error) {
 	subs := make([]store.ProvenanceSubscription, 0, len(subscriptions))
-	for _, name := range slices.Sorted(maps.Keys(subscriptions)) {
+	subNames := make([]string, 0, len(subscriptions))
+	for name := range subscriptions {
+		subNames = append(subNames, name)
+	}
+	sort.Strings(subNames)
+	for _, name := range subNames {
 		cached := subscriptions[name]
 		decl := subSources[name]
 		nodes := make([]string, 0, len(cached.Nodes))
@@ -454,7 +478,7 @@ func buildProvenance(manifest store.RuntimeSnapshot, subscriptions map[string]su
 			Name:               r.Name,
 			Type:               r.Type,
 			EmptyRejected:      r.EmptyRejected,
-			EligibleCandidates: slices.Clone(r.Candidates),
+			EligibleCandidates: cloneStrings(r.Candidates),
 		})
 	}
 	prov := store.PublicationProvenance{
@@ -470,7 +494,7 @@ func buildProvenance(manifest store.RuntimeSnapshot, subscriptions map[string]su
 				Name:               p.Name,
 				Kind:               p.Kind,
 				EmptyRejected:      p.EmptyRejected,
-				EligibleCandidates: slices.Clone(p.Candidates),
+				EligibleCandidates: cloneStrings(p.Candidates),
 			})
 		}
 		prov.Pools = pools
@@ -526,7 +550,12 @@ func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *stor
 		}
 	}
 	if len(activeBreakers) > 0 {
-		inputs["breakers"] = strings.Join(slices.Sorted(maps.Keys(activeBreakers)), ",")
+		breakers := make([]string, 0, len(activeBreakers))
+		for name := range activeBreakers {
+			breakers = append(breakers, name)
+		}
+		sort.Strings(breakers)
+		inputs["breakers"] = strings.Join(breakers, ",")
 	}
 	data, err := store.CanonicalJSON(inputs)
 	if err != nil {
@@ -578,7 +607,14 @@ func loadSubscriptions(config, cache *store.Root, routes []route.Route, pools []
 		}
 	}
 	for _, p := range pools {
-		if route.ReservedRingName(p.Name) || slices.ContainsFunc(p.Pools, route.ReservedRingName) {
+		hasReservedChild := false
+		for _, child := range p.Pools {
+			if route.ReservedRingName(child) {
+				hasReservedChild = true
+				break
+			}
+		}
+		if route.ReservedRingName(p.Name) || hasReservedChild {
 			return nil, nil, invalidf("reserved Ring name in pool %q", p.Name)
 		}
 		if err := p.Validate(); err != nil {
@@ -608,7 +644,7 @@ func compilePool(p route.Pool, cfg store.Config, subscriptions map[string]sub.Su
 		sp.Strategy = strategy
 	}
 	if p.IsComposite() {
-		sp.ChildPools = slices.Clone(p.Pools)
+		sp.ChildPools = cloneStrings(p.Pools)
 	}
 	if tripped {
 		return sp, nil, "REJECT", nil
@@ -641,7 +677,7 @@ func compilePool(p route.Pool, cfg store.Config, subscriptions map[string]sub.Su
 		if err != nil {
 			return store.SnapshotPool{}, nil, "", err
 		}
-		sp.Members = slices.Clone(candidates)
+		sp.Members = cloneStrings(candidates)
 		sp.Candidates = candidates
 	}
 	empty := len(sp.Members) == 0
@@ -960,7 +996,12 @@ func renderConfigWithProviders(cfg store.Config, secret string, override policy.
 		{"secret", secret},
 		{"profile", map[string]bool{"store-selected": false, "store-fake-ip": false}},
 	}
-	for _, key := range slices.Sorted(maps.Keys(override)) {
+	overrideKeys := make([]string, 0, len(override))
+	for key := range override {
+		overrideKeys = append(overrideKeys, key)
+	}
+	sort.Strings(overrideKeys)
+	for _, key := range overrideKeys {
 		if key != "log-level" {
 			fields = append(fields, yamlField{key, override[key]})
 		}
@@ -1092,7 +1133,7 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 	if doc.Content[0].Kind != yaml.MappingNode || doc.Decode(&t) != nil {
 		return t, invalidf("invalid compiled Mihomo topology")
 	}
-	if !slices.Equal(t.Rules, []string{"MATCH,DIRECT"}) {
+	if !equalStrings(t.Rules, []string{"MATCH,DIRECT"}) {
 		return t, invalidf("compiled Mihomo topology requires MATCH,DIRECT global rules")
 	}
 	if len(t.Listeners) != len(routes) {
@@ -1203,13 +1244,13 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 			}
 			delete(groups, autoName)
 			expectedOuter := append([]string{autoName}, p.Members...)
-			if !exists || group.Type != "select" || !slices.Equal(group.Proxies, expectedOuter) ||
+			if !exists || group.Type != "select" || !equalStrings(group.Proxies, expectedOuter) ||
 				group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
 				return t, invalidf("missing or invalid compiled selector for pool %q", p.Name)
 			}
 			delete(groups, groupName)
 		} else {
-			if !exists || group.Type != "select" || len(group.Proxies) == 0 || !slices.Equal(group.Proxies, p.Members) ||
+			if !exists || group.Type != "select" || len(group.Proxies) == 0 || !equalStrings(group.Proxies, p.Members) ||
 				group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
 				return t, invalidf("missing or invalid compiled selector for pool %q", p.Name)
 			}
@@ -1239,14 +1280,14 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 		_, hasRing := proxies[store.RingProxy]
 		ordinary := r.Candidates
 		manual := r.Candidates
-		if index := slices.Index(r.Candidates, store.RingTarget); index >= 0 {
+		if index := indexString(r.Candidates, store.RingTarget); index >= 0 {
 			if !hasRing || r.Type != string(route.RuleRouted) || index == 0 || index != len(r.Candidates)-1 {
 				return t, invalidf("invalid Ring selector membership")
 			}
 			ordinary = r.Candidates[:index]
-			manual = append(slices.Clone(ordinary), store.RingProxy)
+			manual = append(cloneStrings(ordinary), store.RingProxy)
 		}
-		if slices.Contains(r.Candidates, store.RingProxy) {
+		if containsString(r.Candidates, store.RingProxy) {
 			return t, invalidf("invalid Ring candidate name")
 		}
 		if r.Type == string(route.Pinned) && r.GroupName == "" && hasRing {
@@ -1332,7 +1373,7 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 				}
 				delete(groups, autoName)
 				expectedOuter := append([]string{autoName}, r.Candidates...)
-				if !exists || group.Type != "select" || !slices.Equal(group.Proxies, expectedOuter) ||
+				if !exists || group.Type != "select" || !equalStrings(group.Proxies, expectedOuter) ||
 					group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
 					return t, invalidf("missing or invalid compiled selector for tiered route %q", r.Name)
 				}
@@ -1354,13 +1395,13 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 				expectedOuter := make([]string, 0, len(r.Candidates)+1)
 				expectedOuter = append(expectedOuter, autoName)
 				expectedOuter = append(expectedOuter, manual...)
-				if !exists || group.Type != "select" || !slices.Equal(group.Proxies, expectedOuter) ||
+				if !exists || group.Type != "select" || !equalStrings(group.Proxies, expectedOuter) ||
 					group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
 					return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
 				}
 				delete(groups, groupName)
 			} else {
-				if !exists || group.Type != "select" || len(group.Proxies) == 0 || !slices.Equal(group.Proxies, manual) ||
+				if !exists || group.Type != "select" || len(group.Proxies) == 0 || !equalStrings(group.Proxies, manual) ||
 					group.URL != "" || group.Interval != 0 || group.Tolerance != nil || group.Timeout != 0 || group.Lazy != nil {
 					return t, invalidf("missing or invalid compiled selector for route %q", r.Name)
 				}
@@ -1392,7 +1433,9 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 			}
 			if hasRing && !r.BreakerTripped {
 				effective := map[string]struct{}{store.RingProxy: {}}
-				maps.Copy(effective, allowed)
+				for k, v := range allowed {
+					effective[k] = v
+				}
 				allowed = effective
 			}
 			if l.Proxy != "" || l.Rule != subruleName || r.SubruleName != subruleName ||
@@ -1414,7 +1457,7 @@ func checkTopologyWithRuleSets(config []byte, routes []store.SnapshotRoute, pool
 
 func validAutoSelector(g selector, strategy string, wantProxies []string) bool {
 	return g.Type == strategy && len(g.Proxies) > 0 &&
-		slices.Equal(g.Proxies, wantProxies) &&
+		equalStrings(g.Proxies, wantProxies) &&
 		store.ValidateProbeURL(g.URL) == nil &&
 		g.Interval >= 15 && g.Interval <= 86400 &&
 		g.Timeout >= 500 && g.Timeout <= 30000 &&
@@ -1566,7 +1609,14 @@ func loadRingIntent(lock *store.ConfigLock, cfg store.Config, routes []route.Rou
 		}
 		intent.referenced = intent.referenced || r.IsRingPinned() || r.DefaultTarget == store.RingTarget
 	}
-	intent.referenced = intent.referenced || auto || slices.ContainsFunc(routing.Rules, func(r policy.PolicyRule) bool { return r.Target == store.RingTarget })
+	hasRingRule := false
+	for _, r := range routing.Rules {
+		if r.Target == store.RingTarget {
+			hasRingRule = true
+			break
+		}
+	}
+	intent.referenced = intent.referenced || auto || hasRingRule
 	if !present {
 		if intent.referenced {
 			return intent, invalidf("Ring references require config/ring.yaml")

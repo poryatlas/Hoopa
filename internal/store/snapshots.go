@@ -12,7 +12,7 @@ import (
 	"io/fs"
 	"math"
 	"path/filepath"
-	"slices"
+	"sort"
 	"strings"
 )
 
@@ -92,8 +92,8 @@ func snapshotSumsWithRuleSets(config, manifest []byte, geo, rulesets map[string]
 	for _, digest := range geo {
 		digests = append(digests, digest)
 	}
-	slices.Sort(digests)
-	for _, digest := range slices.Compact(digests) {
+	sort.Strings(digests)
+	for _, digest := range compactStrings(digests) {
 		fmt.Fprintf(&sums, "%s  ../../%s/%s\n", digest, geoBlobsDir, digest)
 	}
 	if len(rulesets) > 0 {
@@ -101,8 +101,8 @@ func snapshotSumsWithRuleSets(config, manifest []byte, geo, rulesets map[string]
 		for _, digest := range rulesets {
 			rsDigests = append(rsDigests, digest)
 		}
-		slices.Sort(rsDigests)
-		for _, digest := range slices.Compact(rsDigests) {
+		sort.Strings(rsDigests)
+		for _, digest := range compactStrings(rsDigests) {
 			fmt.Fprintf(&sums, "%s  ../../%s/%s\n", digest, rulesetBlobsDir, digest)
 		}
 	}

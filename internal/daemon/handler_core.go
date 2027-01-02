@@ -5,10 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
-	"slices"
+	"sort"
 	"strconv"
 	"time"
 
@@ -92,7 +91,12 @@ func (s *Server) coreStatus(ctx context.Context) (coreStatusResult, error) {
 
 func (s *Server) liveCoreListeners(ctx context.Context, runtime *core.CoreRuntimeState) []verifiedListener {
 	listeners := make([]verifiedListener, 0, len(s.current.Routes))
-	for _, name := range slices.Sorted(maps.Keys(s.current.Routes)) {
+	routeNames := make([]string, 0, len(s.current.Routes))
+	for name := range s.current.Routes {
+		routeNames = append(routeNames, name)
+	}
+	sort.Strings(routeNames)
+	for _, name := range routeNames {
 		r := s.current.Routes[name]
 		endpoint := store.Endpoint{Protocol: "tcp", Host: r.ListenHost, Port: r.ListenPort}
 		if owned, err := ownsListener(ctx, runtime, endpoint); err == nil && owned {

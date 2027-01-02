@@ -276,7 +276,7 @@ func TestGoldenBootstrap(t *testing.T) {
 func goldenKeys(t *testing.T) sessionKeys {
 	v := golden[helloVectors](t, "hello")
 	b := goldenBoot(t)
-	tr, err := helloTranscript(v.Challenge, v.Response, b.ParentPID, v.PluginPID, []string{"peer_tcp", "netstack_only"})
+	tr, err := helloTranscript(v.Challenge, v.Response, b.ParentPID, v.PluginPID, []string{CapabilityClockPolicyV2, "peer_tcp", "netstack_only"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -596,7 +596,7 @@ func TestGoldenLiveness(t *testing.T) {
 			}
 		})
 	}
-	if len(v.ClockSamples) != 6 {
+	if len(v.ClockSamples) != 10 {
 		t.Fatal("incomplete clock samples")
 	}
 	for _, tc := range v.ClockSamples {
@@ -604,10 +604,9 @@ func TestGoldenLiveness(t *testing.T) {
 			wall := time.Duration(tc.WallMS) * time.Millisecond
 			mono := time.Duration(tc.MonoMS) * time.Millisecond
 			boot := time.Duration(tc.BootMS) * time.Millisecond
-			trusted := wall >= 0 && mono >= 0 && boot >= 0 && (boot-mono).Abs() < 10*time.Millisecond &&
-				(wall-mono).Abs() <= 2*time.Second && (wall-boot).Abs() <= 2*time.Second
+			trusted := TrustedClockElapsed(wall, mono, boot)
 			if trusted != tc.Trusted {
-				t.Fatal("clock trust", trusted)
+				t.Fatalf("clock trust got %v (class %s), want %v", trusted, ClassifyClockElapsed(wall, mono, boot), tc.Trusted)
 			}
 		})
 	}
@@ -633,7 +632,7 @@ func TestGoldenLiveness(t *testing.T) {
 					t.Fatal("missing parent EOF", err)
 				}
 				code = "plugin_not_ready"
-			case tc.WallMS < 0 || tc.BootMS < 0 || (time.Duration(tc.WallMS-tc.BootMS)*time.Millisecond).Abs() >= 10*time.Millisecond:
+			case !TrustedClockElapsed(time.Duration(tc.WallMS)*time.Millisecond, time.Duration(tc.WallMS)*time.Millisecond, time.Duration(tc.BootMS)*time.Millisecond):
 				code = "clock_untrusted"
 			case max(tc.WallMS, tc.BootMS) >= int64(v.CutoffMS):
 				code = "request_expired"
@@ -717,7 +716,7 @@ func runGoldenChild(t *testing.T, binary string, stall bool) {
 	}
 	client, err := Hello(ctx, ClientConfig{
 		Sockets: d, PluginPID: uint32(pid), SpawnedAt: spawn, HoopaVersion: "fixture", TailscaleVersion: "v1.106.8",
-		RequiredCapabilities: []string{"peer_tcp", "netstack_only"}, DeathWriter: p.DeathWrite, OnStop: func() {},
+		RequiredCapabilities: []string{CapabilityClockPolicyV2, "peer_tcp", "netstack_only"}, DeathWriter: p.DeathWrite, OnStop: func() {},
 		VerifyPeer: func(_ *net.UnixConn, child uint32) error {
 			current, err := platform.ProcessStarttime(int(child))
 			if err != nil || current != birth || int(child) != pid {

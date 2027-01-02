@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -254,7 +253,10 @@ func (c *controlClient) callRing(ctx context.Context, op string, input any) (jso
 			input = map[string]any{"request_id": newRingRequestID()}
 		case map[string]any:
 			if id, ok := body["request_id"].(string); !ok || id == "" {
-				cloned := maps.Clone(body)
+				cloned := make(map[string]any, len(body)+1)
+				for k, v := range body {
+					cloned[k] = v
+				}
 				cloned["request_id"] = newRingRequestID()
 				input = cloned
 			}

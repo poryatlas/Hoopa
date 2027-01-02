@@ -147,9 +147,11 @@ func TestLoginFirstInteractiveConfirmation(t *testing.T) {
 		t.Fatalf("confirm: %q, %v", done.State, err)
 	}
 	a := m.Snapshot()
-	if a.Phase != "ready" || a.Binding != p.identity || a.ManualStop.Active || a.Effective != (wire.Capabilities{Outbound: true, Inbound: true}) ||
-		len(a.Inbound.ActiveLeases) != 0 || p.up.Deadline.TTLMS != uint64((45*time.Minute).Milliseconds()) {
-		t.Fatalf("unexpected policy after confirmation: phase=%s effective=%v ttl=%d", a.Phase, a.Effective, p.up.Deadline.TTLMS)
+	if a.Phase != "stopped" || a.Binding != p.identity || a.Binding.TemplateArmed || !a.ManualStop.Active ||
+		a.Desired != (wire.Capabilities{}) || a.Effective != (wire.Capabilities{}) ||
+		len(a.Inbound.ActiveLeases) != 0 || p.up.Deadline.TTLMS != uint64((5*time.Minute).Milliseconds()) {
+		t.Fatalf("unexpected policy after AuthN-only confirmation: phase=%s armed=%v manualStop=%v desired=%v effective=%v ttl=%d",
+			a.Phase, a.Binding.TemplateArmed, a.ManualStop.Active, a.Desired, a.Effective, p.up.Deadline.TTLMS)
 	}
 	if _, err := m.Login(t.Context(), accept); err == nil || p.logins != 2 {
 		t.Fatal("replayed confirmation")
@@ -157,7 +159,9 @@ func TestLoginFirstInteractiveConfirmation(t *testing.T) {
 }
 
 func TestLoginObservedBetweenUpAndLogin(t *testing.T) {
-	m, p := newEnrollment(t, "needs_login", "")
+	const yaml = "schema_version: v2\nmode: outbound-only\n"
+	m, p := newEnrollment(t, "needs_login", yaml)
+	commitRingYAMLForTest(t, m.paths, yaml, 0)
 	if err := m.SetMode(t.Context(), ModeRequest{ID: wire.NewID(), Up: true}); !errors.Is(err, ErrNeedsLogin) {
 		t.Fatal(err)
 	}
@@ -242,11 +246,12 @@ func TestLoginCannotBindUnconfirmedIdentity(t *testing.T) {
 
 func TestLoginExpectedTailnet(t *testing.T) {
 	for _, pinned := range []bool{false, true} {
-		cfg := ""
+		cfg := "schema_version: v2\nmode: outbound-only\n"
 		if pinned {
-			cfg = "schema_version: v2\nnode: {tailnet_id: tn}\n"
+			cfg = "schema_version: v2\nmode: outbound-only\nnode: {tailnet_id: tn}\n"
 		}
 		m, p := newEnrollment(t, "needs_login", cfg)
+		commitRingYAMLForTest(t, m.paths, cfg, 0)
 		if pinned {
 			if _, err := m.Login(t.Context(), LoginRequest{ID: wire.NewID()}); !errors.Is(err, ErrStopped) || p.launched.Load() != 0 {
 				t.Fatalf("direct login with pinned config: %v", err)
@@ -259,7 +264,7 @@ func TestLoginExpectedTailnet(t *testing.T) {
 		if !pinned {
 			req.ConfirmTailnet = "tn"
 		}
-		if r, err := m.Login(t.Context(), req); err != nil || r.State != "confirmed" || m.Snapshot().Binding != p.identity {
+		if r, err := m.Login(t.Context(), req); err != nil || r.State != "confirmed" || !m.Snapshot().Binding.SameIdentity(p.identity) || !m.Snapshot().Binding.TemplateArmed {
 			t.Fatalf("trusted login: %v", err)
 		}
 	}
@@ -278,8 +283,8 @@ func TestLoginDefaultRequestAndLockdown(t *testing.T) {
 	}
 	candidate, err := m.Login(t.Context(), LoginRequest{ID: wire.NewID(), Expected: 2})
 	if err != nil || candidate.State != "needs_confirmation" || candidate.AuthGeneration != 3 ||
-		p.up.Deadline.TTLMS != uint64((2*time.Hour).Milliseconds()) || m.Snapshot().Desired != (wire.Capabilities{Outbound: true}) {
-		t.Fatalf("direct login default grant: %v", err)
+		p.up.Deadline.TTLMS != uint64((5*time.Minute).Milliseconds()) || m.Snapshot().Desired != (wire.Capabilities{}) {
+		t.Fatalf("direct login AuthN-only grant: ttl=%d desired=%v err=%v", p.up.Deadline.TTLMS, m.Snapshot().Desired, err)
 	}
 	assertUnbound(t, m)
 	cancelled, err := m.CancelLogin(t.Context(), wire.NewID(), candidate.ID)

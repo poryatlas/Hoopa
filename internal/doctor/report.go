@@ -2,7 +2,6 @@
 package doctor
 
 import (
-	"slices"
 	"sort"
 	"time"
 
@@ -188,7 +187,7 @@ func (r *Report) Reduce() Outcome {
 	if r.Notify != nil {
 		warning = r.Notify.State == "config_error" || r.Notify.Failed > 0 || r.Notify.Retrying > 0
 	}
-	inconclusive = slices.Contains(r.Advisories, "publication_changed") || slices.Contains(r.Advisories, "timeout")
+	inconclusive = containsString(r.Advisories, "publication_changed") || containsString(r.Advisories, "timeout")
 	for _, h := range r.Subscriptions {
 		warning = warning || h.Warning()
 	}

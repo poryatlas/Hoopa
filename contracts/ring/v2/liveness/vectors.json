@@ -93,7 +93,7 @@
     {
       "name": "masked_suspend",
       "wallMS": 1000,
-      "bootMS": 1010,
+      "bootMS": 1250,
       "error": "clock_untrusted"
     },
     {
@@ -123,6 +123,48 @@
   ],
   "clockSamples": [
     {
+      "name": "gap_9ms",
+      "wallMS": 1009,
+      "monoMS": 1000,
+      "bootMS": 1009,
+      "trusted": true
+    },
+    {
+      "name": "gap_10ms",
+      "wallMS": 1010,
+      "monoMS": 1000,
+      "bootMS": 1010,
+      "trusted": true
+    },
+    {
+      "name": "gap_249ms",
+      "wallMS": 1249,
+      "monoMS": 1000,
+      "bootMS": 1249,
+      "trusted": true
+    },
+    {
+      "name": "gap_250ms",
+      "wallMS": 1250,
+      "monoMS": 1000,
+      "bootMS": 1250,
+      "trusted": false
+    },
+    {
+      "name": "gap_500ms",
+      "wallMS": 1500,
+      "monoMS": 1000,
+      "bootMS": 1500,
+      "trusted": false
+    },
+    {
+      "name": "masked_250ms",
+      "wallMS": 1000,
+      "monoMS": 1000,
+      "bootMS": 1250,
+      "trusted": false
+    },
+    {
       "name": "drift_limit",
       "wallMS": 1000,
       "monoMS": 3000,
@@ -137,25 +179,11 @@
       "trusted": false
     },
     {
-      "name": "short_suspend",
-      "wallMS": 1010,
+      "name": "utc_backward",
+      "wallMS": -1,
       "monoMS": 1000,
-      "bootMS": 1010,
+      "bootMS": 1000,
       "trusted": false
-    },
-    {
-      "name": "utc_corrected_backwards",
-      "wallMS": 900,
-      "monoMS": 1000,
-      "bootMS": 1010,
-      "trusted": false
-    },
-    {
-      "name": "sampling_tolerance",
-      "wallMS": 1000,
-      "monoMS": 1000,
-      "bootMS": 1009,
-      "trusted": true
     },
     {
       "name": "boot_lag",

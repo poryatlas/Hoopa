@@ -106,11 +106,15 @@ func (m *Manager) handleRelayIdle(owner *relayOwner, binding RelayBinding, suppr
 			m.mu.Unlock()
 			return
 		}
+		w := *m.active.decision.CurrentWindow
 		m.mu.Unlock()
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		_, _ = m.stopAttempt(ctx, wire.NewID(), "idle", func() error {
-			return m.disk.SetSuppression(suppression.SuppressedWindowID, suppression.SuppressionEnd)
+			if err := m.disk.SetSuppression(suppression.SuppressedWindowID, suppression.SuppressionEnd); err != nil {
+				return err
+			}
+			return m.recordConsumedWindowLocked(&w, "idle_suppressed")
 		}, "", &binding.AuthGeneration)
 	}()
 }
@@ -143,6 +147,8 @@ func (m *Manager) forceReapRelay(o *relayOwner, b RelayBinding, end time.Time) {
 		m.mu.Unlock()
 		return
 	}
+	m.relayPreSleepPending = true
+	_ = m.persistRelayPreSleepLocked()
 	m.blockRelayExitLocked()
 	m.fenceLocked(wire.RevokeRequest{})
 	m.state.Phase = "blocked"

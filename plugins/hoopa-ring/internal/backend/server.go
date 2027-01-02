@@ -35,9 +35,18 @@ func boundTailnet(store ipn.StateStore, expected string) (string, bool) {
 	return string(data), err == nil && ipc.ValidStableID(string(data)) && (expected == "" || expected == string(data))
 }
 
+type outboundSnapshot struct {
+	server   *tsnet.Server
+	client   *local.Client
+	expected string
+	suffix   string
+}
+
 type Server struct {
 	LabMode               bool
+	observeInterval       time.Duration
 	mu                    sync.Mutex
+	gen                   uint64
 	lock                  *os.File
 	server                *tsnet.Server
 	client                *local.Client
@@ -48,6 +57,7 @@ type Server struct {
 	// as a constraint, but require fresh approval from an unbound daemon.
 	pinned   string
 	snapshot atomic.Pointer[ipc.Identity]
+	outbound atomic.Pointer[outboundSnapshot]
 }
 
 func (s *Server) Identity() ipc.Identity {
@@ -55,6 +65,12 @@ func (s *Server) Identity() ipc.Identity {
 		return *id
 	}
 	return ipc.Identity{State: "stopped"}
+}
+
+// IdentitySnapshot returns the latest backend identity via a pure lock-free
+// atomic pointer load without acquiring s.mu.
+func (s *Server) IdentitySnapshot() ipc.Identity {
+	return s.Identity()
 }
 
 func labRoots(v ipc.Up, lab bool) (*x509.CertPool, bool) {
@@ -107,6 +123,7 @@ func (s *Server) Up(ctx context.Context, v ipc.Up) (ipc.Operation, string) {
 		}
 		x509.SetFallbackRoots(roots)
 	}
+	s.gen++
 	s.lock = f
 	s.ref, s.expected, s.suffix, s.pinned = v.Identity, v.Tailnet, suffix(v.Suffix), pinned
 	s.server = &tsnet.Server{Dir: v.Dir, Store: guarded, Hostname: v.Hostname, Port: v.Port, Tailnet: tailcfg.StableTailnetID(pinned), ControlURL: v.ControlURL, Logf: discard, UserLogf: discard}
@@ -117,6 +134,7 @@ func (s *Server) Up(ctx context.Context, v ipc.Up) (ipc.Operation, string) {
 	if err != nil {
 		return ipc.Operation{}, "plugin_not_ready"
 	}
+	s.outbound.Store(nil)
 	s.snapshot.Store(&ipc.Identity{State: "starting"})
 	if st, err := s.client.StatusWithoutPeers(ctx); err == nil && st != nil {
 		s.update(st)
@@ -170,6 +188,7 @@ func (s *Server) update(st *ipnstate.Status) {
 		id = ipc.Identity{State: "identity_mismatch"}
 	}
 	s.snapshot.Store(&id)
+	s.outbound.Store(nil)
 }
 
 func sameCandidate(a, b ipc.Identity) bool {
@@ -215,11 +234,30 @@ func (s *Server) setRunning(id ipc.Identity) {
 		id.CertDomains = nil
 	}
 	id.State, id.Match = "running", true
+	s.outbound.Store(&outboundSnapshot{
+		server:   s.server,
+		client:   s.client,
+		expected: s.expected,
+		suffix:   s.suffix,
+	})
 	s.snapshot.Store(&id)
 }
 
+func (s *Server) failLocked() {
+	prev := s.Identity().State
+	if prev == "identity_mismatch" || prev == "auth_logout" || prev == "failed" {
+		return
+	}
+	s.snapshot.Store(&ipc.Identity{State: "failed"})
+	s.outbound.Store(nil)
+}
+
 func (s *Server) observe(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
+	interval := s.observeInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -228,15 +266,25 @@ func (s *Server) observe(ctx context.Context) {
 		case <-ticker.C:
 		}
 		s.mu.Lock()
-		if s.closed || ctx.Err() != nil {
+		if s.closed || ctx.Err() != nil || s.client == nil {
 			s.mu.Unlock()
 			return
 		}
+		client := s.client
+		gen := s.gen
+		s.mu.Unlock()
+
 		check, cancel := context.WithTimeout(ctx, 2*time.Second)
-		st, err := s.client.StatusWithoutPeers(check)
+		st, err := client.StatusWithoutPeers(check)
 		cancel()
+
+		s.mu.Lock()
+		if s.closed || ctx.Err() != nil || s.gen != gen || s.client != client {
+			s.mu.Unlock()
+			return
+		}
 		if err != nil || st == nil {
-			s.snapshot.Store(&ipc.Identity{State: "failed"})
+			s.failLocked()
 		} else {
 			s.update(st)
 		}
@@ -350,7 +398,7 @@ func (s *Server) confirmLogin(ctx context.Context, v ipc.Login, observed ipc.Ide
 		return ipc.Operation{}, "operation_timeout"
 	}
 	if ipn.WriteState(s.server.Store, bindingKey, []byte(v.Confirm)) != nil {
-		s.snapshot.Store(&ipc.Identity{State: "failed"})
+		s.failLocked()
 		return ipc.Operation{}, "plugin_not_ready"
 	}
 	s.expected = v.Confirm
@@ -364,8 +412,12 @@ func (s *Server) Logout(ctx context.Context, v ipc.Logout) (string, string) {
 	if s.closed || s.client == nil || v.Identity != s.ref {
 		return "unknown", "invalid_request"
 	}
+	s.gen++
 	s.snapshot.Store(&ipc.Identity{State: "auth_logout"})
-	s.cancel()
+	s.outbound.Store(nil)
+	if s.cancel != nil {
+		s.cancel()
+	}
 	if s.server.Dir != "" && certificate.Quarantine(s.server.Dir) != nil {
 		return "unknown", ""
 	}
@@ -389,6 +441,11 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.gen++
+	if prev := s.Identity().State; prev != "identity_mismatch" && prev != "auth_logout" && prev != "failed" {
+		s.snapshot.Store(&ipc.Identity{State: "stopped"})
+	}
+	s.outbound.Store(nil)
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -401,13 +458,16 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// OutboundNode returns the already started node and its confirmed binding.
-// Reading outbound state must never implicitly start a tsnet server.
+// OutboundNode returns the already started node and its confirmed binding
+// without acquiring s.mu. Reading outbound state must never implicitly start
+// a tsnet server or block on background status RPCs.
 func (s *Server) OutboundNode() (*tsnet.Server, *local.Client, string, string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || !s.Identity().Match {
+	if !s.Identity().Match {
 		return nil, nil, "", ""
 	}
-	return s.server, s.client, s.expected, s.suffix
+	out := s.outbound.Load()
+	if out == nil {
+		return nil, nil, "", ""
+	}
+	return out.server, out.client, out.expected, out.suffix
 }

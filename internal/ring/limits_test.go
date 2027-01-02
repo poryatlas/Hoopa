@@ -25,6 +25,15 @@ func limitsPlugin() *retryTestPluginStateful {
 func limitFixture(t *testing.T, yaml string) (*Manager, *retryTestPluginStateful) {
 	t.Helper()
 	m, first := newRetryFixture(t, yaml, []time.Duration{time.Second})
+	if yaml != "" {
+		cfg, _ := commitRingYAMLForTest(t, m.paths, yaml, 0)
+		if err := m.disk.ArmTemplate(m.Snapshot().Binding, store.RingArmedTemplateFromConfig(cfg)); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		_ = m.refreshLocked()
+		m.mu.Unlock()
+	}
 	m.launch = func(context.Context) (*child, error) { return first.c, nil }
 	return m, first
 }
@@ -213,7 +222,8 @@ schedule:
 				if st := m.Snapshot(); st.Effective != (wire.Capabilities{Outbound: single}) {
 					t.Fatalf("expiry did not win tie: %v", st.Effective)
 				}
-				if err := os.WriteFile(m.paths.RingConfigPath(), []byte(edited), 0600); err != nil {
+				editedCfg, _ := commitRingYAMLForTest(t, m.paths, edited, 1)
+				if err := m.disk.ArmTemplate(m.Snapshot().Binding, store.RingArmedTemplateFromConfig(editedCfg)); err != nil {
 					t.Fatal(err)
 				}
 				m = restartLimits(t, m, 2*time.Hour)
@@ -236,9 +246,14 @@ schedule:
 
 func TestRingLimitsLoginAndInterruptedRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		m, p := newEnrollment(t, "needs_confirmation", limitsYAML+"schedule: {max_session: 45m}\n")
+		yaml := limitsYAML + "schedule: {max_session: 45m}\n"
+		m, p := newEnrollment(t, "needs_confirmation", yaml)
+		commitRingYAMLForTest(t, m.paths, yaml, 0)
 		start := time.Now().UTC()
-		login, err := m.Login(t.Context(), LoginRequest{ID: wire.NewID()})
+		if err := m.SetMode(t.Context(), ModeRequest{ID: wire.NewID(), Up: true, Mode: "bidirectional", For: 45 * time.Minute}); !errors.Is(err, ErrNeedsLogin) {
+			t.Fatal(err)
+		}
+		login, err := m.Login(t.Context(), LoginRequest{ID: wire.NewID(), Expected: 1})
 		if err != nil || login.State != "needs_confirmation" {
 			t.Fatal(login.State, err)
 		}
@@ -255,9 +270,10 @@ func TestRingLimitsLoginAndInterruptedRelease(t *testing.T) {
 		if l := readLimits(t, m); l.Session.IssuedAt != start || l.Session.Deadline != start.Add(45*time.Minute) {
 			t.Fatalf("lost initial bounded login: %+v", l)
 		}
+		// Failed first-time login must NOT arm automatic startup across restart.
 		m = restartLimits(t, m, 34*time.Minute)
-		if st := m.Snapshot(); st.Inbound.Deadline == nil || st.Inbound.Deadline.TTLMS != 600000 {
-			t.Fatalf("binding recovered without login limit: %v", st.Inbound.Deadline)
+		if st := m.Snapshot(); st.Phase != "stopped" || st.Binding.TemplateArmed || st.Effective != (wire.Capabilities{}) {
+			t.Fatalf("failed bounded login auto-started after restart: phase=%s armed=%v eff=%v", st.Phase, st.Binding.TemplateArmed, st.Effective)
 		}
 		if err := m.SetMode(t.Context(), ModeRequest{ID: wire.NewID(), Expected: m.Snapshot().AuthGeneration, Up: true}); err != nil {
 			t.Fatal(err)
@@ -271,7 +287,12 @@ func TestRingLimitsLoginAndInterruptedRelease(t *testing.T) {
 
 func TestRingLimitsFailedReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		m, p := newEnrollment(t, "running", limitsYAML+"node: {tailnet_id: tn, magic_dns_suffix: lab.ts.net}\n")
+		yaml := limitsYAML + "node: {tailnet_id: tn, magic_dns_suffix: lab.ts.net}\n"
+		m, p := newEnrollment(t, "running", yaml)
+		commitRingYAMLForTest(t, m.paths, yaml, 0)
+		if err := m.SetMode(t.Context(), ModeRequest{ID: wire.NewID(), Up: true}); err != nil {
+			t.Fatal(err)
+		}
 		grantLimit(t, m, false, time.Hour)
 		original := readLimits(t, m)
 		p.lose = "commit"
@@ -279,7 +300,7 @@ func TestRingLimitsFailedReplacement(t *testing.T) {
 		if err == nil {
 			t.Fatal("failed commit reported success")
 		}
-		if got := readLimits(t, m); got != original {
+		if got := readLimits(t, m); !got.Equal(original) {
 			t.Fatalf("lost commit released prior ceiling: %+v", got)
 		}
 		m = restartLimits(t, m, 50*time.Minute)
@@ -416,7 +437,10 @@ func TestRingLimitsClockBeforeIssue(t *testing.T) {
 
 func TestRingLimitsFirstLoginPersistenceFailure(t *testing.T) {
 	m, _ := newEnrollment(t, "needs_confirmation", limitsYAML)
-	login, err := m.Login(t.Context(), LoginRequest{ID: wire.NewID()})
+	if err := m.SetMode(t.Context(), ModeRequest{ID: wire.NewID(), Up: true, Mode: "bidirectional", For: time.Hour}); !errors.Is(err, ErrNeedsLogin) {
+		t.Fatal(err)
+	}
+	login, err := m.Login(t.Context(), LoginRequest{ID: wire.NewID(), Expected: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,14 +522,14 @@ func TestRingConfigTightensDurableSessionAtCommit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if readLimits(t, m) != prior || !reflect.DeepEqual(m.Snapshot().Policy, before.Policy) || m.gateProjection.Load() != projection {
+				if !readLimits(t, m).Equal(prior) || !reflect.DeepEqual(m.Snapshot().Policy, before.Policy) || m.gateProjection.Load() != projection {
 					t.Fatalf("planning changed installed state: limits %t policy %t projection %t; original=%+v current=%+v",
-						readLimits(t, m) != prior, !reflect.DeepEqual(m.Snapshot().Policy, before.Policy), m.gateProjection.Load() != projection, prior, readLimits(t, m))
+						!readLimits(t, m).Equal(prior), !reflect.DeepEqual(m.Snapshot().Policy, before.Policy), m.gateProjection.Load() != projection, prior, readLimits(t, m))
 				}
 				if err := m.TightenForApply(t.Context(), plan); err != nil {
 					t.Fatal(err)
 				}
-				if readLimits(t, m) != prior || m.Snapshot().ManualStop != before.ManualStop {
+				if !readLimits(t, m).Equal(prior) || m.Snapshot().ManualStop != before.ManualStop {
 					t.Fatal("precommit narrowing wrote candidate limits or stops")
 				}
 				receipt := commitIngressDeclaration(t, m, cfg)
@@ -522,11 +546,11 @@ func TestRingConfigTightensDurableSessionAtCommit(t *testing.T) {
 					state.ManualStop.Reason != "session_expired" || limits.Session != (store.RingSessionLimit{}) {
 					t.Fatalf("expired session remained authorized: %+v %+v", state.ManualStop, limits)
 				}
-				if err := m.InstallCommittedConfig(t.Context(), cfg, nil, receipt); err != nil || readLimits(t, m) != limits {
+				if err := m.InstallCommittedConfig(t.Context(), cfg, nil, receipt); err != nil || !readLimits(t, m).Equal(limits) {
 					t.Fatal("repeated receipt advanced limits", err)
 				}
 				m = restartLimits(t, m, 0)
-				if got := readLimits(t, m); got != limits {
+				if got := readLimits(t, m); !got.Equal(limits) {
 					t.Fatalf("recovery advanced settled limits: %+v", got)
 				}
 			})
@@ -541,10 +565,10 @@ func TestRingTightenLimitsPreservesScopeAndStopEvidence(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			prior := store.RingLimits{Revision: 1}
 			*capabilityLimit(&prior, name) = store.RingTimeLimit{IssuedAt: start, Deadline: start.Add(time.Hour), NextStart: start.Add(2 * time.Hour)}
-			next, stops, err := tightenLimits(prior, store.RingStop{}, store.RingCapabilityStops{}, 10*time.Minute, start.Add(5*time.Minute))
-			want := prior
+			next, stops, err := tightenLimits(prior, store.RingStop{}, store.RingCapabilityStops{}, 10*time.Minute, ClockSample{UTC: start.Add(5 * time.Minute)}, "", nil)
+			want := prior.Clone()
 			capabilityLimit(&want, name).Deadline = start.Add(10 * time.Minute)
-			if err != nil || next != want || len(stops) != 0 {
+			if err != nil || !next.Equal(want) || len(stops) != 0 {
 				t.Fatal(next, stops, err)
 			}
 			cfg := store.DefaultRingConfig()
@@ -555,7 +579,7 @@ func TestRingTightenLimitsPreservesScopeAndStopEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			state := RingAuthorizationState{RingAuthorizationState: store.RingAuthorizationState{Initialized: true}}
-			candidate, _, err := configTightening(nil, state, cfg, schedule, prior, start.Add(5*time.Minute))
+			candidate, _, err := configTightening(nil, state, cfg, schedule, prior, ClockSample{UTC: start.Add(5 * time.Minute)}, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -579,18 +603,18 @@ func TestRingTightenLimitsPreservesScopeAndStopEvidence(t *testing.T) {
 			case "relay":
 				capStops.Relay = old
 			}
-			next, stops, err = tightenLimits(prior, store.RingStop{}, capStops, 10*time.Minute, now)
-			if err != nil || next != (store.RingLimits{Revision: 1}) || len(stops) != 0 {
+			next, stops, err = tightenLimits(prior, store.RingStop{}, capStops, 10*time.Minute, ClockSample{UTC: now}, "", nil)
+			if err != nil || !next.Equal(store.RingLimits{Revision: 1}) || len(stops) != 0 {
 				t.Fatal("earlier expiry displaced stricter stop", next, stops, err)
 			}
-			_, _, err = tightenLimits(prior, store.RingStop{}, capStops, 10*time.Minute, start.Add(-time.Second))
+			_, _, err = tightenLimits(prior, store.RingStop{}, capStops, 10*time.Minute, ClockSample{UTC: start.Add(-time.Second)}, "", nil)
 			if !errors.Is(err, ErrClockUntrusted) {
 				t.Fatal("future issuance was accepted", err)
 			}
 		})
 	}
-	next, stops, err := tightenLimits(store.RingLimits{}, store.RingStop{}, store.RingCapabilityStops{}, 10*time.Minute, now)
-	if err != nil || next != (store.RingLimits{}) || len(stops) != 0 {
+	next, stops, err := tightenLimits(store.RingLimits{}, store.RingStop{}, store.RingCapabilityStops{}, 10*time.Minute, ClockSample{UTC: now}, "", nil)
+	if err != nil || !next.Equal(store.RingLimits{}) || len(stops) != 0 {
 		t.Fatal("continuous template acquired a manual timer", next, stops, err)
 	}
 }

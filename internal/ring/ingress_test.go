@@ -589,7 +589,7 @@ func TestIngressPlanUsesManagerClock(t *testing.T) {
 					t.Fatal("clock check", err)
 				}
 				next.mu.Lock()
-				plan, err := next.baselinePolicyLocked(cfg, schedule, sample.UTC)
+				plan, err := next.baselinePolicyLocked(cfg, schedule, sample)
 				gen := next.state.AuthGeneration
 				next.mu.Unlock()
 				if err != nil {

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"slices"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/envfmt"
@@ -19,7 +18,7 @@ const (
 )
 
 func (a App) runCommand(inv Invocation, args []string) error {
-	boundary := slices.Index(args, "--")
+	boundary := indexString(args, "--")
 	if boundary < 1 || strings.HasPrefix(args[0], "-") || boundary+1 >= len(args) || args[boundary+1] == "" {
 		// This usage error is part of the original v1 JSON contract.
 		return commandUsage("run requires a route and a command after --", basicRunUsage)

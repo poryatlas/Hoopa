@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"sort"
 	"strings"
 	"time"
 )
@@ -16,12 +17,44 @@ import (
 type RingApproval struct {
 	Revision       uint64 `json:"revision"`
 	ID             string `json:"id,omitempty"`
+	DigestVersion  uint8  `json:"digest_version,omitempty"`
 	PolicyDigest   string `json:"policy_digest,omitempty"`
 	IdentityDigest string `json:"identity_digest,omitempty"`
 	TargetProof    string `json:"target_proof,omitempty"`
 	FQDN           string `json:"fqdn,omitempty"`
 	Resume         string `json:"resume,omitempty"`
 	Paused         bool   `json:"paused"`
+}
+
+// RingServiceApprovalMatches verifies a stored service approval against cfg
+// using the digest version recorded when the approval was granted. Legacy v1
+// approvals (DigestVersion 0 or 1) match against RingServiceDigestV1 so
+// editing schedule.max_session invalidates legacy consent rather than silently
+// widening it; v2 approvals match against RingServiceDigestV2.
+func RingServiceApprovalMatches(a RingApproval, cfg RingConfiguration, name string) bool {
+	if a.ID == "" {
+		return false
+	}
+	if a.DigestVersion >= 2 {
+		digest := RingServiceDigestV2(cfg, name)
+		return digest != "" && a.PolicyDigest == digest
+	}
+	digest := RingServiceDigestV1(cfg, name)
+	return digest != "" && a.PolicyDigest == digest
+}
+
+// RingServiceRevocations returns the sorted list of approved service names
+// whose persisted approval no longer matches cfg under versioned digest
+// matching.
+func RingServiceRevocations(approvals map[string]RingApproval, cfg RingConfiguration) []string {
+	var revoked []string
+	for name, a := range approvals {
+		if a.ID != "" && !RingServiceApprovalMatches(a, cfg, name) {
+			revoked = append(revoked, name)
+		}
+	}
+	sort.Strings(revoked)
+	return revoked
 }
 
 type RingServiceState struct {
@@ -58,6 +91,7 @@ func (s RingServiceState) valid() bool {
 			continue
 		}
 		if _, err := hex.DecodeString(a.ID); err != nil || len(a.ID) != 32 || ids[a.ID] ||
+			(a.DigestVersion != 0 && a.DigestVersion != 2) ||
 			!IsSHA256(a.PolicyDigest) || !IsSHA256(a.IdentityDigest) || !IsSHA256(a.TargetProof) ||
 			a.Resume != "manual" && a.Resume != "when-authorized" {
 			return false

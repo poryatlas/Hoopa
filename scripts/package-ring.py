@@ -10,7 +10,7 @@ TAGS = (
     "ts_omit_advertiseroutes,ts_omit_logtail,ts_omit_netlog,ts_omit_useproxy"
 )
 CAPABILITIES = [
-    "bounded_heartbeat", "disco_ping", "https_gate", "ipn_watch", "netcheck",
+    "bounded_heartbeat", "clock_policy_v2", "disco_ping", "https_gate", "ipn_watch", "netcheck",
     "netstack_only", "peer_relay", "peer_tcp", "services", "tcp_gate",
 ]
 

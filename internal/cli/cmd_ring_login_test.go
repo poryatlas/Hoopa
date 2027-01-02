@@ -174,6 +174,9 @@ func TestRingLoginRedirectedAndJSON(t *testing.T) {
 		if exit := app.Run(append(args, "--confirm-tailnet", "tailnet-test", "--operation-id", "op-1")); exit != 0 || requests.Load() != 4 || !strings.Contains(out.String(), "confirmed") {
 			t.Fatalf("explicit confirmation exit=%d requests=%d stdout=%q", exit, requests.Load(), &out)
 		}
+		if !jsonMode && (!strings.Contains(out.String(), "stopped") || !strings.Contains(out.String(), "hoopa ring up")) {
+			t.Fatalf("human login confirmation missing AuthN-only guidance: %q", out.String())
+		}
 		if exit := app.Run([]string{"--home", home, "ring", "status", "--require-ready"}); exit != ExitRouteUnavailable || !strings.Contains(stderr.String(), "needs_confirmation") {
 			t.Fatalf("status exit=%d stderr=%q", exit, &stderr)
 		}
@@ -286,4 +289,47 @@ func readRingLoginTTY(t *testing.T, master int, until string) string {
 		output.Write(chunk[:n])
 	}
 	return output.String()
+}
+
+func TestRegressionP2_17CLILoginReportsActivePhaseForPendingUp(t *testing.T) {
+	// 1. Completing a pending `ring up` enrollment reports active authorization (phase=ready), NOT zero active capabilities.
+	homeActive := ringLoginFixture(t, func(r *http.Request, _ map[string]any) (int, any) {
+		if r.Method == http.MethodGet {
+			return 200, map[string]any{"auth_generation": 8, "phase": "needs_confirmation"}
+		}
+		return 200, map[string]any{
+			"state":        "confirmed",
+			"phase":        "ready",
+			"effective":    map[string]any{"outbound": true, "inbound": false, "relay": false},
+			"operation_id": "op-up",
+		}
+	})
+	var outActive, errActive bytes.Buffer
+	appActive := App{Stdin: ringLoginUnreadable{t}, Stdout: &outActive, Stderr: &errActive}
+	if exit := appActive.Run([]string{"--home", homeActive, "ring", "login", "--confirm-tailnet", "tailnet-test", "--operation-id", "op-up"}); exit != 0 {
+		t.Fatalf("exit=%d stderr=%q", exit, &errActive)
+	}
+	if !strings.Contains(outActive.String(), "phase=ready") || strings.Contains(outActive.String(), "zero active capabilities") {
+		t.Fatalf("pending ring up confirmation printed misleading message: %q", outActive.String())
+	}
+
+	// 2. Pure `ring login` (phase=stopped, no effective capabilities) reports stopped with zero active capabilities.
+	homeStopped := ringLoginFixture(t, func(r *http.Request, _ map[string]any) (int, any) {
+		if r.Method == http.MethodGet {
+			return 200, map[string]any{"auth_generation": 8, "phase": "needs_confirmation"}
+		}
+		return 200, map[string]any{
+			"state":        "confirmed",
+			"phase":        "stopped",
+			"operation_id": "op-login",
+		}
+	})
+	var outStopped, errStopped bytes.Buffer
+	appStopped := App{Stdin: ringLoginUnreadable{t}, Stdout: &outStopped, Stderr: &errStopped}
+	if exit := appStopped.Run([]string{"--home", homeStopped, "ring", "login", "--confirm-tailnet", "tailnet-test", "--operation-id", "op-login"}); exit != 0 {
+		t.Fatalf("exit=%d stderr=%q", exit, &errStopped)
+	}
+	if !strings.Contains(outStopped.String(), "zero active capabilities") || strings.Contains(outStopped.String(), "phase=ready") {
+		t.Fatalf("pure ring login confirmation printed unexpected message: %q", outStopped.String())
+	}
 }

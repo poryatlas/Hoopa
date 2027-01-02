@@ -182,7 +182,7 @@ func TestRingSchemaStrict(t *testing.T) {
 		"relay: {enabled: true}", "relay: {port: 0}", "relay: {port: 1023}", "relay: {static_endpoints: ['example.org:41000']}", "relay: {static_endpoints: ['localhost:2']}", "relay: {static_endpoints: ['127.0.0.1:1']}",
 		"relay: {static_endpoints: ['0.0.0.0:1']}", "relay: {static_endpoints: ['[::ffff:192.0.2.1]:1']}", "relay: {static_endpoints: ['x:0']}",
 		"relay: {static_endpoints: ['192.0.2.9:123', '192.0.2.9:123']}", "relay: {static_endpoints: ['[2001:0db8::1]:123', '[2001:db8::1]:123']}",
-		"schedule: {timezone: Local}", "schedule: {timezone: Bad/Place}", "schedule: {max_session: 13h}", "schedule: {idle_timeout: -1m}",
+		"schedule: {timezone: Local}", "schedule: {timezone: Bad/Place}", "schedule: {max_session: 73h}", "schedule: {idle_timeout: -1m}",
 		"schedule: {idle_timeout: 1.1s}", "schedule: {max_session: 1e50}", "node: {hostname: \xff}",
 	} {
 		expectRingError(t, ringHeader+body, "invalid_ring_config")

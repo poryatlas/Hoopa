@@ -7,10 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -61,7 +60,15 @@ func sortedUnion(sets ...[]string) []string {
 			names[name] = struct{}{}
 		}
 	}
-	return slices.Sorted(maps.Keys(names))
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	for name := range names {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func routeNames(routes []store.SnapshotRoute) []string {
@@ -90,8 +97,18 @@ func manifestReservedPorts(manifest store.RuntimeSnapshot) []uint16 {
 			ports = append(ports, ep.Port)
 		}
 	}
-	slices.Sort(ports)
-	return slices.Compact(ports)
+	sort.Slice(ports, func(i, j int) bool { return ports[i] < ports[j] })
+	if len(ports) <= 1 {
+		return ports
+	}
+	n := 1
+	for _, p := range ports[1:] {
+		if p != ports[n-1] {
+			ports[n] = p
+			n++
+		}
+	}
+	return ports[:n]
 }
 
 func (s *Server) priorEndpoints(runtime *core.CoreRuntimeState) []store.Endpoint {
@@ -99,7 +116,12 @@ func (s *Server) priorEndpoints(runtime *core.CoreRuntimeState) []store.Endpoint
 	if runtime != nil {
 		out = manifestEndpoints(store.RuntimeSnapshot{ControllerListen: runtime.ControllerListen})
 	}
-	for _, name := range slices.Sorted(maps.Keys(s.current.Routes)) {
+	routeNames := make([]string, 0, len(s.current.Routes))
+	for name := range s.current.Routes {
+		routeNames = append(routeNames, name)
+	}
+	sort.Strings(routeNames)
+	for _, name := range routeNames {
 		r := s.current.Routes[name]
 		out = append(out, store.Endpoint{Protocol: "tcp", Host: r.ListenHost, Port: r.ListenPort, Role: "route:" + name})
 	}
@@ -125,7 +147,11 @@ func allEndpoints(tx store.ApplyTransaction) []store.Endpoint {
 }
 
 func (s *Server) globalRoutes(tx store.ApplyTransaction) []string {
-	return sortedUnion(tx.AffectedRoutes, tx.CandidateRouteNames, slices.Sorted(maps.Keys(s.current.Routes)))
+	current := make([]string, 0, len(s.current.Routes))
+	for name := range s.current.Routes {
+		current = append(current, name)
+	}
+	return sortedUnion(tx.AffectedRoutes, tx.CandidateRouteNames, current)
 }
 
 func (s *Server) newApplyTx(manifest store.RuntimeSnapshot, candidateProvenanceID, mode string, work *activation, binary platform.FileIdentity) (store.ApplyTransaction, error) {
@@ -295,12 +321,15 @@ func (s *Server) updateTransaction(tx store.ApplyTransaction) error {
 func (s *Server) widenTransaction(ctx context.Context, tx *store.ApplyTransaction, mode string, manifest store.RuntimeSnapshot, binary platform.FileIdentity) error {
 	routes := sortedUnion(s.globalRoutes(*tx), routeNames(manifest.Routes))
 	names := sortedUnion(tx.CandidateRouteNames, routeNames(manifest.Routes))
-	additional := slices.DeleteFunc(manifestEndpoints(manifest), func(ep store.Endpoint) bool {
-		return slices.Contains(tx.CandidateEndpoints, ep)
-	})
+	var additional []store.Endpoint
+	for _, ep := range manifestEndpoints(manifest) {
+		if !containsEndpoint(tx.CandidateEndpoints, ep) {
+			additional = append(additional, ep)
+		}
+	}
 	endpoints := unionEndpoints(tx.PriorEndpoints, additional)
-	if tx.ExecMode == mode && slices.Equal(routes, tx.AffectedRoutes) &&
-		slices.Equal(names, tx.CandidateRouteNames) && slices.Equal(endpoints, tx.PriorEndpoints) &&
+	if tx.ExecMode == mode && equalStrings(routes, tx.AffectedRoutes) &&
+		equalStrings(names, tx.CandidateRouteNames) && equalEndpoints(endpoints, tx.PriorEndpoints) &&
 		(binary.Ino == 0 || (tx.ExpectedExeDev == binary.Dev && tx.ExpectedExeIno == binary.Ino)) {
 		return nil
 	}
@@ -515,6 +544,9 @@ func (s *Server) promoteRingCommit(tx store.ApplyTransaction) (*ringApplySettlem
 	if err := s.stateFileIO(ringCommitFile, stateWrite, func() error {
 		return store.FinalizeRingCommit(s.state, tx)
 	}); err != nil {
+		if matching && dirSyncUnconfirmed(err) && s.ring != nil {
+			_ = s.ring.ReconcileCommittedArmedTemplate(pending.Config)
+		}
 		return nil, err
 	}
 	if !matching {
@@ -540,6 +572,7 @@ func (s *Server) settleCommittedRing(ctx context.Context, tx store.ApplyTransact
 		}
 	}
 	if err != nil {
+		_ = s.ring.ReconcileCommittedArmedTemplate(pending.Config)
 		return err
 	}
 	s.releasePendingRingApply()
@@ -689,7 +722,7 @@ func (s *Server) noChangeRecord(work *activation, operation, outcome string, inf
 
 func unavailableState(current store.RuntimeState, health, reason string) store.RuntimeState {
 	current.CoreHealth = health
-	current.Routes = maps.Clone(current.Routes)
+	current.Routes = cloneActiveRouteStateMap(current.Routes)
 	for name, r := range current.Routes {
 		r.Status, r.Reason = "unavailable", reason
 		current.Routes[name] = r
@@ -755,7 +788,12 @@ func (s *Server) unverifiedTx(tx store.ApplyTransaction, work *activation, recov
 func (work *activation) result(record store.ApplyLastRecord, current store.RuntimeState) applyResult {
 	listeners := make([]verifiedListener, 0, len(current.Routes))
 	if record.Error == nil {
-		for _, name := range slices.Sorted(maps.Keys(current.Routes)) {
+		routeNames := make([]string, 0, len(current.Routes))
+		for name := range current.Routes {
+			routeNames = append(routeNames, name)
+		}
+		sort.Strings(routeNames)
+		for _, name := range routeNames {
 			r := current.Routes[name]
 			if r.Status == "available" {
 				listeners = append(listeners, verifiedListener{name, "tcp", r.ListenHost, r.ListenPort, r.ProxyURL, true})
@@ -778,7 +816,7 @@ func closedListeners(endpoints []store.Endpoint) []store.ClosedListener {
 			out = append(out, store.ClosedListener{Route: name, Protocol: ep.Protocol, Host: ep.Host, Port: ep.Port})
 		}
 	}
-	slices.SortStableFunc(out, func(a, b store.ClosedListener) int { return strings.Compare(a.Route, b.Route) })
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Route < out[j].Route })
 	return out
 }
 

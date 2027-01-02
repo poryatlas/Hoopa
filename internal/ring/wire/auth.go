@@ -10,7 +10,6 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,14 +74,21 @@ func helloTranscript(req HelloChallengeRequest, res HelloChallengeResponse, pare
 			return nil, ErrAuthentication
 		}
 		switch c {
-		case "bounded_heartbeat", "https_gate", "services", "peer_tcp", "netstack_only", "tcp_gate", "peer_relay", "ipn_watch", "disco_ping", "netcheck":
+		case "bounded_heartbeat", CapabilityClockPolicyV2, "https_gate", "services", "peer_tcp", "netstack_only", "tcp_gate", "peer_relay", "ipn_watch", "disco_ping", "netcheck":
 		default:
 			return nil, ErrAuthentication
 		}
 		capabilities = append(capabilities, tuple([]byte(c))...)
 	}
 	for _, c := range required {
-		if !slices.Contains(res.Capabilities, c) {
+		found := false
+		for _, cap := range res.Capabilities {
+			if cap == c {
+				found = true
+				break
+			}
+		}
+		if !found {
 			return nil, ErrAuthentication
 		}
 	}

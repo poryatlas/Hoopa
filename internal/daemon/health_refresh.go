@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -322,7 +322,13 @@ func (s *Server) runScheduledRuleSetRefresh(ctx context.Context, name string) (r
 	if err != nil {
 		return rulesetRefreshOutcome{}, err
 	}
-	idx := slices.IndexFunc(routing.RuleSets, func(rs policy.RuleSetConfig) bool { return rs.Name == name })
+	idx := -1
+	for i, rs := range routing.RuleSets {
+		if rs.Name == name {
+			idx = i
+			break
+		}
+	}
 	if idx < 0 {
 		return rulesetRefreshOutcome{}, nil
 	}
@@ -345,7 +351,13 @@ func (s *Server) runScheduledRuleSetRefresh(ctx context.Context, name string) (r
 	if err != nil {
 		return outcome, err
 	}
-	idx = slices.IndexFunc(routing.RuleSets, func(r policy.RuleSetConfig) bool { return r.Name == name })
+	idx = -1
+	for i, r := range routing.RuleSets {
+		if r.Name == name {
+			idx = i
+			break
+		}
+	}
 	if idx < 0 {
 		return outcome, nil
 	}
@@ -413,7 +425,7 @@ func (s *Server) runScheduledHealthRefresh(ctx context.Context) error {
 	if err := errors.Join(err, closeErr); err != nil {
 		return err
 	}
-	slices.Sort(files)
+	sort.Strings(files)
 	manager := s.healthSubscriptionManager()
 	for _, file := range files {
 		name, ok := strings.CutSuffix(file, ".yaml")

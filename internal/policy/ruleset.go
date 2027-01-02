@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io/fs"
 	"net/netip"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -403,7 +402,7 @@ func (m Manager) GetRuleSet(name string) (RuleSetView, error) {
 	if err != nil {
 		return RuleSetView{}, err
 	}
-	idx := slices.IndexFunc(routing.RuleSets, func(rs RuleSetConfig) bool { return rs.Name == name })
+	idx := findRuleSetIndex(routing.RuleSets, name)
 	if idx < 0 {
 		return RuleSetView{}, invalidf("ruleset %q does not exist", name)
 	}
@@ -449,7 +448,7 @@ func (m Manager) AddRuleSet(ctx context.Context, cfg RuleSetConfig, fetchNow boo
 		lock.Close()
 		return RuleSetView{}, err
 	}
-	if slices.ContainsFunc(routing.RuleSets, func(rs RuleSetConfig) bool { return rs.Name == cfg.Name }) {
+	if findRuleSetIndex(routing.RuleSets, cfg.Name) >= 0 {
 		lock.Close()
 		return RuleSetView{}, invalidf("ruleset %q already exists", cfg.Name)
 	}
@@ -482,7 +481,7 @@ func (m Manager) UpdateRuleSet(ctx context.Context, name string, update RuleSetU
 		lock.Close()
 		return RuleSetView{}, err
 	}
-	idx := slices.IndexFunc(routing.RuleSets, func(rs RuleSetConfig) bool { return rs.Name == name })
+	idx := findRuleSetIndex(routing.RuleSets, name)
 	if idx < 0 {
 		lock.Close()
 		return RuleSetView{}, invalidf("ruleset %q does not exist", name)
@@ -568,7 +567,7 @@ func (m Manager) RemoveRuleSet(name string) error {
 	if err != nil {
 		return err
 	}
-	idx := slices.IndexFunc(routing.RuleSets, func(rs RuleSetConfig) bool { return rs.Name == name })
+	idx := findRuleSetIndex(routing.RuleSets, name)
 	if idx < 0 {
 		return invalidf("ruleset %q does not exist", name)
 	}
@@ -577,7 +576,9 @@ func (m Manager) RemoveRuleSet(name string) error {
 			return invalidf("cannot remove ruleset %q: referenced by routing.yaml rules[%d]", name, i+1)
 		}
 	}
-	routing.RuleSets = slices.Delete(routing.RuleSets, idx, idx+1)
+	copy(routing.RuleSets[idx:], routing.RuleSets[idx+1:])
+	clear(routing.RuleSets[len(routing.RuleSets)-1:])
+	routing.RuleSets = routing.RuleSets[:len(routing.RuleSets)-1]
 	if err := saveRoutingPolicy(lock.Root(), routing); err != nil {
 		return err
 	}
@@ -588,6 +589,15 @@ func (m Manager) RemoveRuleSet(name string) error {
 		_, _ = cache.PruneDigestFiles(ruleSetsDir, name+".", ".mrs", "")
 	}
 	return nil
+}
+
+func findRuleSetIndex(sets []RuleSetConfig, name string) int {
+	for i, rs := range sets {
+		if rs.Name == name {
+			return i
+		}
+	}
+	return -1
 }
 
 // RefreshRuleSet fetches, validates, and atomically updates the ruleset cache.
@@ -606,7 +616,7 @@ func (m Manager) RefreshRuleSet(ctx context.Context, name string, fetchOverride 
 	if readErr != nil {
 		return RuleSetRefreshResult{}, readErr
 	}
-	idx := slices.IndexFunc(routing.RuleSets, func(rs RuleSetConfig) bool { return rs.Name == name })
+	idx := findRuleSetIndex(routing.RuleSets, name)
 	if idx < 0 {
 		return RuleSetRefreshResult{}, invalidf("ruleset %q does not exist", name)
 	}
@@ -656,7 +666,7 @@ func (m Manager) RefreshRuleSet(ctx context.Context, name string, fetchOverride 
 	if err != nil {
 		return RuleSetRefreshResult{}, err
 	}
-	curIdx := slices.IndexFunc(currentRouting.RuleSets, func(rs RuleSetConfig) bool { return rs.Name == name })
+	curIdx := findRuleSetIndex(currentRouting.RuleSets, name)
 	if curIdx < 0 {
 		return RuleSetRefreshResult{}, invalidf("ruleset %q was removed during refresh", name)
 	}

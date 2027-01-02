@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"slices"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/meter"
@@ -31,7 +30,13 @@ func RunTestSend(ctx context.Context, s *meter.Store, cfg NotifyConfig, channelN
 		return TestSendResult{}, store.ControlError("validation_failed", "built-in channel terminal-log cannot be tested via notify test",
 			map[string]any{"reason": "builtin_channel_not_testable"})
 	}
-	index := slices.IndexFunc(cfg.Channels, func(ch ChannelConfig) bool { return ch.Name == channelName })
+	index := -1
+	for i, ch := range cfg.Channels {
+		if ch.Name == channelName {
+			index = i
+			break
+		}
+	}
 	if index < 0 {
 		return TestSendResult{}, store.ControlError("not_found", "notification channel not found",
 			map[string]any{"reason": "channel_not_found"})

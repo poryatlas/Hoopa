@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,7 +83,9 @@ func routeCommand(inv Invocation, args []string) error {
 	case "show":
 		return showRoute(inv, lock, file.Routes[index])
 	case "remove":
-		file.Routes = slices.Delete(file.Routes, index, index+1)
+		copy(file.Routes[index:], file.Routes[index+1:])
+		clear(file.Routes[len(file.Routes)-1:])
+		file.Routes = file.Routes[:len(file.Routes)-1]
 		clearedDefault := cfg.DefaultRoute == name
 		retireLock, err := inv.Paths.LockSubRetireContext(context.Background(), true)
 		if err != nil {
@@ -159,7 +160,21 @@ func readRouteView(lock *store.ConfigLock, err error) (*store.ConfigLock, store.
 }
 
 func routeIndex(routes []route.Route, name string) int {
-	return slices.IndexFunc(routes, func(declared route.Route) bool { return declared.Name == name })
+	for i, declared := range routes {
+		if declared.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasPoolName(pools []route.Pool, name string) bool {
+	for _, p := range pools {
+		if p.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func openDiskRuntime(paths store.Paths) (route.DiskRuntime, error) {
@@ -186,7 +201,7 @@ func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file ro
 			return err
 		}
 		old := file.Routes[index]
-		changed = old.Ring != candidate.Ring || !slices.Equal(old.RingDomains, candidate.RingDomains)
+		changed = old.Ring != candidate.Ring || !equalStrings(old.RingDomains, candidate.RingDomains)
 	} else if err := parseRouteEdit(&candidate, op, args); err != nil {
 		return err
 	}
@@ -212,13 +227,13 @@ func editRoute(inv Invocation, lock *store.ConfigLock, cfg store.Config, file ro
 		return err
 	}
 	if add {
-		if slices.ContainsFunc(poolsFile.Pools, func(p route.Pool) bool { return p.Name == name }) {
+		if hasPoolName(poolsFile.Pools, name) {
 			return fmt.Errorf("%w: route name %q collides with pool %q", store.ErrValidation, name, name)
 		}
 	}
 	if candidate.DefaultTarget != "" && candidate.DefaultTarget != store.RingTarget && candidate.DefaultTarget != "DIRECT" && candidate.DefaultTarget != "REJECT" && candidate.DefaultTarget != "PROXY" {
-		if !slices.ContainsFunc(poolsFile.Pools, func(p route.Pool) bool { return p.Name == candidate.DefaultTarget }) {
-			if slices.ContainsFunc(file.Routes, func(r route.Route) bool { return r.Name == candidate.DefaultTarget }) {
+		if !hasPoolName(poolsFile.Pools, candidate.DefaultTarget) {
+			if routeIndex(file.Routes, candidate.DefaultTarget) >= 0 {
 				return fmt.Errorf("%w: route %q default_target cannot target route %q; declare an internal pool instead", store.ErrValidation, name, candidate.DefaultTarget)
 			}
 			return fmt.Errorf("%w: route %q default_target references undeclared pool %q", store.ErrValidation, name, candidate.DefaultTarget)
@@ -613,7 +628,7 @@ func describeRoute(declared route.Route, state store.RuntimeState, tx *store.App
 	active, published := state.Routes[declared.Name]
 	if declared.Type == route.External {
 		switch {
-		case txErr != nil || (tx != nil && slices.Contains(tx.CandidateRouteNames, declared.Name)):
+		case txErr != nil || (tx != nil && containsString(tx.CandidateRouteNames, declared.Name)):
 			entry.Status, entry.Reason = "unavailable", "apply_in_progress"
 		case published && route.Type(active.Type) != declared.Type:
 			entry.Status, entry.Reason = "unavailable", "route_type_conflict"

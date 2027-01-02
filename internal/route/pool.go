@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 
@@ -225,7 +224,11 @@ func ValidatePoolsWithTailscale(pools []Pool, routes []Route, subscriptions map[
 // TopologicalPools returns pools ordered leaves-first (dependencies before dependents),
 // with deterministic alphabetical order among peers.
 func TopologicalPools(pools []Pool) ([]Pool, error) {
-	sorted := slices.Clone(pools)
+	var sorted []Pool
+	if pools != nil {
+		sorted = make([]Pool, len(pools))
+		copy(sorted, pools)
+	}
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 	byName := make(map[string]Pool, len(sorted))
 	for _, p := range sorted {
@@ -298,13 +301,13 @@ func validateFilterWithTailscale(owner string, filter Filter, subscriptions, tai
 	}
 	for _, node := range filter.Nodes {
 		if alias, isTS := strings.CutPrefix(node, "hoopa-ts-"); isTS && alias != "" {
-			if !slices.Contains(tailscale, alias) {
+			if !containsString(tailscale, alias) {
 				return invalidf("%s filter.nodes references undeclared tailscale outbound %q", owner, node)
 			}
 			continue
 		}
 		sub, raw, ok := strings.Cut(node, "::")
-		if !ok || strings.TrimSpace(raw) == "" || !slices.Contains(subscriptions, sub) {
+		if !ok || strings.TrimSpace(raw) == "" || !containsString(subscriptions, sub) {
 			return invalidf("%s filter.nodes requires <subscription>::<node> in a declared subscription", owner)
 		}
 	}

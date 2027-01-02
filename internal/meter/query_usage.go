@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
-	"slices"
 	"sort"
 	"time"
 )
@@ -348,7 +347,14 @@ func QueryUsage(ctx context.Context, db *sql.DB, opts UsageQueryOptions) (UsageR
 	default:
 		return UsageResponse{}, fmt.Errorf("invalid usage window %q", opts.Window)
 	}
-	if opts.By != "summary" && opts.By != "pool" && !slices.Contains(dimensions[1:], opts.By) {
+	if opts.By != "summary" && opts.By != "pool" && func() bool {
+		for _, d := range dimensions[1:] {
+			if d == opts.By {
+				return false
+			}
+		}
+		return true
+	}() {
 		return UsageResponse{}, fmt.Errorf("invalid usage dimension %q", opts.By)
 	}
 	switch opts.Timezone {

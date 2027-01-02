@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -89,7 +88,11 @@ func PreflightRing(c store.RingConfiguration, denied []uint16, active []wire.Lea
 		}
 		return nil
 	}
-	live := slices.Clone(active)
+	var live []wire.Lease
+	if active != nil {
+		live = make([]wire.Lease, len(active))
+		copy(live, active)
+	}
 	for i := range live {
 		live[i].SourceFilters[0] = global
 	}
@@ -115,7 +118,8 @@ func PreflightRing(c store.RingConfiguration, denied []uint16, active []wire.Lea
 	}
 	// A still-published service is replaced by its declaration, not counted
 	// twice. Other services and Gates may not claim its name or either port.
-	proposed := slices.Clone(declared)
+	proposed := make([]wire.Lease, len(declared))
+	copy(proposed, declared)
 	for _, l := range live {
 		conflicts := func(name string, listen uint16, target string) bool {
 			return l.GateName == name || l.ListenPort == listen || targetPort(l.Target) == listen || targetPort(target) == l.ListenPort

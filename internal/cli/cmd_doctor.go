@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -41,7 +40,7 @@ type doctorOptions struct {
 func parseDoctor(args []string) (doctorOptions, error) {
 	o := doctorOptions{mode: "inspect", timeout: 10 * time.Second}
 	invalid := commandUsage("Invalid doctor arguments", "hoopa doctor --help")
-	boundary := slices.Index(args, "--")
+	boundary := indexString(args, "--")
 	flagArgs := args
 	if boundary >= 0 {
 		flagArgs = args[:boundary]

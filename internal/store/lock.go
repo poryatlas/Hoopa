@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -600,10 +599,14 @@ func routesWithout(root *Root, name string) ([]byte, bool, error) {
 		return nil, false, invalidf("routes.yaml must contain route mappings")
 	}
 	count := len(doc.Routes)
-	doc.Routes = slices.DeleteFunc(doc.Routes, func(route map[string]any) bool {
+	kept := doc.Routes[:0]
+	for _, route := range doc.Routes {
 		routeName, _ := route["name"].(string)
-		return routeName == name
-	})
+		if routeName != name {
+			kept = append(kept, route)
+		}
+	}
+	doc.Routes = kept
 	if count == len(doc.Routes) {
 		return data, false, nil
 	}

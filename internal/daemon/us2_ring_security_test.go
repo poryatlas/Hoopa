@@ -71,7 +71,7 @@ func TestUS2RingSecurity(t *testing.T) {
 		t.Fatalf("stale 000 status %d", res.StatusCode)
 	}
 	cold()
-	if e := l.cliJSON(3, "ring", "relay", "on").Error; e == nil || e.Code != "capability_conflict" {
+	if e := l.cliJSON(3, "ring", "relay", "on", "--for", "1h").Error; e == nil || e.Code != "capability_conflict" {
 		t.Fatal("missing relay port accepted")
 	}
 	l.cliJSON(0, "ring", "relay", "off")
@@ -193,7 +193,7 @@ func TestRingSecurityParent(t *testing.T) {
 	m, err := ring.NewManager(paths, state, ring.Options{Binary: opts.Binary, LabControlURL: opts.URL, LabControlCAPEM: opts.CA})
 	us1Must(t, err)
 	defer m.Shutdown(context.Background())
-	us1Must(t, m.SetMode(t.Context(), ring.ModeRequest{ID: wire.NewID(), Expected: m.Snapshot().AuthGeneration, Mode: "outbound-only"}))
+	us1Must(t, m.SetMode(t.Context(), ring.ModeRequest{ID: wire.NewID(), Expected: m.Snapshot().AuthGeneration, Mode: "outbound-only", For: time.Hour}))
 	fmt.Println(m.Snapshot().PluginPID)
 	_, _ = io.Copy(io.Discard, os.Stdin)
 }
@@ -341,7 +341,7 @@ func (l *ringLab) preempt(pub *ringPublication, opts ring.Options) {
 		t.Cleanup(func() { m.Shutdown(context.Background()) })
 		pub.manager.Store(m)
 		set := func(mode string) error {
-			return m.SetMode(t.Context(), ring.ModeRequest{ID: wire.NewID(), Expected: m.Snapshot().AuthGeneration, Mode: mode})
+			return m.SetMode(t.Context(), ring.ModeRequest{ID: wire.NewID(), Expected: m.Snapshot().AuthGeneration, Mode: mode, For: time.Hour})
 		}
 		us1Must(t, set("outbound-only"))
 		_, ended := l.frames(l.pinned, dbName)

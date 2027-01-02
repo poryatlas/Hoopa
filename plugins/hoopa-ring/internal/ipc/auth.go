@@ -139,6 +139,7 @@ func (s *Server) hello(conn uint64, body []byte, now sample) (any, string) {
 		ack := mac(s.keys.response, "hoopa-ring/2/hello", "ack", "plugin", s.transcript)
 		s.confirmed = true
 		s.arm(after(now, lifetime), now)
+		s.publishAdmissionLocked(now)
 		return envelope{Protocol: Protocol, ID: NewID(), Instance: s.instance, OK: true, Result: object{"nonce_proof": encode(ack)}}, ""
 	}
 	return nil, "invalid_request"

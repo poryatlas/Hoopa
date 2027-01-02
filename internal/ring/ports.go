@@ -3,7 +3,7 @@ package ring
 import (
 	"errors"
 	"net/netip"
-	"slices"
+	"sort"
 )
 
 var ErrReservedPort = errors.New("reserved_port")
@@ -23,8 +23,15 @@ func ComputeDeniedTargets(in PortReservationInput) []uint16 {
 	ports = append(ports, in.RouteListenerPorts...)
 	ports = append(ports, in.GateListenPorts...)
 	ports = append(ports, in.Reserved...)
-	slices.Sort(ports)
-	ports = slices.Compact(ports)
+	sort.Slice(ports, func(i, j int) bool { return ports[i] < ports[j] })
+	n := 1
+	for _, p := range ports[1:] {
+		if p != ports[n-1] {
+			ports[n] = p
+			n++
+		}
+	}
+	ports = ports[:n]
 	if ports[0] == 0 {
 		ports = ports[1:]
 	}
@@ -35,7 +42,7 @@ func ValidateGateTarget(target string, denied []uint16) (netip.AddrPort, error) 
 	ap, err := netip.ParseAddrPort(target)
 	if err != nil || ap.String() != target || ap.Port() == 0 ||
 		(ap.Addr().String() != "127.0.0.1" && ap.Addr() != netip.IPv6Loopback()) ||
-		denied == nil || slices.Contains(denied, ap.Port()) {
+		denied == nil || containsUint16(denied, ap.Port()) {
 		return netip.AddrPort{}, ErrReservedPort
 	}
 	return ap, nil

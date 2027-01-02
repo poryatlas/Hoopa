@@ -4,7 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/netip"
-	"slices"
+	"sort"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/core"
@@ -255,8 +255,8 @@ func ringRules(r route.Route, ordinary []CompiledRule, tripped bool) ([]Compiled
 				exact = append(exact, domain)
 			}
 		}
-		slices.Sort(exact)
-		slices.Sort(suffixes)
+		sort.Strings(exact)
+		sort.Strings(suffixes)
 		for _, domain := range exact {
 			prefix = append(prefix, CompiledRule{"ring-auto", "DOMAIN", domain, target, false})
 		}
@@ -573,16 +573,25 @@ func parsePolicyTestInput(raw string) (kind, normalized string, addr netip.Addr,
 	return "domain", domain, netip.Addr{}, nil
 }
 
+func findRouteByName(routes []route.Route, name string) int {
+	for i, r := range routes {
+		if r.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
 func selectRouteForPolicyTest(routes []route.Route, defaultRoute, requested string) (route.Route, error) {
 	if requested != "" {
-		idx := slices.IndexFunc(routes, func(r route.Route) bool { return r.Name == requested })
+		idx := findRouteByName(routes, requested)
 		if idx < 0 {
 			return route.Route{}, &route.UnavailableError{Route: requested, Code: "route_not_found"}
 		}
 		return routes[idx], nil
 	}
 	if defaultRoute != "" {
-		if idx := slices.IndexFunc(routes, func(r route.Route) bool { return r.Name == defaultRoute }); idx >= 0 {
+		if idx := findRouteByName(routes, defaultRoute); idx >= 0 {
 			return routes[idx], nil
 		}
 	}

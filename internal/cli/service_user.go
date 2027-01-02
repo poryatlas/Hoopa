@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,7 +35,7 @@ type serviceReport struct {
 func manageService(inv Invocation, args []string) error {
 	flags := commandFlags("service")
 	dry := flags.Bool("dry-run", false, "preview without calling the manager")
-	if !slices.Contains(strings.Fields("install enable disable start stop restart status uninstall"), args[0]) || flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
+	if !containsString(strings.Fields("install enable disable start stop restart status uninstall"), args[0]) || flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
 		return commandUsage("Invalid service arguments", serviceUsage)
 	}
 	r, err := userService(inv.Paths, args[0], *dry)
@@ -52,7 +51,7 @@ func manageService(inv Invocation, args []string) error {
 
 func systemdQuery(name string, args ...string) (string, error) {
 	timeout := 10 * time.Second
-	if slices.Contains(args, "stop") || slices.Contains(args, "restart") || slices.Contains(args, "start") {
+	if containsString(args, "stop") || containsString(args, "restart") || containsString(args, "start") {
 		timeout = 105 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -123,10 +122,10 @@ func userService(paths store.Paths, action string, dry bool) (serviceReport, err
 		r.Linger = state
 	}
 	refresh := func() {
-		if state, _ := run("is-active", "hoopa.service"); slices.Contains([]string{"active", "inactive", "failed", "activating", "deactivating", "reloading"}, state) {
+		if state, _ := run("is-active", "hoopa.service"); containsString([]string{"active", "inactive", "failed", "activating", "deactivating", "reloading"}, state) {
 			r.Active = state
 		}
-		if state, _ := run("is-enabled", "hoopa.service"); slices.Contains([]string{"enabled", "disabled", "static", "masked", "enabled-runtime"}, state) {
+		if state, _ := run("is-enabled", "hoopa.service"); containsString([]string{"enabled", "disabled", "static", "masked", "enabled-runtime"}, state) {
 			r.Enabled = state
 		}
 	}

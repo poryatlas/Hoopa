@@ -5,10 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"net/http"
 	"net/url"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -66,7 +65,12 @@ func (a App) breakerCommand(inv Invocation, args []string) error {
 			}
 			now := time.Now().UTC()
 			payload.Breakers = make([]store.ActiveBreaker, 0, len(st.Breakers))
-			for _, k := range slices.Sorted(maps.Keys(st.Breakers)) {
+			breakerKeys := make([]string, 0, len(st.Breakers))
+			for k := range st.Breakers {
+				breakerKeys = append(breakerKeys, k)
+			}
+			sort.Strings(breakerKeys)
+			for _, k := range breakerKeys {
 				b := st.Breakers[k]
 				if !b.ExpiresAt.IsZero() && !now.Before(b.ExpiresAt) {
 					continue

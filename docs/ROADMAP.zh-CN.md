@@ -176,6 +176,9 @@
 - **007 · 原生 HTTPS 与长期服务**
   - 保留 v2 配置与本地 `/v2/ring/*` API。守护进程和插件配套交付，使用私有 IPC v2、有界心跳状态及显式 `bounded_heartbeat`、`https_gate`、`services` 能力。激活前拒绝不兼容组合。
   - 支持独立入站提交，分别确认长期续期与域名公开，持久化停止，复核目标，恢复证书，并可撤销活跃 TCP、HTTP 和 WSS 连接。
+- **008 · Ring 会话人机工学、72h 有界会话与无计数唤醒恢复**
+  - 严格分离认证（`ring login`，`template_armed=false`）与已提交模板激活（无参 `ring up` 拒绝 `template_empty`/`outside_window`），非零手动覆盖强制 `--for`，并在 `hoopa ring status` 暴露 `hard_end`、`wire_end`、`rotate_at`、`stop_trigger_reason` 与 `clock_diagnostics`。
+  - 将 `schedule.max_session` 默认调整为 `12h`、上限提升至 `72h`（`inbound.max_ttl` 严格保持 `<= 12h`）并与提前 15 分钟轮换的 `<= 12h` 线缆切片解耦，采用 `DigestVersion: 2` 服务同意摘要，落地插件无锁 `AdmissionState`、250ms 三分支时钟策略与无计数非 Relay 有限自动恢复（Relay 严格保留三证撤权与人工重新授权），并在 IPC v2 握手协商 `"clock_policy_v2"`。
 - **持续诊断、SQLite v1→v2 隔离计量与 v0.3 安全迁移互锁**：
   - 六态路径判定、15 类确定性根因归因、L0–L6 + Relay 分层 `hoopa ring doctor`、有界多帧 `/v2/ring/watch`、脱敏告警以及与订阅计费严格隔离的 `ring` / `ring_peer` 事件作用域。
   - 强制旧版 Serve 清理互锁（`hoopa ring migrate --dry-run` / `--apply`，需过渡版封存清理回执且严禁 `--force` 绕过），门禁通过后彻底退役旧版 `hoopa tailscale` / `hoopa gate` 与外部 `tailscaled` 编排。
