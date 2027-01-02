@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -121,7 +122,7 @@ func (inv Inventory) projectPublication(ctx context.Context, manifest store.Runt
 			}
 			snap.Subscriptions = append(snap.Subscriptions, projected[name])
 		}
-		slices.SortFunc(snap.Subscriptions, func(a, b Subscription) int { return strings.Compare(a.Name, b.Name) })
+		sort.Slice(snap.Subscriptions, func(i, j int) bool { return snap.Subscriptions[i].Name < snap.Subscriptions[j].Name })
 	}
 	return nil
 }

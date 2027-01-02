@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestV3DoctorLock(t *testing.T) {
@@ -164,4 +166,86 @@ func TestV3DoctorLock(t *testing.T) {
 		}
 		t.Fatalf("mismatched state binding: %v", err)
 	}
+}
+
+func TestDaemonLockRechecksLinkCountAfterFlock(t *testing.T) {
+	const migrationBarrier = ".ring-pair-migration"
+
+	t.Run("hardlink_created_between_open_and_flock", func(t *testing.T) {
+		paths, err := ResolvePaths(filepath.Join(t.TempDir(), "home"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hookCalled := false
+		t.Cleanup(func() { beforeDaemonFlock = nil })
+		beforeDaemonFlock = func(root *Root) {
+			hookCalled = true
+			var st unix.Stat_t
+			if err := unix.Fstatat(root.FD(), daemonLockFile, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				t.Errorf("stat %s before link: %v", daemonLockFile, err)
+				return
+			}
+			if st.Nlink != 1 {
+				t.Errorf("initial Nlink = %d, want 1", st.Nlink)
+				return
+			}
+			if err := unix.Linkat(root.FD(), daemonLockFile, root.FD(), migrationBarrier, 0); err != nil {
+				t.Errorf("create migration barrier hardlink: %v", err)
+			}
+		}
+
+		lock, err := paths.LockDaemon()
+		if !hookCalled {
+			t.Fatal("beforeDaemonFlock hook did not run")
+		}
+		if lock != nil {
+			lock.Close()
+			t.Fatal("LockDaemon succeeded despite migration barrier hardlink created before flock")
+		}
+		if !errors.Is(err, ErrValidation) {
+			t.Fatalf("LockDaemon error = %v, want %v", err, ErrValidation)
+		}
+
+		// Removing the hardlink barrier allows LockDaemon to succeed again.
+		beforeDaemonFlock = nil
+		if err := os.Remove(filepath.Join(paths.StateDir, migrationBarrier)); err != nil {
+			t.Fatal(err)
+		}
+		lock, err = paths.LockDaemon()
+		if err != nil {
+			t.Fatalf("LockDaemon failed after removing migration barrier: %v", err)
+		}
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("lockfile_replaced_between_open_and_flock", func(t *testing.T) {
+		paths, err := ResolvePaths(filepath.Join(t.TempDir(), "home"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { beforeDaemonFlock = nil })
+		beforeDaemonFlock = func(root *Root) {
+			if err := unix.Unlinkat(root.FD(), daemonLockFile, 0); err != nil {
+				t.Errorf("unlink %s: %v", daemonLockFile, err)
+				return
+			}
+			fd, err := unix.Openat(root.FD(), daemonLockFile, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_CLOEXEC, uint32(PrivateFileMode))
+			if err != nil {
+				t.Errorf("recreate %s: %v", daemonLockFile, err)
+				return
+			}
+			_ = unix.Close(fd)
+		}
+
+		lock, err := paths.LockDaemon()
+		if lock != nil {
+			lock.Close()
+			t.Fatal("LockDaemon succeeded despite inode replacement before flock")
+		}
+		if !errors.Is(err, ErrValidation) {
+			t.Fatalf("LockDaemon error = %v, want %v", err, ErrValidation)
+		}
+	})
 }

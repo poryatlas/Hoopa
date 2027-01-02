@@ -27,6 +27,36 @@ hoopa breaker list --offline
 
 Offline observations report unverified live fields (such as live `effective` capabilities, `lockdown`, or active Gate counts) as `null`/`unknown` so they never falsely imply everything is stopped or unlocked. With the daemon running, use `hoopa status --require-ready --route <name>` and `hoopa ring status --require-ready --json` (exit `6` means a local prerequisite is missing or unverified).
 
+## Offline Ring pair upgrade and rollback
+
+Use this procedure for the **0.2.2 → 0.2.3** transition and its reversal in the same workspace. For a first install, verify the 0.2.3 release media, then use `hoopa deps install hoopa-ring --file "$RING_ARCHIVE"` and `hoopa deps check hoopa-ring --offline --strict`. The older `ring migrate` command handles retired external Gate configurations.
+
+1. Keep an independent management channel and stop automatic restarts. Record both versions and revisions with `hoopa version --verbose --offline`. Keep the trusted release archives. Verify each archive against independently authenticated checksums. Set `OLD_SHA` to the lowercase SHA-256 of the **extracted 0.2.2 hoopa executable** from those verified media. A digest copied from the installed receipt or an unverified local binary cannot establish trust.
+2. Set `CLI` to the absolute path of the installed, user-owned regular file named `hoopa`. Use a separate, verified 0.2.3 executable as `NEW` and the matching platform's local 0.2.3 companion tarball as `RING_ARCHIVE`. Use canonical paths without symlinks or hard links. The CLI must be mode 0700 or 0755. Its replacement is private (0700). Only its owner may write it or its parent directories. Use this procedure for a CLI dedicated to one workspace.
+3. Before rollback, run `hoopa ring service list`. Pause then disable every approved name with `hoopa ring service pause NAME` and `hoopa ring service disable NAME`. Cancel outstanding preparation with `hoopa ring operation cancel ID`. Confirm there are no pending requests, handshakes, connections or listeners. Before either switch, close remaining Gates, run `hoopa ring down`, check the status and audit, and stop the daemon and plugin. Resolve any unconfirmed revocation first. Do not use an offline status report as proof of shutdown.
+4. Run only the desired direction. Keep the same account and workspace flags or environment throughout. The command replaces the installed CLI and selects the corresponding verified plugin. It never starts either process as a daemon.
+
+Upgrade or re-upgrade with the trusted old installation still in place.
+
+```sh
+"$CLI" deps check hoopa-ring --offline --strict
+"$NEW" deps migrate hoopa-ring --to 0.2.3 --cli "$CLI" \
+  --old-cli-sha256 "$OLD_SHA" --file "$RING_ARCHIVE" --json
+"$CLI" deps check hoopa-ring --offline --strict
+```
+
+To roll back after the shutdown checks above, use the same separate 0.2.3 executable.
+
+```sh
+"$NEW" deps migrate hoopa-ring --to 0.2.2 --cli "$CLI" \
+  --old-cli-sha256 "$OLD_SHA" --json
+"$CLI" deps check hoopa-ring --offline --strict
+```
+
+The tool keeps both plugin directories. It saves the old CLI, original selection, compatible Ring declaration and migration progress privately under `state/deps/hoopa-ring/`. Rollback restores the pre-upgrade `config/ring.yaml` or its original absence. Review subsequent configuration edits before reapplying them. The procedure never restores node keys, enrollment, grants or security records from a backup. An initialized Ring stays in persistent lockdown after rollback. Check the latest stops, identity, logout and quarantine state before deliberately unlocking. Re-upgrading retains disabled services. Public certificate transparency records are permanent.
+
+**If interrupted**, keep the daemon stopped. Rerun the interrupted migration command with identical inputs. After a verified recovery point is saved, an interrupted upgrade can also return to 0.2.2 using the rollback command. Once the `.ring-pair-migration` hard-link startup barrier is created, any **newly started** 0.2.2 or 0.2.3 daemon is refused because `.daemon.lock` no longer has a link count of 1; 0.2.3 also re-verifies the single link after acquiring `flock`. Because the released 0.2.2 binary does not re-check the link count after `flock`, an old 0.2.2 daemon that already opened `.daemon.lock` **before** migration began cannot be relied upon to block itself if migration crashes and it keeps running—you **must confirm the old daemon is fully stopped and not concurrently restarted** before running `hoopa deps migrate hoopa-ring`. Never edit the lock, journal, selection or receipts. Missing or inconsistent proof requires trusted recovery media and investigation while stopped. Restart manually only after `phase=reverified` and a successful offline strict check.
+
 ## Emergency `hoopa ring lockdown` and `unlock`
 
 Whenever you suspect unintended Tailnet exposure, unexpected Gate activity, or unauthorized Peer access, trigger persistent lockdown immediately:

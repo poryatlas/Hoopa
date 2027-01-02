@@ -1,0 +1,57 @@
+package ipc
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+type serviceVectors struct {
+	Leases                                         []struct{ Lease, Hash string }
+	Invalid                                        []string
+	Inspect, Proof, Prepare, Status, Cancel, Ready string
+}
+
+func TestGoldenServices(t *testing.T) {
+	v := golden[serviceVectors](t, "services")
+	if len(v.Leases) != 6 || len(v.Invalid) != 15 {
+		t.Fatal("service fixtures")
+	}
+	for _, tc := range v.Leases {
+		var lease Lease
+		if !decode([]byte(tc.Lease), &lease) || !lease.ValidMetadata() {
+			t.Fatal("valid grant rejected")
+		}
+		raw, err := json.Marshal(lease)
+		if err != nil || string(raw) != tc.Lease {
+			t.Fatal("grant bytes", err)
+		}
+		p := golden[policyVectors](t, "policy").Policy
+		p.Inbound.Leases = []Lease{lease}
+		digest, err := PolicyHash(&p)
+		if err != nil || digest != tc.Hash {
+			t.Fatal("policy digest", digest, err)
+		}
+	}
+	for _, invalid := range v.Invalid {
+		var l Lease
+		if decode([]byte(invalid), &l) && l.ValidMetadata() {
+			t.Fatal("accepted invalid grant", invalid)
+		}
+	}
+	for _, entry := range []struct {
+		body string
+		dst  any
+	}{
+		{v.Inspect, &InspectRequest{}}, {v.Proof, &InspectResponse{}},
+		{v.Prepare, &CertificateRequest{}}, {v.Status, &CertificateRequest{}},
+		{v.Cancel, &CertificateRequest{}}, {v.Ready, &CertificateResponse{}},
+	} {
+		if !decode([]byte(entry.body), entry.dst) {
+			t.Fatal("invalid schema", entry.body)
+		}
+		raw, err := json.Marshal(entry.dst)
+		if err != nil || string(raw) != entry.body {
+			t.Fatal("serialization", err)
+		}
+	}
+}

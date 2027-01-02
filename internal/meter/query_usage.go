@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
+	"sort"
 	"time"
 )
 
@@ -696,7 +696,8 @@ func (r *UsageResponse) readItems(ctx context.Context, tx *sql.Tx, useHourly boo
 			return err
 		}
 	}
-	slices.SortFunc(r.Items, func(a, b UsageItem) int {
+	sort.Slice(r.Items, func(i, j int) bool {
+		a, b := r.Items[i], r.Items[j]
 		var aBytes, bBytes int64 = -1, -1
 		if a.TotalBytes != nil {
 			aBytes = *a.TotalBytes
@@ -705,14 +706,12 @@ func (r *UsageResponse) readItems(ctx context.Context, tx *sql.Tx, useHourly boo
 			bBytes = *b.TotalBytes
 		}
 		switch {
-		case aBytes > bBytes:
-			return -1
-		case aBytes < bBytes:
-			return 1
+		case aBytes != bBytes:
+			return aBytes > bBytes
 		case a.Key != b.Key:
-			return strings.Compare(a.Key, b.Key)
+			return a.Key < b.Key
 		default:
-			return strings.Compare(a.TrafficClass, b.TrafficClass)
+			return a.TrafficClass < b.TrafficClass
 		}
 	})
 	if top > 0 && len(r.Items) > top {
@@ -880,15 +879,13 @@ func (r *UsageResponse) readTrend(ctx context.Context, tx *sql.Tx, trend string,
 	for k := range byBucket {
 		keys = append(keys, k)
 	}
-	slices.SortFunc(keys, func(a, b string) int {
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
 		ta, tb := byBucket[a].minTS, byBucket[b].minTS
 		if !ta.IsZero() && !tb.IsZero() && !ta.Equal(tb) {
-			if ta.Before(tb) {
-				return -1
-			}
-			return 1
+			return ta.Before(tb)
 		}
-		return strings.Compare(a, b)
+		return a < b
 	})
 	r.Trend = make([]UsageTrendPoint, 0, len(keys))
 	for _, k := range keys {

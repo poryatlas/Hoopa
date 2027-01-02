@@ -7,6 +7,8 @@
   <a href="README.md">English</a> · 简体中文
 </p>
 
+**007 · v1.0 入站扩展（开发中）**　默认关闭。临时 Gate 仍默认 TCP，最长 12 小时。显式登记并批准的服务使用可撤销的有限授权。两种入口均可选择单目标 HTTPS。取证须确认绑定节点的完整域名，该名称会写入公开证书透明度日志。仅限 Tailnet，保留已有配对。 [范围与验收](specs/007-ring-https-services/spec.md) · [Ring 服务与 T3 路由](docs/RING-SERVICES.zh-CN.md)
+
 ## 安装预编译包
 
 Hoopa v1.0 将 **Linux（`amd64`、`arm64`）** 与 **macOS（`darwin/arm64`、`darwin/amd64`）** 同步作为一等目标平台，全程零宿主机 TUN、零 VPN 驱动、零管理员权限要求。macOS 采用前台守护进程托管（`hoopa daemon run`，不自动安装 LaunchAgent）；Linux 同时支持前台运行与可选 `systemd --user` 用户服务。
@@ -103,7 +105,7 @@ Tier 1 需要 `/bin/bash` 和 `/bin/zsh` 运行原生 Shell 测试（若 `PATH` 
 
 | 层级 | 验证范围 |
 | --- | --- |
-| **Tier 1 — 离线单元、契约、金标与迁移门禁** | 通过 `scripts/offline-gate.sh` 在两个 Go `1.27.4` 模块上纯离线运行（校验根模块零 `tailscale.com`、共享 `contracts/ring/v1/` 金标、分 OS `scripts/check-test-evidence.py --mode tier1 --os linux\|darwin`、插件发布标签测试与四目标 `CGO_ENABLED=0` 构建），并配合 `scripts/bench-footprint.sh` 检验 SC-001 体积/冷启动/RSS 预算。 |
+| **Tier 1 — 离线单元、契约、金标与迁移门禁** | 通过 `scripts/offline-gate.sh` 在两个 Go `1.27.4` 模块上纯离线运行（校验根模块零 `tailscale.com`、共享 `contracts/ring/v2/` 金标、分 OS `scripts/check-test-evidence.py --mode tier1 --os linux\|darwin`、插件发布标签测试与四目标 `CGO_ENABLED=0` 构建），并配合 `scripts/bench-footprint.sh` 检验 SC-001 体积/冷启动/RSS 预算。 |
 | **Tier 2 — 隔离本地多进程集成测试** | 使用官方未修改 Mihomo `v1.19.36`、发布标签 `hoopa-ring` 与仅回环的 `plugins/hoopa-ring/cmd/hoopa-ring-lab-control`，零公网访问。通过 `scripts/check-test-evidence.py --mode tier2 --os linux\|darwin` 与 `--mode tier2-ring` 校验。 |
 | **Tier 3 — Linux 与 macOS 双架构真机主机验收** | 在每个声称支持的目标硬件上原生运行：Linux（`amd64`/`arm64`，`netns-lo-only`，`--mode tier3-linux`）与 macOS（`arm64`/`amd64`，`loopback-control+socket-audit`，`--mode tier3-darwin`）。交叉编译与 Rosetta 不计为原生验证，未实测目标保持标注预览/未验证。 |
 | **Tier 4 — 按需授权的外网与真实 Tailnet 验证** | 在离线 CI 之外按需手动验证，涵盖真实订阅、真实 Tailnet（含三节点 Peer Relay 与真实 NAT/DERP）、真实 Webhook 或真实 AI Agent。与其他层级分列报告，未实际执行绝不宣称通过。 |
@@ -235,9 +237,10 @@ hoopa deps check hoopa-ring --strict
    - **实时选择器切换**：在启用了 `ring: auto` 的规则分流路由上，通过 `hoopa select <route> ring` 随时切入或切出 `ring`，不中断其他路由的活跃流。
    - **专属隔离出口（`pinned` + `target: ring`）**：将该端口所有非回环流量严格限定为获授权的 Tailnet Peer（`hoopa route add private-net --type pinned --port 28081 --target ring`）。
    - 执行三态 `outbound.allowed_peers` 白名单（省略/`null` = 当前可见 Peer，显式空数组 `[]` = 全部拒绝，非空列表 = 精确稳定 Peer ID），且纯 netstack 拨号、绝不回退宿主机网络、宿主机 DNS 或订阅代理。
-2. **入站 TCP Gate（`Expose`）—— 限时本地回环暴露**：
+2. **入站 Gate 与服务（`Expose`）**：
    - 通过 `hoopa ring open|list|extend|close|audit`（或 `config/ring.yaml` 中的复用预设）将本机回环 TCP 服务（`127.0.0.1:<port>` 或 `[::1]:<port>`）限时暴露给获授权的 Tailnet Peer。
-   - 强制有界 TTL（默认 `2h`、上限 `12h`）、三层 `WhoIs` 来源白名单交集（全局、预设、命令行三层同时命中，三层全省略或任一层显式为空均拒绝）、修订号 CAS 保护（`--lease-id` / `--revision`）以及保留端口禁区（严禁暴露 Hoopa Control API、受管代理/控制器/DNS 端口或 Relay/插件端口）。
+   - 临时 TCP Gate 强制有界 TTL（默认 `2h`、上限 `12h`）、三层 `WhoIs` 来源白名单交集（全局、预设、命令行三层同时命中，三层全省略或任一层显式为空均拒绝）、修订号 CAS 保护（`--lease-id` / `--revision`）以及保留端口禁区（严禁暴露 Hoopa Control API、受管代理/控制器/DNS 端口或 Relay/插件端口）。
+   - 显式指定 `--protocol https` 可由 Ring 终止 TLS，将 HTTP 请求和 WSS 升级转发到单个回环应用。长期 TCP 或 HTTPS 服务需在 `inbound.services` 声明并单独批准。两种期限均受来源和端口限制。
 3. **可选私有 Peer Relay（`Relay`）**：
    - 需在 `config/ring.yaml` 中显式启用 `relay.enabled: true`、指定独立 UDP 端口（`1024-65535`）并在 Tailnet 授予 `tailscale.com/cap/relay` Grant（`hoopa ring relay on|off|status` 或 `enable|disable`）；支持在 `outbound` 与 `inbound` 全关时以 `relay-only` 模式独立运行。
    - 关闭或锁定时强制三证撤权确认（零活跃会话、回读 `RelayServerPort == nil`、OS 级 UDP 端口释放），并强制要求已验证的操作系统预睡眠阻断能力——凡无法证明预睡眠三证撤权的主机，启用前直接 Fail-Closed 拒绝并返回 `relay_suspend_guard_unavailable`（退出码 6）。
@@ -254,7 +257,7 @@ hoopa deps check hoopa-ring --strict
   3. 当前定时窗内的静默自动停机抑制（`schedule.idle_timeout`，同窗重启不误复活）>
   4. 有界临时覆盖（`--for <dur>`，不改写 `config/ring.yaml`）>
   5. 周期性 IANA 时区/夏令时定时窗（`config/ring.yaml` 中的 `schedule.windows`）。
-  双时钟休眠/唤醒保护会在主机休眠跨过截止时间或发生不可信时钟跳变时立即拒转发（`clock_untrusted`）；处于 `stopped` 时，普通代理请求绝不会触发静默冷唤醒。
+  Ring 核对墙钟、单调时钟与包含休眠的经过时间。主机休眠跨过截止时间或发生不可信时钟跳变时立即拒转发（`clock_untrusted`）；处于 `stopped` 时，普通代理请求绝不会触发静默冷唤醒。
 
 ### Ring 首次登录
 
@@ -264,7 +267,13 @@ hoopa deps check hoopa-ring --strict
 
 取消会停止本机的绑定流程。若浏览器已完成登录，下次运行 `hoopa ring login` 时可能仍会显示同一网络。若选错网络，请在等待确认时另开终端运行 `hoopa ring logout`，然后重新登录。
 
-没有 TTY 或使用 `--json` 时，登录命令会立即返回。在浏览器完成登录后，再次运行 `hoopa ring login` 或 `hoopa ring login --json` 查看候选网络，并运行 `hoopa ring login --confirm-tailnet <tailnet-id> --operation-id <operation-id>`，填入已核实的 StableID 和同一次响应中的 `operation_id`。常规状态只显示登录阶段和操作 ID。状态和日志均不记录一次性链接或认证密钥。入站 TCP Gate 仍需单独打开。
+没有 TTY 或使用 `--json` 时，登录命令会立即返回。在浏览器完成登录后，再次运行 `hoopa ring login` 或 `hoopa ring login --json` 查看候选网络，并运行 `hoopa ring login --confirm-tailnet <tailnet-id> --operation-id <operation-id>`，填入已核实的 StableID 和同一次响应中的 `operation_id`。常规状态只显示登录阶段和操作 ID。状态和日志均不记录一次性链接或认证密钥。入站访问仍需单独授权。
+
+### 选择入站期限
+
+临时 TCP Gate 沿用 `hoopa ring open`。仅指定 443 端口不会启用 HTTPS。使用长期服务时，先审阅 `hoopa ring apply --dry-run --json`，再用 `hoopa ring apply` 提交符合条件的入站变更。独立纯入站主机无需 Mihomo。Ring 获得授权后，查看 `hoopa ring service plan NAME --json`，核对目标与来源后才用 `--confirm-long-lived` 批准续期。HTTPS 还须通过 `--confirm-fqdn` 确认已核对的完整域名，临时 Gate 也一样。
+
+参阅[配置与批准示例](docs/LINUX-SSH.zh-CN.md#批准-ring-长期服务或预览临时-https-gate)和[就绪检查、恢复与已有 T3 路由](docs/RING-SERVICES.zh-CN.md)。
 
 ### 分层诊断、实时监控与隔离计量
 

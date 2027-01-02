@@ -24,6 +24,10 @@ import (
 // initial immutable telemetry-ro.db image, and starts the background snapshot
 // publisher loop. It runs strictly OUTSIDE runtimeMu, .config.lock, and probeBudgetMu.
 func (s *Server) startTelemetry(ctx context.Context) error {
+	return s.startTelemetryAfter(ctx, nil)
+}
+
+func (s *Server) startTelemetryAfter(ctx context.Context, startupDone <-chan struct{}) error {
 	if s.telemetry != nil {
 		return nil
 	}
@@ -86,15 +90,28 @@ func (s *Server) startTelemetry(ctx context.Context) error {
 	if publishInterval <= 0 {
 		publishInterval = 5 * time.Second
 	}
-	s.telemetryWG.Add(8)
-	go s.roPublishLoop(publishInterval)
-	go s.telemetryLoop(cfg.EffectiveMetering().Enabled)
-	go s.healthRefreshLoop()
-	go s.gfwlistRefreshLoop()
-	go s.geodataRefreshLoop()
-	go s.rulesetRefreshLoop()
-	go s.outageLoop()
-	go s.notifyEnqueueLoop()
+	workers := []func(){
+		func() { s.roPublishLoop(publishInterval) },
+		func() { s.telemetryLoop(cfg.EffectiveMetering().Enabled) },
+		s.healthRefreshLoop, s.gfwlistRefreshLoop, s.geodataRefreshLoop, s.rulesetRefreshLoop,
+		s.outageLoop, s.notifyEnqueueLoop,
+	}
+	s.telemetryWG.Add(len(workers))
+	for _, work := range workers {
+		go func() {
+			if startupDone != nil {
+				// Scheduled refreshes can dispatch an apply. Startup owns
+				// transaction recovery until the manager and core are ready.
+				select {
+				case <-startupDone:
+				case <-s.telemetryCtx.Done():
+					s.telemetryWG.Done()
+					return
+				}
+			}
+			work()
+		}()
+	}
 	return nil
 }
 

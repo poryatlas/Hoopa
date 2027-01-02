@@ -6,6 +6,8 @@ Thank you for contributing to Hoopa! This document defines our branch workflow, 
 
 ---
 
+**007 · v1.0 ingress extension (in development)** — Inbound stays off by default. Temporary Gates default to TCP and expire within 12 hours. Explicitly approved services use finite, revocable grants. Both support single-target HTTPS. Issuance requires confirmation of the bound node’s full name, which becomes public in certificate transparency logs. Access stays private to the Tailnet. Existing pairings remain intact. [Scope and acceptance](specs/007-ring-https-services/spec.md)
+
 ## 1. Quick Setup (Recommended Local Guardrails)
 
 After cloning, enable the repository's lightweight Git hooks once:
@@ -130,7 +132,7 @@ We follow **[Conventional Commits 1.0](https://www.conventionalcommits.org/)**:
   - Both Go modules pin **`go 1.27.4`**. Always run Go commands with **`GOWORK=off`**, and **never create `go.work` or `go.work.sum`** (rejected by `scripts/offline-gate.sh`).
   - **Root control-plane module (`github.com/poryatlas/hoopa`)**: all domain packages live under `internal/` (no top-level `pkg/`), built offline with `-mod=vendor`, and MUST have **zero `tailscale.com` or `plugins/hoopa-ring` imports or replacements** across `go.mod`, `vendor/modules.txt`, tests, and compiled binaries.
   - **Optional companion plugin module (`plugins/hoopa-ring/`, `github.com/poryatlas/hoopa/plugins/hoopa-ring`)**: built independently with `GOWORK=off`, `-mod=readonly`, `go mod verify`, and a dedicated pre-warmed `RING_GOMODCACHE`, linking `tailscale.com@v1.106.8` with stripped release omit tags (`ts_omit_*`).
-  - Shared IPC contracts and synthetic golden fixtures live in `contracts/ring/v1/` and must stay verified by both Go modules.
+  - Shared IPC contracts and synthetic golden fixtures live in `contracts/ring/v2/` and must stay verified by both Go modules.
   - Format both modules with `gofmt` (`gofmt -l cmd internal` and inside `plugins/hoopa-ring`).
 
 ### Four-Tier Honest Verification Model
@@ -153,7 +155,8 @@ Follow the [v1.0 Hoopa Ring & Cross-Platform quickstart](specs/006-hoopa-ring-cr
 ### Dual-Platform Build & Release Checks
 
 - **Four-target compile & metadata check (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`)**: `scripts/offline-gate.sh` cross-compiles both `hoopa` (root `-mod=vendor`, verified zero `tailscale.com` metadata via `go version -m`) and `hoopa-ring` (plugin `-mod=readonly` with release omit tags, verified `tailscale.com v1.106.8`) for all four v1.0 targets with `CGO_ENABLED=0`.
-- **Four-target release archives (`scripts/package-release.sh`)**: Run `RING_GOMODCACHE="$RING_GOMODCACHE" scripts/package-release.sh dist [vX.Y.Z]` with Go `1.27.4`, Python 3, Git, GNU/BSD tar, gzip, coreutils/`shasum`, and `file` to package committed `HEAD` sources for `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `darwin/amd64`. The script builds and packages all four `hoopa-ring` companion binaries **first** (under the 14 `ts_omit_*` release tags, excluding `hoopa-ring-lab-control`), injects their verified archive and executable SHA-256 digests into `hoopa` via `-ldflags`, verifies zero `tailscale.com` dependencies in `hoopa`, and writes all 8 `.tar.gz` bundles plus `SHA256SUMS` under `dist/`. The [Release binaries workflow](.github/workflows/linux-binaries.yml) runs `scripts/package-release.sh` to build preview artifacts on `main`, smoke-tests each archive natively across all four OS/architecture runners, and creates draft releases on matching `vX.Y.Z` tags.
+- **Four-target release archives (`scripts/package-release.sh`)**: Run `RING_GOMODCACHE="$RING_GOMODCACHE" scripts/package-release.sh dist [vX.Y.Z]` with Go `1.27.4`, Python 3, Git, GNU/BSD tar, gzip, coreutils/`shasum`, and `file` to package committed `HEAD` sources for `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `darwin/amd64`. The script builds and packages all four `hoopa-ring` companion binaries **first** (under the 13 `ts_omit_*` release tags, excluding `hoopa-ring-lab-control`), injects their verified archive and executable SHA-256 digests into `hoopa` via `-ldflags`, verifies zero `tailscale.com` dependencies in `hoopa`, and writes all 8 `.tar.gz` bundles plus `SHA256SUMS` under `dist/`. The [Release binaries workflow](.github/workflows/linux-binaries.yml) runs `scripts/package-release.sh` to build preview artifacts on `main`, smoke-tests each archive natively across all four OS/architecture runners, and creates draft releases on matching `vX.Y.Z` tags.
+  For a local preview, use `scripts/package-release.sh --working-tree dist` without a tag. The CLI and plugin share a temporary Git tree ID calculated from the staged build inputs. The CLI archive records it as `source_tree` in `BUILD-INFO`. Release builds continue to use the committed revision.
 - **v0.3 transition seal binary**: `scripts/package-transition.sh` builds a verified transition binary carrying `hoopa gate close --all --seal-migration` for controlled v0.3 → v1.0 migration testing; because v1.0 removes `internal/tailscale/` and retires `hoopa gate`, run `scripts/package-transition.sh` against a **pre-retirement commit** (before `internal/tailscale/` removal) whenever reproducing the transition seal binary.
 - **Honest platform promotion**: Before promoting a release tag for any OS/architecture, complete Tier 1–3 native checks on real hardware for that target (and explicitly label any unverified target as preview/unverified), and report Tier 4 live checks separately.
 

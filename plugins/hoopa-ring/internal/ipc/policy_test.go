@@ -3,7 +3,10 @@ package ipc
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -152,7 +155,10 @@ func TestTransactionAndPreemption(t *testing.T) {
 	}
 }
 
-type resources struct{ activating chan struct{} }
+type resources struct {
+	activating chan struct{}
+	onRevoke   func([]string)
+}
 
 func (r resources) Prepare(context.Context, uint64, Policy) string { return "" }
 func (r resources) Activate(ctx context.Context, _ uint64, _ Policy) (any, string) {
@@ -160,7 +166,10 @@ func (r resources) Activate(ctx context.Context, _ uint64, _ Policy) (any, strin
 	<-ctx.Done()
 	return nil, "operation_timeout"
 }
-func (r resources) Revoke(uint64, Capabilities, []string, []string) (any, string) {
+func (r resources) Revoke(_ uint64, _ Capabilities, _, leases []string) (any, string) {
+	if r.onRevoke != nil {
+		r.onRevoke(leases)
+	}
 	return bindings(), ""
 }
 
@@ -170,11 +179,17 @@ func TestHigherRevokeDuringActivation(t *testing.T) {
 	s.started = true
 	s.confirmed = true
 	s.live = after(now, lifetime)
+	s.leaseIDLimit = 1
 	ms := uint64(now.UnixMilli())
 	p := testPolicy(ms)
+	p.Inbound.Enabled = true
+	f := p.Inbound.Global
+	p.Inbound.Leases = []Lease{{Kind: "gate", Protocol: "tcp", ID: "staged", Revision: 1, Name: "staged", Listen: 1234,
+		Target: "127.0.0.1:444", Sources: []SourceFilter{f, f, f}, TTL: 1000, End: ms + 1000}}
 	digest, _ := PolicyHash(&p)
 	a := attempt{gen: 1, hash: digest, first: ms}
-	r := resources{make(chan struct{})}
+	var revoked []string
+	r := resources{activating: make(chan struct{}), onRevoke: func(ids []string) { revoked = ids }}
 	s.hooks.Resources = r
 	rev := Revoke{1, digest, Capabilities{}, []string{}, []string{}, false}
 	s.mu.Lock()
@@ -198,11 +213,16 @@ func TestHigherRevokeDuringActivation(t *testing.T) {
 		t.Fatal("activation missing")
 	}
 	rev.Generation = 2
+	rev.Leases = []string{"unseen"}
 	s.mu.Lock()
 	_, code := s.revoke(attempt{gen: 2, hash: digest}, rev)
+	retired := s.closed["staged"] && len(s.closed) == 1 && s.leaseIDsSealed && len(s.spent) == 0
 	s.mu.Unlock()
 	if code != "" {
 		t.Fatal(code)
+	}
+	if !retired || len(revoked) != 2 || revoked[1] != "staged" {
+		t.Fatal("superseded activation lost its reserved retirement slot", revoked)
 	}
 	select {
 	case code := <-done:
@@ -221,7 +241,7 @@ func TestLeaseConstraints(t *testing.T) {
 	p := testPolicy(ms)
 	p.Inbound.Enabled = true
 	f := p.Inbound.Global
-	l := Lease{"l1", 1, "web", 1234, "127.0.0.1:443", []SourceFilter{f, f, f}, 1000, ms + 1000}
+	l := Lease{Kind: "gate", Protocol: "tcp", ID: "l1", Revision: 1, Name: "web", Listen: 1234, Target: "127.0.0.1:443", Sources: []SourceFilter{f, f, f}, TTL: 1000, End: ms + 1000}
 	p.Inbound.Leases = []Lease{l}
 	if _, err := PolicyHash(&p); err == nil || err.Error() != "target_denied" {
 		t.Fatal(err)
@@ -241,6 +261,136 @@ func TestLeaseConstraints(t *testing.T) {
 		t.Fatal("uncapped lease")
 	}
 }
+
+func TestT19IPCLeaseIDBudget(t *testing.T) {
+	s, _ := fixture(t)
+	now := s.sample()
+	ms := uint64(now.UnixMilli())
+	s.started, s.confirmed, s.live = true, true, after(now, lifetime)
+	s.leaseIDLimit = 4
+	s.hooks.Resources = &wiringResources{}
+	proof := strings.Repeat("a", 64)
+	s.backend.(*fakeNode).id = Identity{State: "running", Match: true, TailnetID: "tailnet", SelfStableID: "self", NodeKeyHash: proof, IdentityObservedAtUnixMS: ms}
+	const holder = "holder"
+	f := testPolicy(ms).Inbound.Global
+	lease := func(id string, port uint16) Lease {
+		return Lease{Kind: "service", Protocol: "tcp", ID: id, Revision: 1, Name: id,
+			Listen: port, Target: "127.0.0.1:23000", Sources: []SourceFilter{f, f, f}, TTL: 10000, End: ms + 10000,
+			ServiceID: "svc-" + id, ServiceRevision: 1, GrantSeq: 1, TargetProof: proof}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keep := Capabilities{Outbound: true, Inbound: true}
+	turn := func(want string, retire []string, leases ...Lease) {
+		t.Helper()
+		p := testPolicy(ms)
+		p.Inbound.Enabled, p.Inbound.Leases = true, leases
+		hash, err := PolicyHash(&p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen := s.gen + 1
+		a := attempt{gen: gen, hash: hash, first: ms}
+		if _, code := s.revoke(a, Revoke{gen, hash, keep, []string{}, retire, false}); code != "" {
+			t.Fatal("revoke", code)
+		}
+		_, code := s.prepare(t.Context(), a, Prepare{gen, hash, p}, now)
+		if code != want {
+			t.Fatalf("prepare generation %d = %q, want %q", gen, code, want)
+		}
+		if code == "" {
+			permit := Permit{NewID(), s.instance, gen, hash, 500, ms + 500}
+			if _, code := s.commit(t.Context(), a, Commit{gen, hash, permit}, now); code != "" {
+				t.Fatal("commit", code)
+			}
+		}
+	}
+	active := lease(holder, 23100)
+	turn("", []string{}, active)
+	for range 25 {
+		active.Revision++
+		active.GrantSeq++
+		turn("", []string{}, active)
+		if len(s.leases) != 1 || len(s.closed) != 0 {
+			t.Fatal("rotation used another lease ID slot")
+		}
+	}
+	for i := range 3 {
+		old := lease(fmt.Sprintf("old-%d", i), uint16(23101+i))
+		turn("", []string{}, active, old)
+		turn("lease_expired", []string{old.ID}, active, old)
+	}
+	fifth := lease("fifth", 23105)
+	turn("budget_exhausted", []string{}, active, fifth)
+	active.Revision++
+	active.GrantSeq++
+	turn("", []string{"unseen-revoke"}, active)
+	if s.leases[holder].lease.Revision != active.Revision || !s.effective.Inbound || len(s.closed) != 3 || !s.leaseIDsSealed {
+		t.Fatal("budget exhaustion changed the active lease or lost retirement history")
+	}
+	turn("lease_expired", []string{}, active, lease("old-0", 23101))
+	turn("budget_exhausted", []string{}, active, fifth)
+	// Shut down with the lease budget still full and a live listener grant.
+	r, err := http.NewRequest(http.MethodPost, "http://hoopa-ring/v2/shutdown", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := s.process(attempt{gen: s.gen, id: NewID()}, r, []byte(`{"reason_code":"test"}`), nil, "", now)
+	if response.status != http.StatusAccepted || !response.exit || len(s.leases) != 0 || len(s.closed) != 4 || !s.closed[holder] {
+		t.Fatal("shutdown did not revoke the surviving lease", response.status)
+	}
+}
+
+func TestT20SpentPermitsStayWithinGeneration(t *testing.T) {
+	s, _ := fixture(t)
+	now := s.sample()
+	ms := uint64(now.UnixMilli())
+	s.started = true
+	p := testPolicy(ms)
+	hash, err := PolicyHash(&p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var previous Permit
+	for gen := uint64(1); gen <= 100; gen++ {
+		a := attempt{gen: gen, hash: hash, first: ms}
+		rev := Revoke{gen, hash, p.vector(), []string{}, []string{}, false}
+		if _, code := s.revoke(a, rev); code != "" || len(s.spent) != 0 {
+			t.Fatalf("generation %d: revoke %q, spent records %d", gen, code, len(s.spent))
+		}
+		if _, code := s.prepare(t.Context(), a, Prepare{gen, hash, p}, now); code != "" {
+			t.Fatal("prepare", code)
+		}
+		permit := Permit{encode(binary.BigEndian.AppendUint64(make([]byte, 8), gen)), s.instance, gen, hash, 500, ms + 500}
+		future := permit
+		future.Generation++
+		commit := func(permit Permit) string {
+			_, code := s.commit(t.Context(), a, Commit{gen, hash, permit}, now)
+			return code
+		}
+		if code := commit(future); code != "commit_permit_invalid" {
+			t.Fatal("future permit", code)
+		}
+		if gen > 1 {
+			if code := commit(previous); code != "commit_permit_invalid" {
+				t.Fatal("previous generation permit", code)
+			}
+		}
+		if code := commit(permit); code != "" {
+			t.Fatal("valid permit", code)
+		}
+		if _, code := s.revoke(a, rev); code != "generation_mismatch" {
+			t.Fatal("same-generation revoke", code)
+		}
+		if code := commit(permit); code != "commit_permit_invalid" || len(s.spent) != 1 {
+			t.Fatalf("generation %d: repeated permit %q, spent records %d", gen, code, len(s.spent))
+		}
+		previous = permit
+	}
+}
+
 func TestDeadlineAndRenewal(t *testing.T) {
 	s, _ := fixture(t)
 	now := s.sample()
@@ -257,7 +407,7 @@ func TestDeadlineAndRenewal(t *testing.T) {
 	s.confirmed = true
 	s.live = after(now, lifetime)
 	a := attempt{first: ms - 2000}
-	v := Renew{0, 1, NewID(), 13000, ms + 11000}
+	v := Renew{0, 1, encode(append(binary.BigEndian.AppendUint64(nil, 1), random(16)...)), 13000, ms + 11000}
 	if _, code := s.renew(a, v, now); code != "" || s.live.remaining(now) != 11000 {
 		t.Fatal(code)
 	}
@@ -296,7 +446,7 @@ func TestLoginDoesNotCacheURL(t *testing.T) {
 	now := s.sample()
 	ms := uint64(now.UnixMilli())
 	s.transition = after(now, time.Minute)
-	a := attempt{"POST", "/v1/login", NewID(), NewID(), "", 0, 1, ms, ms}
+	a := attempt{"POST", "/v2/login", NewID(), NewID(), "", 0, 1, ms, ms}
 	body := marshal(Login{Identity: "fixture", Deadline: Deadline{60000, ms + 60000, ms}})
 	s.mu.Lock()
 	out := s.process(a, signed(s.boot, s.keys, a, body), body, nil, "", now)
@@ -329,7 +479,7 @@ func TestPendingConfirmationStatusAndLoginAdmission(t *testing.T) {
 	if _, code := s.validate(testPolicy(ms), now, ms); code != "needs_login" {
 		t.Fatalf("unconfirmed identity admitted to policy: %s", code)
 	}
-	a := attempt{"POST", "/v1/login", NewID(), NewID(), "", 0, 1, ms, ms}
+	a := attempt{"POST", "/v2/login", NewID(), NewID(), "", 0, 1, ms, ms}
 	body := marshal(Login{Identity: "fixture", Confirm: "net-1", Deadline: Deadline{60000, ms + 60000, ms}})
 	s.mu.Lock()
 	out := s.process(a, signed(s.boot, s.keys, a, body), body, nil, "", now)

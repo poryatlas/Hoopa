@@ -53,15 +53,22 @@ func (s *Server) inspectCore(ctx context.Context) (*activation, error) {
 	runtime, err := core.ReadRuntime(s.state)
 	work := &activation{}
 	if err != nil || runtime == nil {
+		if s.current.CoreHealth == "healthy" {
+			s.invalidateObservedCore(ctx)
+		}
 		return work, err
 	}
 	work.executablePath = runtime.ExePath
 	fd, err := core.OpenManagedProcess(ctx, *runtime)
 	if core.IsStaleProcess(err) {
+		s.invalidateObservedCore(ctx)
 		return work, nil
 	}
 	work.runtime = runtime
 	if err != nil {
+		if ctx.Err() == nil {
+			s.invalidateObservedCore(ctx)
+		}
 		return work, err
 	}
 	fd.Close()
@@ -76,7 +83,12 @@ func (s *Server) controller(runtime *core.CoreRuntimeState) (*core.Client, error
 	return runtime.NewClient(secret, s.opts.PeerVerify)
 }
 
-func (s *Server) confirmController(ctx context.Context, work *activation) error {
+func (s *Server) confirmController(ctx context.Context, work *activation) (err error) {
+	defer func() {
+		if err != nil && ctx.Err() == nil {
+			s.invalidateObservedCore(ctx)
+		}
+	}()
 	if work.runtime == nil {
 		return errors.New("managed core is stopped")
 	}
@@ -149,6 +161,7 @@ func (s *Server) reloadSnapshot(ctx context.Context, txID string, work *activati
 	}
 	rpc, cancel := context.WithTimeout(ctx, activationWait)
 	defer cancel()
+	s.invalidateForCoreMutation()
 	var mutation core.MutationResult
 	if s.opts.reload != nil {
 		mutation, err = s.opts.reload(rpc, client, payload)
@@ -173,7 +186,7 @@ func (s *Server) reloadSnapshot(ctx context.Context, txID string, work *activati
 func (s *Server) needsRingBinding(manifest store.RuntimeSnapshot) bool {
 	// Startup adoption runs before daemon discovery. A surviving process
 	// cannot keep using the previous daemon's ephemeral binding.
-	if s.discovery.PID == 0 && s.state != nil && manifest.SnapshotID != "" {
+	if (s.adoptingCore || s.discovery.PID == 0) && s.state != nil && manifest.SnapshotID != "" {
 		if config, err := store.ReadSnapshotConfig(s.state, manifest.SnapshotID); err == nil && compiler.HasRingProxy(config) {
 			return true
 		}
@@ -197,6 +210,7 @@ func (s *Server) launchCandidate(ctx context.Context, tx store.ApplyTransaction,
 	if s.opts.beforeLaunch != nil {
 		s.opts.beforeLaunch(ctx)
 	}
+	s.invalidateForCoreMutation()
 	result, err := core.Start(ctx, s.state, tx.TxID, binary, bundle, secret, s.opts.PeerVerify)
 	if result.Child != nil && result.Runtime != nil {
 		s.trackCoreChild(result.Runtime.ProcessIdentity, result.Child, result.Exit)
@@ -246,6 +260,7 @@ func (s *Server) stopAndDrain(ctx context.Context, work *activation) error {
 		}
 	}
 	if rt != nil {
+		s.invalidateForCoreMutation()
 		id := rt.ProcessIdentity
 		id.Platform = store.ProcessPlatform(id.Platform)
 		if child := s.loadCoreChild(id); child != nil {
@@ -333,7 +348,12 @@ func busyEndpoint(ctx context.Context, endpoints []store.Endpoint, dataOnly bool
 	return false, nil
 }
 
-func (s *Server) verifyEndpoints(ctx context.Context, work *activation, manifest store.RuntimeSnapshot, reserved []store.Endpoint, starting bool) error {
+func (s *Server) verifyEndpoints(ctx context.Context, work *activation, manifest store.RuntimeSnapshot, reserved []store.Endpoint, starting bool) (err error) {
+	defer func() {
+		if err != nil && ctx.Err() == nil {
+			s.invalidateObservedCore(ctx)
+		}
+	}()
 	if work.runtime == nil {
 		return errors.New("managed core is stopped")
 	}
@@ -818,7 +838,9 @@ func (s *Server) recordRingOwner(runtime *core.CoreRuntimeState, bound bool) {
 	if value, ok := ringPublications.Load(s); ok {
 		pub := value.(*ringPublication)
 		if !bound || runtime == nil {
-			pub.owner.Store(nil)
+			if pub.owner.Swap(nil) != nil {
+				s.invalidateCoreEvidence()
+			}
 			return
 		}
 		id := runtime.ProcessIdentity

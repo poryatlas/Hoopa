@@ -63,11 +63,11 @@ func fakeHello(t *testing.T, l *net.UnixListener, boot BootstrapRecord, badAck b
 	return serveOnce(t, l, func(c *net.UnixConn, br *bufio.Reader) {
 		r, err := http.ReadRequest(br)
 		var req HelloChallengeRequest
-		if err != nil || r.Host != "hoopa-ring" || r.RequestURI != "/v1/hello" || r.Method != "POST" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Phase != "challenge" {
+		if err != nil || r.Host != "hoopa-ring" || r.RequestURI != "/v2/hello" || r.Method != "POST" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Phase != "challenge" {
 			t.Error("challenge", err)
 			return
 		}
-		res := HelloChallengeResponse{1, "v0.6", "v1.106.8", req.InstanceID, []string{"peer_tcp"}, encode(randomBytes(32)), ""}
+		res := HelloChallengeResponse{Protocol, "v0.6", "v1.106.8", req.InstanceID, []string{"peer_tcp"}, encode(randomBytes(32)), ""}
 		tr, err := helloTranscript(req, res, boot.ParentPID, uint32(os.Getpid()), nil)
 		if err != nil {
 			t.Error(err)
@@ -91,7 +91,7 @@ func fakeHello(t *testing.T, l *net.UnixListener, boot BootstrapRecord, badAck b
 			keys.controlResponse = keys.controlRequest
 		}
 		ack, _ := json.Marshal(HelloFinishResponse{encode(helloProof(keys.controlResponse, "ack", "plugin", tr))})
-		data, _ = json.Marshal(Envelope{Protocol: 1, RequestID: NewID(), InstanceID: req.InstanceID, OK: true, Result: ack})
+		data, _ = json.Marshal(Envelope{Protocol: Protocol, RequestID: NewID(), InstanceID: req.InstanceID, OK: true, Result: ack})
 		reply(c, 200, http.Header{}, data)
 	})
 }
@@ -144,13 +144,13 @@ func TestControlAndTunnelOverUnix(t *testing.T) {
 			a := attempt{req.Method, req.RequestURI, h.Get("Ring-Request-ID"), h.Get("Ring-Nonce"), 7, uint64(i)}
 			issued, _ := strconv.ParseUint(h.Get("Ring-Issued-At"), 10, 64)
 			sum := sha256.Sum256(nil)
-			proof := mac(s.keys.controlRequest, []byte("hoopa-ring/1/control/request"), []byte("GET"), []byte(req.RequestURI), decode(s.instance, 16), u64(7), decode(a.id, 16), u64(a.seq), nil, decode(a.nonce, 16), u64(issued), u64(issued), sum[:])
+			proof := mac(s.keys.controlRequest, []byte("hoopa-ring/2/control/request"), []byte("GET"), []byte(req.RequestURI), decode(s.instance, 16), u64(7), decode(a.id, 16), u64(a.seq), nil, decode(a.nonce, 16), u64(issued), u64(issued), sum[:])
 			if !hmac.Equal(proof, decode(h.Get("Ring-MAC"), 32)) || req.Host != "hoopa-ring" || h.Get("Ring-Seq") != decimal(a.seq) || issued == 0 || h.Get("Ring-First-Issued-At") != decimal(issued) {
 				t.Error("request MAC")
 				return
 			}
 			if i == 2 {
-				if req.RequestURI != "/v1/watch" {
+				if req.RequestURI != "/v2/watch" {
 					t.Error(req.RequestURI)
 					return
 				}
@@ -167,12 +167,12 @@ func TestControlAndTunnelOverUnix(t *testing.T) {
 				reply(conn, 200, headers, frames.Bytes())
 				return
 			}
-			if req.RequestURI != "/v1/status?view=summary" {
+			if req.RequestURI != "/v2/status?view=summary" {
 				t.Error(req.RequestURI)
 				return
 			}
 			out, _ := json.Marshal(StatusResponse{ObservationGeneration: mathMax, ControlConnected: new(false)})
-			raw, _ := json.Marshal(Envelope{Protocol: 1, RequestID: a.id, InstanceID: s.instance, AuthGeneration: 7, OK: true, Result: out})
+			raw, _ := json.Marshal(Envelope{Protocol: Protocol, RequestID: a.id, InstanceID: s.instance, AuthGeneration: 7, OK: true, Result: out})
 			headers := responseHeaders(s, a, 200, uint64(i), raw)
 			if i == 3 {
 				headers.Del("Ring-Server-MAC")
@@ -225,13 +225,13 @@ func testTunnels(t *testing.T, c *Client, l *net.UnixListener) {
 			h := r.Header
 			stream, nonce := h.Get("Ring-Stream-ID"), h.Get("Ring-Nonce")
 			sum := sha256.Sum256(body)
-			proof := mac(s.keys.tunnelOpen, []byte("hoopa-ring/1/tunnel/open"), []byte("POST"), []byte("/v1/tunnel"), decode(s.instance, 16), u64(7), decode(stream, 16), u64(seq), decode(nonce, 16), sum[:])
+			proof := mac(s.keys.tunnelOpen, []byte("hoopa-ring/2/tunnel/open"), []byte("POST"), []byte("/v2/tunnel"), decode(s.instance, 16), u64(7), decode(stream, 16), u64(seq), decode(nonce, 16), sum[:])
 			if !hmac.Equal(proof, decode(h.Get("Ring-MAC"), 32)) {
 				t.Error("open proof")
 				return
 			}
 			if mode == "refused" {
-				denial, _ := json.Marshal(Envelope{Protocol: 1, RequestID: stream, InstanceID: s.instance, AuthGeneration: 7, Error: &IPCError{Code: "peer_denied"}})
+				denial, _ := json.Marshal(Envelope{Protocol: Protocol, RequestID: stream, InstanceID: s.instance, AuthGeneration: 7, Error: &IPCError{Code: "peer_denied"}})
 				reply(conn, 403, http.Header{}, denial)
 				return
 			}
@@ -241,7 +241,7 @@ func testTunnels(t *testing.T, c *Client, l *net.UnixListener) {
 			}
 			h.Set("Ring-Target-Addr", target)
 			if mode != "missing_mac" {
-				h.Set("Ring-Server-MAC", encode(mac(s.keys.tunnelAccept, []byte("hoopa-ring/1/tunnel/accept"), u32(101), decode(s.instance, 16), u64(7), decode(stream, 16), u64(seq), decode(nonce, 16), []byte(target))))
+				h.Set("Ring-Server-MAC", encode(mac(s.keys.tunnelAccept, []byte("hoopa-ring/2/tunnel/accept"), u32(101), decode(s.instance, 16), u64(7), decode(stream, 16), u64(seq), decode(nonce, 16), []byte(target))))
 			}
 			h.Del("Content-Length")
 			reply(conn, 101, h, []byte("buffered"))
@@ -280,7 +280,7 @@ func TestStrictResponsesAndLabGuard(t *testing.T) {
 			}
 		}
 	}
-	if _, _, err := request("/v1/up", UpRequest{Hostname: strings.Repeat("a", MaxRequestBytes)}); err == nil {
+	if _, _, err := request("/v2/up", UpRequest{Hostname: strings.Repeat("a", MaxRequestBytes)}); err == nil {
 		t.Fatal("request cap")
 	}
 }

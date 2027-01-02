@@ -1,9 +1,8 @@
 package core
 
 import (
-	"cmp"
 	"net"
-	"slices"
+	"sort"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/store"
@@ -80,11 +79,12 @@ func AnalyzeDirectDialErrors(lines []string, top int) []DirectDialErrorSummary {
 	for _, entry := range agg {
 		out = append(out, *entry)
 	}
-	slices.SortFunc(out, func(a, b DirectDialErrorSummary) int {
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
 		if a.Count != b.Count {
-			return cmp.Compare(b.Count, a.Count)
+			return b.Count < a.Count
 		}
-		return strings.Compare(a.Host, b.Host)
+		return a.Host < b.Host
 	})
 	if len(out) > top {
 		out = out[:top]

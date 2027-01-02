@@ -27,6 +27,36 @@ hoopa breaker list --offline
 
 离线查询会将无法实时验证的字段（如实时 `effective` 能力、`lockdown`、活跃 Gate 数）如实报为 `null`/`unknown`，绝不伪造“已停机”或“未锁定”。守护进程在线时，使用 `hoopa status --require-ready --route <name>` 与 `hoopa ring status --require-ready --json`（退出码 `6` 表示本地前提缺失或未验证）。
 
+## Ring 配套程序离线升级与回退
+
+本流程适用于在同一工作目录内从 **0.2.2 升到 0.2.3** 以及随后回退。首次安装时先验证 0.2.3 发行介质，再执行 `hoopa deps install hoopa-ring --file "$RING_ARCHIVE"` 和 `hoopa deps check hoopa-ring --offline --strict`。原有 `ring migrate` 命令处理的是已退役的外部 Gate 配置。
+
+1. 保留独立管理通道，停止自动重启。用 `hoopa version --verbose --offline` 记录两个版本和修订，保留可信发行归档。用独立可信渠道提供的校验值逐个验证归档。将 `OLD_SHA` 设为从已验证介质中**解出的 0.2.2 主程序 hoopa** 的小写 SHA-256。不能从已安装收据或未经验证的本机程序推定信任。
+2. 将 `CLI` 设为当前用户拥有的、名称为 `hoopa` 的已安装普通文件绝对路径。另备可信 0.2.3 主程序作为 `NEW`，将同平台的 0.2.3 本地插件归档设为 `RING_ARCHIVE`。使用无软链接、无硬链接的规范路径。CLI 权限须为 0700 或 0755，替换后的权限为 0700。文件和父目录均不得允许其他用户写入。该 CLI 应专用于一个工作目录。
+3. 回退前执行 `hoopa ring service list`，对每个已批准服务先执行 `hoopa ring service pause NAME`，再执行 `hoopa ring service disable NAME`。用 `hoopa ring operation cancel ID` 取消准备中的任务。确认没有在途请求、握手、连接或监听。两种切换前都要关闭剩余 Gate，执行 `hoopa ring down`，检查状态和审计，再停稳 daemon 和插件。撤销未确认时先排除故障。离线状态不能证明进程已经停止。
+4. 只运行所需方向的命令。全程使用相同账号和工作目录参数或环境变量。命令会替换已安装的 CLI 并选中配套插件，不会启动任何守护进程。
+
+首次或再次升级时，保留可信旧版安装。
+
+```sh
+"$CLI" deps check hoopa-ring --offline --strict
+"$NEW" deps migrate hoopa-ring --to 0.2.3 --cli "$CLI" \
+  --old-cli-sha256 "$OLD_SHA" --file "$RING_ARCHIVE" --json
+"$CLI" deps check hoopa-ring --offline --strict
+```
+
+回退时，先完成上面的停机检查，再使用同一份单独保留的 0.2.3 主程序。
+
+```sh
+"$NEW" deps migrate hoopa-ring --to 0.2.2 --cli "$CLI" \
+  --old-cli-sha256 "$OLD_SHA" --json
+"$CLI" deps check hoopa-ring --offline --strict
+```
+
+工具会保留两个插件版本目录，在 `state/deps/hoopa-ring/` 下私密保存旧版主程序、原选择记录、兼容的 Ring 声明和迁移进度。回退会恢复升级前的 `config/ring.yaml`，原来无此文件则恢复为不存在。重新应用后续配置改动前请先审查。不会从备份还原节点私钥、登录身份、授权或安全记录。已初始化的 Ring 回退后保持持久锁定。手动解锁前请复核最新停止、身份、注销和隔离状态。重新升级仍保留服务禁用记录。已经公示的证书透明度记录无法撤回。
+
+**遇到中断**时保持停机，使用相同输入重新执行中断的迁移命令。已有可信恢复点时，也可用回退命令将中断的升级恢复为 0.2.2。在 `.ring-pair-migration` 硬链接启动屏障建立后，任何**新启动**的 0.2.2 与 0.2.3 daemon 均会因 `.daemon.lock` 链接数不为 1 被拒绝启动；0.2.3 还在取得 `flock` 后再次复验单链接。由于已发布的旧版 0.2.2 二进制本身不会在 `flock` 后重复检查链接数，若旧 0.2.2 daemon 在迁移开始**之前**已提前打开 `.daemon.lock` 并在迁移中途崩溃后继续执行，不能依赖旧二进制自我阻断——操作者**必须先确认旧守护进程已完全停止且不并发拉起**，再执行 `hoopa deps migrate hoopa-ring`。切勿手动修改锁、日志、选择记录或收据。证据缺失或不一致时应保持停机，取得可信恢复介质并排查原因。只有出现 `phase=reverified` 且离线严格检查成功，才手动重启。
+
 ## 紧急锁定 `hoopa ring lockdown` 与安全解锁 `unlock`
 
 一旦怀疑存在非预期的 Tailnet 暴露、异常 Gate 活动或越权 Peer 访问，立即执行持久化锁定：

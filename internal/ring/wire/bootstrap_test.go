@@ -138,7 +138,7 @@ func TestBootstrapAndDeathPipe(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := io.ReadAll(boot)
-	if err != nil || len(data) != 92 || binary.BigEndian.Uint32(data) != 1 || !bytes.Equal(data[4:20], b.InstanceID[:]) ||
+	if err != nil || len(data) != 92 || binary.BigEndian.Uint32(data) != Protocol || !bytes.Equal(data[4:20], b.InstanceID[:]) ||
 		!bytes.Equal(data[20:52], b.Key[:]) || binary.BigEndian.Uint32(data[52:56]) != uint32(os.Getpid()) ||
 		binary.BigEndian.Uint32(data[56:60]) != uint32(os.Geteuid()) || !bytes.Equal(data[60:], b.ParentStartToken[:]) {
 		t.Fatal("record framing", err)

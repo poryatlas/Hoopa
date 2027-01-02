@@ -12,9 +12,9 @@ import (
 
 const (
 	RingTool      = "hoopa-ring"
-	RingProtocol  = 1
+	RingProtocol  = 2
 	RingUpstream  = "v1.106.8"
-	RingBuildTags = "ts_omit_serve,ts_omit_acme,ts_omit_ssh,ts_omit_webclient,ts_omit_drive,ts_omit_taildrop," +
+	RingBuildTags = "ts_omit_serve,ts_omit_ssh,ts_omit_webclient,ts_omit_drive,ts_omit_taildrop," +
 		"ts_omit_useexitnode,ts_omit_advertiseexitnode,ts_omit_exitnodehealth,ts_omit_useroutes,ts_omit_advertiseroutes," +
 		"ts_omit_logtail,ts_omit_netlog,ts_omit_useproxy"
 )

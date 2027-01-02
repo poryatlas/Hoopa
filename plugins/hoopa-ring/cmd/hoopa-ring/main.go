@@ -28,7 +28,7 @@ const (
 
 // Build metadata injected at link time by release packaging scripts.
 var (
-	Version   = "0.2.2"
+	Version   = "0.2.3"
 	Revision  = "unknown"
 	BuildTags = ""
 )

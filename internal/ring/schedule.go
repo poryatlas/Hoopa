@@ -1,9 +1,9 @@
 package ring
 
 import (
-	"cmp"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -79,7 +79,7 @@ func NewScheduleEvaluator(scope string, cfg store.RingConfiguration) (*ScheduleE
 			s.week = append(s.week, weeklyWindow{w.ID, at, at + duration, bits})
 		}
 	}
-	slices.SortFunc(s.week, func(a, b weeklyWindow) int { return cmp.Compare(a.start, b.start) })
+	sort.Slice(s.week, func(i, j int) bool { return s.week[i].start < s.week[j].start })
 	// Compare Sunday night with the first interval of the following week.
 	for i, w := range s.week {
 		next := s.week[(i+1)%len(s.week)].start

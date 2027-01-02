@@ -529,6 +529,9 @@ func (a App) report(asJSON bool, err error, sensitive ...string) int {
 		}
 	} else {
 		fmt.Fprintln(a.Stderr, store.Redact(info.Message, sensitive...))
+		if nextStep, ok := info.Details["next_step"].(string); ok && strings.TrimSpace(nextStep) != "" {
+			fmt.Fprintln(a.Stderr, "Next step:", store.Redact(nextStep, sensitive...))
+		}
 		if usage, ok := info.Details["usage"].(string); ok {
 			fmt.Fprintln(a.Stderr, usage)
 		}

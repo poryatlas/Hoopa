@@ -533,6 +533,11 @@ outbound:
       mode: outbound-only
 `, closedStart, closedEnd)
 		writeRingPeers(schedYAML)
+		reloads := l.reloads.Load()
+		l.apply(0, 0)
+		if l.reloads.Load() != reloads {
+			t.Fatal("applying a Ring schedule after diagnostic expiry reloaded Mihomo")
+		}
 		l.cliJSON(0, "ring", "up", "--mode", "outbound-only", "--for", "1h")
 
 		// Business outbound through real Mihomo -> real hoopa-ring MUST STILL WORK!

@@ -6,6 +6,8 @@
 
 > **路线图原则**：本路线图仅包含**正式产品的功能交付与演进计划**。用于前期探索或环境摸底的临时验证脚本仅作本地临时产物，不纳入产品里程碑、正式发布或主干提交历史。
 
+**007 · v1.0 入站扩展（开发中）**　默认关闭。临时 Gate 仍默认 TCP，最长 12 小时。显式登记并批准的服务使用可撤销的有限授权。两种入口均可选择单目标 HTTPS。取证须确认绑定节点的完整域名，该名称会写入公开证书透明度日志。仅限 Tailnet，保留已有配对。 [范围与验收](../specs/007-ring-https-services/spec.md) · [Ring 服务与 T3 路由](RING-SERVICES.zh-CN.md)
+
 ## 版本总览
 
 | 版本 | 里程碑主题 | 平台覆盖范围 |
@@ -169,8 +171,11 @@
   - 保持主程序 `hoopa` 轻量化、零 Tailnet 依赖（主模块依赖闭包中 `0` 个 `tailscale.com` 包）；通过 `hoopa deps install hoopa-ring` 按需安装匹配版本，经私有双向 HMAC UDS IPC 通信。
   - 统一 `hoopa ring` CLI、`config/ring.yaml` v2 与本地回环鉴权 `/v2/ring/*` Control API，支持规则分流自动命中（`ring: auto` + `ring_domains`）、选择器切换（`hoopa select <route> ring`）及独立 `pinned`（`target: ring`）路由，Ring 状态切换零重载 Mihomo，出站严格走 netstack 纯 Peer TCP Fail-Closed。
 - **三开关安全管控、限时 Gate 与可选私有 Peer Relay**：
-  - 默认全关的三独立能力开关（`outbound`、`inbound`、`relay`），支持持久化 `lockdown`/`unlock`、五级生命周期优先级、带时区/DST 的周期性定时窗、静默自动停机抑制以及双时钟休眠/唤醒安全保护。
+  - 默认全关的三独立能力开关（`outbound`、`inbound`、`relay`），支持持久化 `lockdown`/`unlock`、五级生命周期优先级、带时区/DST 的周期性定时窗、静默自动停机抑制以及墙钟、单调时钟与计入休眠时间的连续时钟联合保护。
   - 限时本地回环 TCP 入站 Gate（`hoopa ring open|list|extend|close|audit`），具备三层 `WhoIs` 来源白名单交集、修订号 CAS 校验与保留代理/控制端口禁止暴露，并支持带三证撤权与强制预睡眠闸门的可选私有 Peer Relay。
+- **007 · 原生 HTTPS 与长期服务**
+  - 保留 v2 配置与本地 `/v2/ring/*` API。守护进程和插件配套交付，使用私有 IPC v2、有界心跳状态及显式 `bounded_heartbeat`、`https_gate`、`services` 能力。激活前拒绝不兼容组合。
+  - 支持独立入站提交，分别确认长期续期与域名公开，持久化停止，复核目标，恢复证书，并可撤销活跃 TCP、HTTP 和 WSS 连接。
 - **持续诊断、SQLite v1→v2 隔离计量与 v0.3 安全迁移互锁**：
   - 六态路径判定、15 类确定性根因归因、L0–L6 + Relay 分层 `hoopa ring doctor`、有界多帧 `/v2/ring/watch`、脱敏告警以及与订阅计费严格隔离的 `ring` / `ring_peer` 事件作用域。
   - 强制旧版 Serve 清理互锁（`hoopa ring migrate --dry-run` / `--apply`，需过渡版封存清理回执且严禁 `--force` 绕过），门禁通过后彻底退役旧版 `hoopa tailscale` / `hoopa gate` 与外部 `tailscaled` 编排。
@@ -180,6 +185,7 @@
 ### 版本验收标准
 - 双模块 Go `1.27.4` 离线门禁（`scripts/offline-gate.sh`）、SC-001 体积与启动基准（`scripts/bench-footprint.sh`）、隔离多进程 Tier 2 与原生主机 Tier 3 在声称支持的 Linux（`amd64`/`arm64`）与 macOS（`arm64`/`amd64`）目标上验证通过（未实测平台明确标为未验证/预览）。
 - 授权开启的 Tier 4 真实 Tailnet 验收（含三节点 Peer Relay）与离线/隔离层级分列报告。
+- [007 验收记录](../specs/007-ring-https-services/evidence.md)须分列模拟时间、隔离进程与原生实测。覆盖同一进程连续 96 小时且成功心跳超过 65,536 次、TCP 与 WSS 跨授权期、两秒内撤销、唤醒检查与往返升级。公开签发和真实客户端试点另需授权。
 
 ---
 

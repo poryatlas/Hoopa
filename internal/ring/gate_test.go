@@ -409,9 +409,15 @@ func TestGateManagerPublication(t *testing.T) {
 	if err := m.Apply(t.Context(), "initial", 1, p); err != nil {
 		t.Fatal(err)
 	}
-	o.Generation, o.Publish = 2, m.PublishGates
-	r := newTestGates(t, o)
-	defer r.Reset()
+	r := m.gates
+	stale := newTestGates(t, o)
+	if r == nil {
+		t.Fatal("missing registry")
+	}
+	ctx := withGatePublishMeta(t.Context(), gatePublishMeta{registry: stale, noGenCAS: true})
+	if err := m.PublishGates(ctx, 2, nil, nil); !errors.Is(err, ErrStopped) {
+		t.Fatal("a detached registry published into the new instance", err)
+	}
 	l := testGateOpen(t, r, 10*time.Minute)
 	state := m.Snapshot()
 	if state.AuthGeneration != 3 || len(state.Inbound.ActiveLeases) != 1 || state.Inbound.ActiveLeases[0].LeaseID != l.LeaseID {

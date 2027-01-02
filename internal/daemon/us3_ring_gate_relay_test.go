@@ -297,6 +297,10 @@ relay:
 				label, l.record().ProcessIdentity, wantPID, curPub.Generation, wantGen, curPub.ActiveSnapshotID, wantSnap, l.reloads.Load(), wantReloads)
 		}
 	}
+	if result := l.apply(0, 0); result.Action != "applied" {
+		t.Fatalf("initial Ring configuration apply action = %q, want applied", result.Action)
+	}
+	assertNoMihomoChange("initial Ring configuration apply", baselinePID, baselinePub.Generation, baselinePub.ActiveSnapshotID, baselineReloads)
 
 	// Start ONE continuous unrelated proxy stream across the entire test.
 	pumpMockStream(t.Context(), l.proxy.chunks)
@@ -649,7 +653,19 @@ relay:
 			t.Fatal("expired gate forwarded to local target")
 		}
 		v2MihomoEventually(t, "expired gate removed from inbound/list and expiry generation committed", func() bool {
-			if l.ringGen() <= genBeforeExpiry {
+			st, rep := l.ringAPI(http.MethodGet, "status", nil)
+			if st != http.StatusOK || !rep.OK {
+				return false
+			}
+			var snap struct {
+				AuthGeneration uint64             `json:"auth_generation"`
+				Phase          string             `json:"phase"`
+				Effective      *wire.Capabilities `json:"effective"`
+			}
+			if json.Unmarshal(rep.Data, &snap) != nil {
+				return false
+			}
+			if snap.AuthGeneration <= genBeforeExpiry || snap.Phase != "ready" || snap.Effective == nil || !snap.Effective.Inbound {
 				return false
 			}
 			listSt, listRep := l.ringAPI(http.MethodGet, "inbound/list", nil)
@@ -1042,6 +1058,8 @@ relay:
       relay: true
 `, winStart, winEnd)
 		l.configWithNode("[n-db]", nodeUDPPort, schedExtra)
+		l.apply(0, 0)
+		assertNoMihomoChange("scheduled Ring configuration apply", pidB, stateB.Generation, stateB.ActiveSnapshotID, reloadsB)
 
 		// Bare POST /v2/ring/up activates the Rank-5 scheduled window template (outbound+relay, idle_timeout=1m).
 		uSt, uRep := l.ringAPI(http.MethodPost, "up", map[string]any{
@@ -1163,6 +1181,7 @@ relay:
 
 		// Restore base ring.yaml (without schedule) for dirty-store cold-start check.
 		l.configWithNode("[n-db]", nodeUDPPort, baseRingExtra)
+		l.apply(0, 0)
 		assertNoMihomoChange("Relay idle + 3-way revocation + pre-sleep", pidB, stateB.Generation, stateB.ActiveSnapshotID, reloadsB)
 	})
 

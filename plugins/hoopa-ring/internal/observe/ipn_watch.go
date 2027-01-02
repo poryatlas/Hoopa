@@ -83,7 +83,7 @@ func (o *Observer) SetInstance(instance string) {
 	o.instance = instance
 }
 
-// SyncAuth aligns the initial pre-policy auth generation after POST /v1/up
+// SyncAuth aligns the initial pre-policy auth generation after POST /v2/up
 // without altering any active policy generation.
 func (o *Observer) SyncAuth(gen uint64) {
 	o.mu.Lock()
@@ -198,7 +198,7 @@ func (o *Observer) ProjectStatus(s ipc.Status) ipc.Status {
 	return o.projectLocked(s, time.Now())
 }
 
-// StatusProjection builds the live observation overlay for GET /v1/status.
+// StatusProjection builds the live observation overlay for GET /v2/status.
 func (o *Observer) StatusProjection(now time.Time) ipc.StatusOverlay {
 	o.mu.Lock()
 	defer o.mu.Unlock()

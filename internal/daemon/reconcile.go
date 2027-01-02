@@ -32,30 +32,50 @@ func (s *Server) checkLegacyExposure(ctx context.Context) error {
 }
 
 func (s *Server) startup(ctx context.Context) (string, error) {
+	listen, err := s.bindConfig(ctx)
+	if err != nil {
+		return "", err
+	}
+	return listen, s.reconcileStartup(ctx, nil)
+}
+
+// Confirm W2 and promote its Ring stage before a new manager can read the
+// previous commit for an automatic baseline launch.
+func (s *Server) promoteStartupRingCommit() (bool, error) {
+	tx, err := store.ReadApplyTransaction(s.state)
+	if err != nil || tx == nil || s.current.CommittedTxID != tx.TxID {
+		return false, err
+	}
+	if err := s.syncState(); err != nil {
+		return false, err
+	}
+	pending, err := s.promoteRingCommit(*tx)
+	return pending != nil, err
+}
+
+func (s *Server) reconcileStartup(ctx context.Context, ringSettled func()) error {
 	s.BeginEpochChange()
 	s.runtimeMu.Lock()
+	s.adoptingCore = true
 	defer func() {
+		s.adoptingCore = false
 		seq, key := s.nextEpochSeq(), s.outageCoreComponent()
 		s.runtimeMu.Unlock()
 		s.EndEpochChange("core", seq, key)
 	}()
 
-	listen, err := s.bindConfig(ctx)
-	if err != nil {
-		return "", err
-	}
 	runtime, err := core.ReadRuntime(s.state)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if err := s.foldPIDGuards(runtime); err != nil {
-		return "", err
+		return err
 	}
 	settlement, cancel := s.settlement(ctx)
 	defer cancel()
 	tx, err := store.ReadApplyTransaction(s.state)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if tx != nil {
 		if s.startupReport != nil {
@@ -66,13 +86,19 @@ func (s *Server) startup(ctx context.Context) (string, error) {
 		if s.current.CommittedTxID != tx.TxID {
 			// Recovery has to confirm the WAL directory sync even after a
 			// crash that lost the prior daemon's in-memory durability flags.
-			return listen, s.reconcileUncommittedTx(settlement, *tx, true)
+			return s.reconcileUncommittedTx(settlement, *tx, true)
 		}
-		if err := s.finalizeCommittedTx(*tx); err != nil || tx.State == "isolation_unverified" {
-			return listen, err
+		if err := s.syncState(); err != nil {
+			return err
+		}
+		if err := s.finalizeCommittedTx(settlement, *tx); err != nil || tx.State == "isolation_unverified" {
+			return err
 		}
 	}
-	return listen, s.adoptCore(settlement, runtime)
+	if ringSettled != nil {
+		ringSettled()
+	}
+	return s.adoptCore(settlement, runtime)
 }
 
 func (s *Server) bindConfig(ctx context.Context) (string, error) {
@@ -163,6 +189,9 @@ func (s *Server) reconcileUncommittedTx(ctx context.Context, tx store.ApplyTrans
 		return err
 	}
 	if err := validateRecoveryTx(tx); err != nil {
+		return err
+	}
+	if err := s.discardStagedRing(); err != nil {
 		return err
 	}
 	s.advanceEpoch()

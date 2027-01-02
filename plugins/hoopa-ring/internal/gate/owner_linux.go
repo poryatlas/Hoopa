@@ -23,9 +23,8 @@ type linuxTCPEntry struct {
 	inode         uint64
 }
 
-// LoopbackOwner verifies the kernel listening socket (and when conn != nil,
-// the server-side accepted tuple) for a literal loopback target on Linux.
-func LoopbackOwner(ctx context.Context, target netip.AddrPort, conn net.Conn) (string, error) {
+// Read the kernel listening socket and, after dial, the accepted tuple.
+func loopbackOwnerSnapshot(ctx context.Context, target netip.AddrPort, conn net.Conn) (string, error) {
 	if ctx.Err() != nil || !target.IsValid() || target.Port() == 0 {
 		return "", ErrTarget
 	}
@@ -62,12 +61,6 @@ func LoopbackOwner(ctx context.Context, target netip.AddrPort, conn net.Conn) (s
 		procIDs = slices.Compact(procIDs)
 	}
 
-	if conn != nil {
-		if err := verifyLinuxAccepted(target, conn, uid, pidSet); err != nil {
-			return "", err
-		}
-	}
-
 	var b strings.Builder
 	fmt.Fprintf(&b, "v1:linux:uid=%d", uid)
 	if len(procIDs) > 0 {
@@ -80,6 +73,13 @@ func LoopbackOwner(ctx context.Context, target netip.AddrPort, conn net.Conn) (s
 			b.WriteByte(',')
 		}
 		b.WriteString(strconv.FormatUint(ino, 10))
+	}
+	if conn != nil {
+		err := verifyLinuxAccepted(target, conn, uid, pidSet, ctx.Value(proofRequired{}) == true)
+		if err != nil && err != errAcceptPending {
+			return "", ErrTarget
+		}
+		return b.String(), err
 	}
 	return b.String(), nil
 }
@@ -116,7 +116,7 @@ func findLinuxListeners(target netip.AddrPort) ([]linuxTCPEntry, error) {
 	return wildcard, nil
 }
 
-func verifyLinuxAccepted(target netip.AddrPort, conn net.Conn, wantUID uint32, listenerPIDs map[int]string) error {
+func verifyLinuxAccepted(target netip.AddrPort, conn net.Conn, wantUID uint32, listenerPIDs map[int]string, strict bool) error {
 	localAP, err := netip.ParseAddrPort(conn.LocalAddr().String())
 	if err != nil || !localAP.IsValid() || localAP.Port() == 0 {
 		return ErrTarget
@@ -157,7 +157,13 @@ func verifyLinuxAccepted(target netip.AddrPort, conn net.Conn, wantUID uint32, l
 		return ErrTarget
 	}
 	for _, m := range matched {
-		if m.uid != wantUID {
+		if m.uid != wantUID || strict && len(listenerPIDs) != 1 {
+			return ErrTarget
+		}
+		if strict && m.inode == 0 {
+			if len(matched) == 1 {
+				return errAcceptPending
+			}
 			return ErrTarget
 		}
 		if m.inode != 0 && len(listenerPIDs) > 0 {
@@ -326,4 +332,34 @@ func procStartToken(pid int) (string, error) {
 		return "", err
 	}
 	return strconv.Itoa(pid) + "@" + strconv.FormatUint(ticks, 10), nil
+}
+
+const processSeparator = ":procs="
+
+func targetProgram(owner string) (string, string, error) {
+	pid, start, err := processID(owner, "v1:linux:uid=")
+	if err != nil {
+		return "", "", err
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil || len(boot) == 0 {
+		return "", "", ErrTarget
+	}
+	exe := "/proc/" + strconv.Itoa(pid) + "/exe"
+	path, err := os.Readlink(exe)
+	if err != nil || strings.HasSuffix(path, " (deleted)") {
+		return "", "", ErrTarget
+	}
+	curr, err := os.Stat(exe)
+	if err != nil {
+		return "", "", ErrTarget
+	}
+	file, err := os.Stat(path)
+	if err != nil || !sameFile(curr, file) {
+		return "", "", ErrTarget
+	}
+	if token, err := procStartToken(pid); err != nil || token != strconv.Itoa(pid)+"@"+start {
+		return "", "", ErrTarget
+	}
+	return path, strings.TrimSpace(string(boot)), nil
 }

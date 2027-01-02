@@ -1,0 +1,353 @@
+{
+  "sources": [
+    {
+      "name": "all_omitted",
+      "source_filters": "[{\"state\":\"omitted\",\"peers\":[],\"tags\":[]},{\"state\":\"omitted\",\"peers\":[],\"tags\":[]},{\"state\":\"omitted\",\"peers\":[],\"tags\":[]}]",
+      "peer": "n-admin",
+      "tags": [],
+      "allow": false
+    },
+    {
+      "name": "global_empty",
+      "source_filters": "[{\"state\":\"empty_deny_all\",\"peers\":[],\"tags\":[]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}]",
+      "peer": "n-phone",
+      "tags": [
+        "tag:work"
+      ],
+      "allow": false
+    },
+    {
+      "name": "preset_empty",
+      "source_filters": "[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"empty_deny_all\",\"peers\":[],\"tags\":[]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}]",
+      "peer": "n-phone",
+      "tags": [
+        "tag:ops"
+      ],
+      "allow": false
+    },
+    {
+      "name": "invocation_empty",
+      "source_filters": "[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"empty_deny_all\",\"peers\":[],\"tags\":[]}]",
+      "peer": "n-admin",
+      "tags": [
+        "tag:work"
+      ],
+      "allow": false
+    },
+    {
+      "name": "global_peer",
+      "source_filters": "[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"omitted\",\"peers\":[],\"tags\":[]},{\"state\":\"omitted\",\"peers\":[],\"tags\":[]}]",
+      "peer": "n-admin",
+      "tags": [],
+      "allow": true
+    },
+    {
+      "name": "preset_tag",
+      "source_filters": "[{\"state\":\"omitted\",\"peers\":[],\"tags\":[]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"omitted\",\"peers\":[],\"tags\":[]}]",
+      "peer": "n-admin",
+      "tags": [
+        "tag:work"
+      ],
+      "allow": true
+    },
+    {
+      "name": "invocation_only",
+      "source_filters": "[{\"state\":\"omitted\",\"peers\":[],\"tags\":[]},{\"state\":\"omitted\",\"peers\":[],\"tags\":[]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}]",
+      "peer": "n-phone",
+      "tags": [],
+      "allow": true
+    },
+    {
+      "name": "three_layer_or_and",
+      "source_filters": "[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}]",
+      "peer": "n-laptop",
+      "tags": [
+        "tag:ops",
+        "tag:test"
+      ],
+      "allow": true
+    },
+    {
+      "name": "missing_global",
+      "source_filters": "[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}]",
+      "peer": "n-laptop",
+      "tags": [
+        "tag:test"
+      ],
+      "allow": false
+    },
+    {
+      "name": "missing_preset",
+      "source_filters": "[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}]",
+      "peer": "n-phone",
+      "tags": [
+        "tag:ops"
+      ],
+      "allow": false
+    },
+    {
+      "name": "tag_removed",
+      "source_filters": "[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}]",
+      "peer": "n-laptop",
+      "tags": [
+        "tag:ops"
+      ],
+      "allow": false
+    },
+    {
+      "name": "unknown_identity",
+      "source_filters": "[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}]",
+      "peer": "",
+      "tags": [
+        "tag:ops",
+        "tag:work",
+        "tag:test"
+      ],
+      "allow": false
+    }
+  ],
+  "denied_targets": [
+    17890,
+    19090,
+    18090,
+    18443,
+    41641,
+    41000
+  ],
+  "targets": [
+    {
+      "name": "control",
+      "target": "127.0.0.1:17890",
+      "allow": false
+    },
+    {
+      "name": "mihomo_controller",
+      "target": "127.0.0.1:19090",
+      "allow": false
+    },
+    {
+      "name": "mihomo_proxy",
+      "target": "127.0.0.1:18090",
+      "allow": false
+    },
+    {
+      "name": "bridge",
+      "target": "127.0.0.1:18443",
+      "allow": false
+    },
+    {
+      "name": "node_udp",
+      "target": "127.0.0.1:41641",
+      "allow": false
+    },
+    {
+      "name": "relay_udp",
+      "target": "127.0.0.1:41000",
+      "allow": false
+    },
+    {
+      "name": "ipv4",
+      "target": "127.0.0.1:8000",
+      "allow": true
+    },
+    {
+      "name": "ipv6",
+      "target": "[::1]:8000",
+      "allow": true
+    },
+    {
+      "name": "cross_family",
+      "target": "[::1]:18443",
+      "allow": false
+    },
+    {
+      "name": "hostname",
+      "target": "localhost:8000",
+      "allow": false
+    },
+    {
+      "name": "mapped",
+      "target": "[::ffff:127.0.0.1]:8000",
+      "allow": false
+    },
+    {
+      "name": "zone",
+      "target": "[::1%lo]:8000",
+      "allow": false
+    },
+    {
+      "name": "wildcard",
+      "target": "0.0.0.0:8000",
+      "allow": false
+    },
+    {
+      "name": "other_loopback",
+      "target": "127.0.0.2:8000",
+      "allow": false
+    },
+    {
+      "name": "zero",
+      "target": "127.0.0.1:0",
+      "allow": false
+    }
+  ],
+  "deadlines": [
+    {
+      "opened_at": 1700000000000,
+      "requested_end": 1700000010000,
+      "max_ttl": 60000,
+      "inbound_deadline": 1700000060000,
+      "policy_deadline": 1700000060000,
+      "window": false,
+      "identity_expiry": 1700000060000,
+      "expires_at": 1700000010000,
+      "shortened_by": null
+    },
+    {
+      "opened_at": 1700000000000,
+      "requested_end": 1700000060000,
+      "max_ttl": 10000,
+      "inbound_deadline": 1700000060000,
+      "policy_deadline": 1700000060000,
+      "window": false,
+      "identity_expiry": 1700000060000,
+      "expires_at": 1700000010000,
+      "shortened_by": "max_ttl"
+    },
+    {
+      "opened_at": 1700000000000,
+      "requested_end": 1700000060000,
+      "max_ttl": 60000,
+      "inbound_deadline": 1700000010000,
+      "policy_deadline": 1700000060000,
+      "window": false,
+      "identity_expiry": 1700000060000,
+      "expires_at": 1700000010000,
+      "shortened_by": "inbound_deadline"
+    },
+    {
+      "opened_at": 1700000000000,
+      "requested_end": 1700000060000,
+      "max_ttl": 60000,
+      "inbound_deadline": 1700000060000,
+      "policy_deadline": 1700000010000,
+      "window": false,
+      "identity_expiry": 1700000060000,
+      "expires_at": 1700000010000,
+      "shortened_by": "session_deadline"
+    },
+    {
+      "opened_at": 1700000000000,
+      "requested_end": 1700000060000,
+      "max_ttl": 60000,
+      "inbound_deadline": 1700000060000,
+      "policy_deadline": 1700000060000,
+      "window": false,
+      "identity_expiry": 1700000010000,
+      "expires_at": 1700000010000,
+      "shortened_by": "identity_expiry"
+    },
+    {
+      "opened_at": 1700000000000,
+      "requested_end": 1700000060000,
+      "max_ttl": 60000,
+      "inbound_deadline": 1700000060000,
+      "policy_deadline": 1700000010000,
+      "window": true,
+      "identity_expiry": 1700000060000,
+      "expires_at": 1700000010000,
+      "shortened_by": "window_end"
+    }
+  ],
+  "leases": [
+    "{\"kind\":\"gate\",\"protocol\":\"tcp\",\"lease_id\":\"lease-a\",\"lease_revision\":1,\"gate_name\":\"web\",\"listen_port\":22001,\"target\":\"127.0.0.1:8000\",\"source_filters\":[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}],\"ttl_ms\":10000,\"not_after_unix_ms\":1700000010000}",
+    "{\"kind\":\"gate\",\"protocol\":\"tcp\",\"lease_id\":\"lease-b\",\"lease_revision\":1,\"gate_name\":\"db\",\"listen_port\":22002,\"target\":\"127.0.0.1:8000\",\"source_filters\":[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}],\"ttl_ms\":10000,\"not_after_unix_ms\":1700000010000}",
+    "{\"kind\":\"gate\",\"protocol\":\"tcp\",\"lease_id\":\"lease-a\",\"lease_revision\":2,\"gate_name\":\"web\",\"listen_port\":22001,\"target\":\"127.0.0.1:8000\",\"source_filters\":[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}],\"ttl_ms\":20000,\"not_after_unix_ms\":1700000020000}",
+    "{\"kind\":\"gate\",\"protocol\":\"tcp\",\"lease_id\":\"lease-c\",\"lease_revision\":1,\"gate_name\":\"web\",\"listen_port\":22001,\"target\":\"127.0.0.1:8000\",\"source_filters\":[{\"state\":\"restricted\",\"peers\":[\"n-admin\"],\"tags\":[\"tag:ops\"]},{\"state\":\"restricted\",\"peers\":[\"n-laptop\"],\"tags\":[\"tag:work\"]},{\"state\":\"restricted\",\"peers\":[\"n-phone\"],\"tags\":[\"tag:test\"]}],\"ttl_ms\":10000,\"not_after_unix_ms\":1700000010000}"
+  ],
+  "steps": [
+    {
+      "operation": "extend",
+      "lease_id": "lease-a",
+      "expected_lease_revision": 1,
+      "error": "",
+      "active": [
+        "lease-a",
+        "lease-b"
+      ],
+      "surviving_stream": "lease-b"
+    },
+    {
+      "operation": "extend",
+      "lease_id": "lease-a",
+      "expected_lease_revision": 1,
+      "error": "lease_revision_mismatch",
+      "active": [
+        "lease-a",
+        "lease-b"
+      ],
+      "surviving_stream": "lease-b"
+    },
+    {
+      "operation": "close",
+      "lease_id": "lease-a",
+      "expected_lease_revision": 1,
+      "error": "lease_revision_mismatch",
+      "active": [
+        "lease-a",
+        "lease-b"
+      ],
+      "surviving_stream": "lease-b"
+    },
+    {
+      "operation": "close",
+      "lease_id": "lease-a",
+      "expected_lease_revision": null,
+      "error": "",
+      "active": [
+        "lease-b"
+      ],
+      "surviving_stream": "lease-b"
+    },
+    {
+      "operation": "reopen",
+      "lease_id": "lease-c",
+      "expected_lease_revision": null,
+      "error": "",
+      "active": [
+        "lease-b",
+        "lease-c"
+      ],
+      "surviving_stream": "lease-b"
+    },
+    {
+      "operation": "close",
+      "lease_id": "lease-a",
+      "expected_lease_revision": null,
+      "error": "",
+      "active": [
+        "lease-b",
+        "lease-c"
+      ],
+      "surviving_stream": "lease-b"
+    }
+  ],
+  "withdrawals": [
+    {
+      "reason": "acl_removed",
+      "forward": false
+    },
+    {
+      "reason": "identity_lost",
+      "forward": false
+    },
+    {
+      "reason": "target_substitution",
+      "forward": false
+    },
+    {
+      "reason": "expired",
+      "forward": false
+    }
+  ]
+}

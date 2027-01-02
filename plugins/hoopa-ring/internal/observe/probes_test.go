@@ -526,7 +526,7 @@ func TestResolveAuthorizedTailscaleIPLiterals(t *testing.T) {
 		return o
 	}
 
-	// Authorized IPv4, IPv4-mapped IPv6, and IPv6 literals resolve to p1 for both /v1/ping and /v1/probe/tcp.
+	// Authorized IPv4, IPv4-mapped IPv6, and IPv6 literals resolve to p1 for both /v2/ping and /v2/probe/tcp.
 	for _, tc := range []struct {
 		ref      string
 		wantPing string

@@ -21,12 +21,46 @@ type sample struct {
 	boot time.Duration
 }
 
-func readClocks() sample {
-	var ts unix.Timespec
-	if unix.ClockGettime(continuousClock, &ts) != nil {
-		return sample{}
+// Bracket time.Now so preemption cannot masquerade as a short sleep.
+var readClocks = func() sample {
+	for range 3 {
+		var before, after unix.Timespec
+		if unix.ClockGettime(continuousClock, &before) != nil {
+			return sample{}
+		}
+		now := time.Now()
+		if unix.ClockGettime(continuousClock, &after) != nil || after.Nano() < before.Nano() {
+			return sample{}
+		}
+		if after.Nano()-before.Nano() <= int64(time.Millisecond) {
+			return sample{now, time.Duration(after.Nano())}
+		}
 	}
-	return sample{time.Now(), time.Duration(ts.Nano())}
+	return sample{}
+}
+
+// ContinuousNow samples the same wall, monotonic and suspend-aware clocks
+// that constrain IPC deadlines, including on the data forwarding path.
+func ContinuousNow() (time.Time, time.Duration, error) {
+	now := readClocks()
+	if now.Time.IsZero() {
+		return time.Time{}, 0, unix.EIO
+	}
+	return now.Time, now.boot, nil
+}
+
+// Suspended fences a change in boot versus monotonic elapsed time, even
+// when a concurrent UTC correction conceals sleep. A gap in either direction
+// invalidates the sample. Keep the wall parameter for existing callers.
+func Suspended(_ time.Duration, mono, boot time.Duration) bool {
+	return (boot - mono).Abs() >= 10*time.Millisecond
+}
+
+// TrustedElapsed is shared by IPC and the forwarding path. The independent
+// UTC skew tolerance never relaxes the tighter suspend detection threshold.
+func TrustedElapsed(wall, mono, boot time.Duration) bool {
+	return wall >= 0 && mono >= 0 && boot >= 0 && !Suspended(wall, mono, boot) &&
+		(wall-mono).Abs() <= maxSkew && (wall-boot).Abs() <= maxSkew
 }
 
 type clock struct{ last, origin sample }
@@ -47,7 +81,7 @@ func (c *clock) trust(v sample) bool {
 		wall := v.Time.Round(0).Sub(base.Time.Round(0))
 		mono := v.Time.Sub(base.Time)
 		boot := v.boot - base.boot
-		if (mono-wall).Abs() > maxSkew || (boot-wall).Abs() > maxSkew || (boot-mono).Abs() > maxSkew {
+		if !TrustedElapsed(wall, mono, boot) {
 			return false
 		}
 	}

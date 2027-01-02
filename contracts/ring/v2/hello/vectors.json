@@ -1,0 +1,83 @@
+{
+  "spawnMS": 1700000000000,
+  "pluginPID": 400,
+  "challenge": {
+    "phase": "challenge",
+    "protocol": 2,
+    "hoopa_version": "v0.6",
+    "instance_id": "AAECAwQFBgcICQoLDA0ODw",
+    "daemon_nonce": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk8"
+  },
+  "response": {
+    "protocol": 2,
+    "hoopa_version": "v0.6",
+    "instance_id": "AAECAwQFBgcICQoLDA0ODw",
+    "tailscale_version": "v1.106.8",
+    "capabilities": [
+      "bounded_heartbeat",
+      "disco_ping",
+      "https_gate",
+      "ipn_watch",
+      "netcheck",
+      "netstack_only",
+      "peer_relay",
+      "peer_tcp",
+      "services",
+      "tcp_gate"
+    ],
+    "plugin_nonce": "UFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm8",
+    "nonce_proof": "fw5LYRQOA87SFPmvC327aCm8Xa7coEuA9otl9O3rHaw"
+  },
+  "finish": {
+    "phase": "finish",
+    "protocol": 2,
+    "hoopa_version": "v0.6",
+    "instance_id": "AAECAwQFBgcICQoLDA0ODw",
+    "nonce_proof": "Kvm_uFmpb7bNqb1P8Bc3jccmwrUVV1iGi14AK-aETC4"
+  },
+  "ack": {
+    "nonce_proof": "Pw1bfTnUOpXFgIM3FgLPJ04c9M5ETPKqMZNTRTaLNZQ"
+  },
+  "transcriptHex": "00000004000000020000000476302e360000000876312e3130362e3800000010000102030405060708090a0b0c0d0e0f000000040000012c000000040000019000000020303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f00000020505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f0000008d00000011626f756e6465645f6865617274626561740000000a646973636f5f70696e670000000a68747470735f676174650000000969706e5f7761746368000000086e6574636865636b0000000d6e6574737461636b5f6f6e6c790000000a706565725f72656c617900000008706565725f746370000000087365727669636573000000087463705f67617465",
+  "keysHex": {
+    "controlRequest": "0afeec8aee7dc9ffc955203cc62a057d0f886865f4d6c25c5c03c3babeba2baa",
+    "controlResponse": "d6607f8fca93c61ec0289ad2da4ba40db670235a553b3eb3fd259d077ae4966f",
+    "tunnelOpen": "bee5565226093d943ba8329228e537b21b48b1f2f966427c8793867cfd047510",
+    "tunnelAccept": "d5742d036b9e3af6ad948d09a3f9640ba23ed52be66d80fad8d3458f7ffa795e"
+  },
+  "reject": [
+    "protocol",
+    "release",
+    "upstream",
+    "instance",
+    "daemon_nonce",
+    "plugin_nonce",
+    "parent_pid",
+    "plugin_pid",
+    "challenge_proof",
+    "finish_proof",
+    "ack_proof"
+  ],
+  "timing": [
+    {
+      "startMS": 0,
+      "finishMS": 2999,
+      "valid": true
+    },
+    {
+      "startMS": 0,
+      "finishMS": 3000,
+      "valid": false
+    },
+    {
+      "startMS": 2500,
+      "finishMS": 4999,
+      "valid": true
+    },
+    {
+      "startMS": 2500,
+      "finishMS": 5000,
+      "valid": false
+    }
+  ]
+}

@@ -19,6 +19,17 @@ import (
 
 const suspendClock = unix.CLOCK_BOOTTIME
 
+// WakeSequence reads the kernel's completed suspend count. Unlike a Relay
+// inhibitor this requires neither logind nor permission to delay suspend.
+// Missing sysfs support is absence of evidence, never a synthetic wake.
+func WakeSequence() (uint64, error) {
+	b, err := os.ReadFile("/sys/power/suspend_stats/success")
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+}
+
 const (
 	defaultSystemBusSocket = "/run/dbus/system_bus_socket"
 

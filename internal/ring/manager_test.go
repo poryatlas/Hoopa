@@ -470,7 +470,7 @@ func TestManagerVerifiedBinary(t *testing.T) {
 }
 
 func TestPluginLaunchArgsAndRequiredCapabilities(t *testing.T) {
-	wantCaps := []string{"disco_ping", "ipn_watch", "netcheck", "netstack_only", "peer_relay", "peer_tcp", "tcp_gate"}
+	wantCaps := []string{"bounded_heartbeat", "disco_ping", "https_gate", "ipn_watch", "netcheck", "netstack_only", "peer_relay", "peer_tcp", "services", "tcp_gate"}
 	if !reflect.DeepEqual(requiredPluginCapabilities, wantCaps) {
 		t.Fatalf("requiredPluginCapabilities = %v, want %v", requiredPluginCapabilities, wantCaps)
 	}

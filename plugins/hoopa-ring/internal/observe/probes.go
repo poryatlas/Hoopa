@@ -36,7 +36,7 @@ type PingRequest struct {
 }
 
 type PingResponse struct {
-	// Derived locally. Protocol 1 transmits the samples for daemon-side aggregation.
+	// Derived locally. Protocol 2 transmits the samples for daemon-side aggregation.
 	P50MS, JitterMS       *float64      `json:"-"`
 	ProbeID               string        `json:"probe_id"`
 	ObservationGeneration uint64        `json:"observation_generation"`
@@ -662,7 +662,7 @@ func (op *operation) sample(index uint64, method tailcfg.PingType, timeout time.
 	return s, ""
 }
 
-// Ping matches the authenticated /v1/ping control hook.
+// Ping matches the authenticated /v2/ping control hook.
 func (o *Observer) Ping(ctx context.Context, gen uint64, _ url.Values, raw json.RawMessage) (any, string) {
 	req := PingRequest{Method: "disco", Samples: 5}
 	if !decode(raw, &req) || req.Samples < 1 || req.Samples > 10 || req.TimeoutMS > 2000 || req.Method != "disco" && req.Method != "tsmp" {

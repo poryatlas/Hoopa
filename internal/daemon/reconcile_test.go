@@ -358,7 +358,7 @@ func TestUnitDaemonRecoveryDrainPrecedenceOnCorruptLKG(t *testing.T) {
 			before, err := s.state.ReadFile(store.ApplyLastFile)
 			us1Must(t, err)
 			us1Must(t, s.state.RemoveFile(store.ApplyLastFile))
-			us1Must(t, s.finalizeCommittedTx(*pending))
+			us1Must(t, s.finalizeCommittedTx(t.Context(), *pending))
 			after, err := s.state.ReadFile(store.ApplyLastFile)
 			us1Must(t, err)
 			if !bytes.Equal(before, after) {

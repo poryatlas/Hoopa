@@ -5,8 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
-	"slices"
-	"strings"
+	"sort"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/store"
@@ -368,17 +367,15 @@ func rankedPairs(ctx context.Context, tx *sql.Tx, day, dimension string, incomin
 	for _, pair := range pairs {
 		ranked = append(ranked, pair)
 	}
-	slices.SortFunc(ranked, func(a, b rankedPair) int {
-		if a.bytes > b.bytes {
-			return -1
+	sort.Slice(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if a.bytes != b.bytes {
+			return a.bytes > b.bytes
 		}
-		if a.bytes < b.bytes {
-			return 1
+		if a.key.key != b.key.key {
+			return a.key.key < b.key.key
 		}
-		if n := strings.Compare(a.key.key, b.key.key); n != 0 {
-			return n
-		}
-		return strings.Compare(a.key.registration, b.key.registration)
+		return a.key.registration < b.key.registration
 	})
 	return ranked, nil
 }
@@ -586,17 +583,15 @@ func rankedPoolPairs(ctx context.Context, tx *sql.Tx, day string, incoming bucke
 	for _, pair := range pairs {
 		ranked = append(ranked, pair)
 	}
-	slices.SortFunc(ranked, func(a, b rankedPair) int {
-		if a.bytes > b.bytes {
-			return -1
+	sort.Slice(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if a.bytes != b.bytes {
+			return a.bytes > b.bytes
 		}
-		if a.bytes < b.bytes {
-			return 1
+		if a.key.key != b.key.key {
+			return a.key.key < b.key.key
 		}
-		if n := strings.Compare(a.key.key, b.key.key); n != 0 {
-			return n
-		}
-		return strings.Compare(a.key.registration, b.key.registration)
+		return a.key.registration < b.key.registration
 	})
 	return ranked, nil
 }

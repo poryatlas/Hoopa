@@ -214,7 +214,8 @@ func checkTransactions(t *testing.T, v policyVectors) {
 				case "commit", "commit2", "expired", "used", "lost", "fail":
 					c := commits[gen-1]
 					if step == "used" {
-						c.Permit.ID = commits[0].Permit.ID
+						// Replay the permit as issued, including its original generation.
+						c.Permit = commits[0].Permit
 					}
 					if step == "expired" {
 						c.Permit.End = a.first
@@ -293,9 +294,9 @@ func TestGoldenTunnel(t *testing.T) {
 		}
 		id, nonce := binaryField(o.StreamID, 16), binaryField(h.Get("Ring-Nonce"), 16)
 		digest := sha256.Sum256([]byte(x.Body))
-		req := tuple("hoopa-ring/1/tunnel/open", x.Method, x.Path, s.boot.Instance[:], gen, id, seq, nonce, digest[:])
+		req := tuple("hoopa-ring/2/tunnel/open", x.Method, x.Path, s.boot.Instance[:], gen, id, seq, nonce, digest[:])
 		target := x.ResponseHeaders["Ring-Target-Addr"]
-		res := tuple("hoopa-ring/1/tunnel/accept", uint32(x.Status), s.boot.Instance[:], gen, id, seq, nonce, target)
+		res := tuple("hoopa-ring/2/tunnel/accept", uint32(x.Status), s.boot.Instance[:], gen, id, seq, nonce, target)
 		checkHex(t, "tunnel open", req, x.RequestHex)
 		checkHex(t, "tunnel accept", res, x.ResponseHex)
 		headers, err := o.AcceptHeaders(netip.MustParseAddrPort(target))
@@ -371,11 +372,11 @@ func TestGoldenTunnel(t *testing.T) {
 					}
 					raw = marshal(bad)
 					sum := sha256.Sum256(raw)
-					r.Header.Set("Ring-MAC", encode(mac(k.open, "hoopa-ring/1/tunnel/open", x.Method, x.Path, s.boot.Instance[:], gen, id, seq, nonce, sum[:])))
+					r.Header.Set("Ring-MAC", encode(mac(k.open, "hoopa-ring/2/tunnel/open", x.Method, x.Path, s.boot.Instance[:], gen, id, seq, nonce, sum[:])))
 					want = "invalid_request"
 				case "early_payload":
 					var b bytes.Buffer
-					fmt.Fprintf(&b, "POST /v1/tunnel HTTP/1.1\r\nHost: hoopa-ring\r\nContent-Length: %d\r\n", len(raw))
+					fmt.Fprintf(&b, "POST /v2/tunnel HTTP/1.1\r\nHost: hoopa-ring\r\nContent-Length: %d\r\n", len(raw))
 					r.Header.Write(&b)
 					b.WriteString("\r\n" + x.Body)
 					frame := b.String()

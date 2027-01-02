@@ -124,7 +124,7 @@ func TestGoldenObservation(t *testing.T) {
 		}
 	}
 
-	// 2. Typed GET /v1/status against ipc.Status.
+	// 2. Typed GET /v2/status against ipc.Status.
 	for _, tc := range v.Status {
 		var st ipc.Status
 		checkCanonicalJSON(t, tc.Body, &st)
@@ -136,7 +136,7 @@ func TestGoldenObservation(t *testing.T) {
 		}
 	}
 
-	// 3. POST /v1/ping against observe.PingRequest / observe.PingResponse.
+	// 3. POST /v2/ping against observe.PingRequest / observe.PingResponse.
 	for _, tc := range v.Ping {
 		checkContractBytes[observe.PingRequest](t, tc.Request)
 		resp := checkContractBytes[observe.PingResponse](t, tc.Response)
@@ -151,7 +151,7 @@ func TestGoldenObservation(t *testing.T) {
 		}
 	}
 
-	// 4. POST /v1/netcheck against observe.NetcheckRequest / observe.NetcheckResponse.
+	// 4. POST /v2/netcheck against observe.NetcheckRequest / observe.NetcheckResponse.
 	for _, tc := range v.Netcheck {
 		checkContractBytes[observe.NetcheckRequest](t, tc.Request)
 		resp := checkContractBytes[observe.NetcheckResponse](t, tc.Response)
@@ -160,7 +160,7 @@ func TestGoldenObservation(t *testing.T) {
 		}
 	}
 
-	// 5. POST /v1/probe/tcp against observe.ProbeTCPRequest / observe.ProbeTCPResponse.
+	// 5. POST /v2/probe/tcp against observe.ProbeTCPRequest / observe.ProbeTCPResponse.
 	for _, tc := range v.ProbeTCP {
 		checkContractBytes[observe.ProbeTCPRequest](t, tc.Request)
 		resp := checkContractBytes[observe.ProbeTCPResponse](t, tc.Response)
@@ -185,7 +185,7 @@ func TestGoldenObservation(t *testing.T) {
 		t.Fatalf("DiagnosticGrant.passive hash mismatch: true=%s false=%s", hTrue, hFalse)
 	}
 
-	// 7. Private /v1/watch frames validated against observe.* exact contract types.
+	// 7. Private /v2/watch frames validated against observe.* exact contract types.
 	type watchEnvelope struct {
 		Type             string          `json:"type"`
 		Seq              *uint64         `json:"seq,omitempty"`

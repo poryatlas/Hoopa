@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -30,12 +31,13 @@ const (
 )
 
 type Options struct {
-	RingLeases     []wire.Lease
-	DaemonListen   string
-	StateDir       string
-	PriorRoutes    map[string]store.ActiveRouteState
-	Secret         string
-	ActiveBreakers map[string]struct{}
+	RingLeases        []wire.Lease
+	RingReservedPorts []uint16
+	DaemonListen      string
+	StateDir          string
+	PriorRoutes       map[string]store.ActiveRouteState
+	Secret            string
+	ActiveBreakers    map[string]struct{}
 }
 
 type Candidate struct {
@@ -44,6 +46,7 @@ type Candidate struct {
 	store.SnapshotBundle
 	Config              store.Config
 	DesiredInputsSHA256 string
+	CoreInputsSHA256    string
 	Provenance          store.PublicationProvenance
 	ProvenanceID        string
 }
@@ -128,9 +131,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 		}})
 	}
 
-	slices.SortFunc(routes.Routes, func(a, b route.Route) int {
-		return strings.Compare(a.Name, b.Name)
-	})
+	sort.Slice(routes.Routes, func(i, j int) bool { return routes.Routes[i].Name < routes.Routes[j].Name })
 	routeNames := make(map[string]struct{}, len(routes.Routes))
 	for _, r := range routes.Routes {
 		routeNames[r.Name] = struct{}{}
@@ -411,12 +412,13 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	if err != nil {
 		return Candidate{}, err
 	}
+	coreInputs := inputDigest
 	if intent.config != nil {
-		raw, err := store.CanonicalJSON(intent.config)
+		raw, err := lock.Root().ReadFile(store.RingConfigFile)
 		if err != nil {
 			return Candidate{}, err
 		}
-		inputDigest = store.SHA256Hex([]byte(inputDigest + "\nring.yaml\n" + store.SHA256Hex(raw)))
+		inputDigest = store.SHA256Hex([]byte(inputDigest + "\nring.yaml\n" + store.SHA256Hex(raw) + "\n" + store.RingConfigDigest(*intent.config)))
 	}
 	prov, provID, err := buildProvenance(manifest, subscriptions, subSources)
 	if err != nil {
@@ -425,7 +427,7 @@ func Compile(lock *store.ConfigLock, cache *store.Root, opts Options) (Candidate
 	return Candidate{
 		Ring: intent.config, RingReferenced: intent.referenced,
 		SnapshotBundle: store.SnapshotBundle{Manifest: manifest, YAML: config, GeoData: geodata, RuleSetBlobs: rulesetBlobs},
-		Config:         cfg, DesiredInputsSHA256: inputDigest,
+		Config:         cfg, DesiredInputsSHA256: inputDigest, CoreInputsSHA256: coreInputs,
 		Provenance: prov, ProvenanceID: provID,
 	}, nil
 }
@@ -500,7 +502,7 @@ func desiredInputsDigest(lock *store.ConfigLock, configBytes []byte, cache *stor
 		inputs[role+"/"+name] = store.SHA256Hex(data)
 		return nil
 	}
-	for _, name := range []string{"routing.yaml", "override.yaml", store.PoolsFile, store.RingConfigFile} {
+	for _, name := range []string{"routing.yaml", "override.yaml", store.PoolsFile} {
 		if err := record(lock.Root(), "config", name); err != nil {
 			return "", err
 		}
@@ -1552,16 +1554,12 @@ func loadRingIntent(lock *store.ConfigLock, cfg store.Config, routes []route.Rou
 		return intent, err
 	}
 	auto := false
-	var denied []uint16
-	for _, listen := range []string{cfg.Daemon.Listen, cfg.Core.ControllerListen, opts.DaemonListen} {
-		if ap, err := store.ParseLoopbackAddrPort(listen); err == nil {
-			denied = append(denied, ap.Port())
-		}
+	denied, err := RingReservedPorts(cfg, routes, opts.DaemonListen)
+	if err != nil {
+		return intent, err
 	}
+	denied = append(denied, opts.RingReservedPorts...)
 	for _, r := range routes {
-		if r.Type != route.External {
-			denied = append(denied, r.ListenPort)
-		}
 		if r.Ring == "auto" {
 			auto = true
 			intent.domains = append(intent.domains, r.RingDomains...)
@@ -1574,9 +1572,6 @@ func loadRingIntent(lock *store.ConfigLock, cfg store.Config, routes []route.Rou
 			return intent, invalidf("Ring references require config/ring.yaml")
 		}
 		return intent, nil
-	}
-	if err := c.ValidateRingTargets(denied...); err != nil {
-		return intent, err
 	}
 	if auto && c.Node.MagicDNSSuffix == "" {
 		dir := opts.StateDir
@@ -1594,55 +1589,11 @@ func loadRingIntent(lock *store.ConfigLock, cfg store.Config, routes []route.Rou
 			return intent, &store.RingConfigError{Code: "ring_suffix_required", Field: "node.magic_dns_suffix", Hint: "configure a specific MagicDNS suffix or verify enrollment before enabling ring: auto"}
 		}
 	}
-	if err := preflightRing(c, denied, opts.RingLeases); err != nil {
+	if err := PreflightRing(c, denied, opts.RingLeases); err != nil {
 		return intent, err
 	}
 	intent.config = &c
 	return intent, nil
-}
-
-func ringFilter(s store.RingSources) wire.SourceFilter {
-	return wire.SourceFilter{State: s.State(), Peers: s.AllowPeers, Tags: s.AllowTags}
-}
-
-// Exercise the wire encoder with the full envelope and maximum-width
-// generation. Include the per-lease source layers, which can dominate size
-// even when every individual peer set fits its own schema limit.
-func preflightRing(c store.RingConfiguration, denied []uint16, active []wire.Lease) error {
-	global := ringFilter(c.Inbound.RingSources)
-	p := wire.Policy{
-		Deadline:    wire.Deadline{TTLMS: 43200000, IssuedAtUnixMS: 9999999999999, NotAfterUnixMS: 9999999999999},
-		Outbound:    wire.Outbound{Enabled: c.Outbound.Enabled, AllowedPeers: c.Outbound.AllowedPeers, Aliases: c.Outbound.Aliases, PolicyMode: c.Outbound.PolicyMode},
-		Inbound:     wire.Inbound{Enabled: c.Inbound.Enabled, GlobalSourceFilter: global, DeniedTargets: denied},
-		Relay:       wire.Relay{Enabled: c.Relay.Enabled, StaticEndpoints: c.Relay.StaticEndpoints},
-		Diagnostics: wire.DiagnosticGrant{Passive: c.Diagnostics.Passive, Background: c.Diagnostics.ActiveProbes},
-	}
-	if c.Relay.Port != 0 {
-		p.Relay.UDPPort = &c.Relay.Port
-	}
-	for _, l := range active {
-		l.SourceFilters[0] = global
-		p.Inbound.ActiveLeases = append(p.Inbound.ActiveLeases, l)
-	}
-	if _, err := ring.Preflight(^uint64(0), p); err != nil {
-		return invalidf("validation_failed: Ring policy prepare exceeds 256 KiB or is invalid")
-	}
-	// Also check the offline case with all declared presets opened together.
-	if len(c.Inbound.Presets) == 0 {
-		return nil
-	}
-	p.Inbound.ActiveLeases = nil
-	for name, preset := range c.Inbound.Presets {
-		p.Inbound.ActiveLeases = append(p.Inbound.ActiveLeases, wire.Lease{
-			LeaseID: name, LeaseRevision: 1, GateName: name, ListenPort: preset.Port, Target: preset.Target,
-			TTLMS: uint64(preset.TTL.Milliseconds()), NotAfterUnixMS: p.Deadline.NotAfterUnixMS,
-			SourceFilters: [3]wire.SourceFilter{global, ringFilter(preset.RingSources), {State: "omitted"}},
-		})
-	}
-	if _, err := ring.Preflight(^uint64(0), p); err != nil {
-		return invalidf("validation_failed: Ring policy prepare exceeds 256 KiB or is invalid")
-	}
-	return nil
 }
 
 const ringSnapshotPrefix = "# ring magic_dns_suffix: "

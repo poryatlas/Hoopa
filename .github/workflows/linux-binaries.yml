@@ -6,6 +6,11 @@ on:
     paths:
       - .github/workflows/linux-binaries.yml
       - scripts/package-release.sh
+      - scripts/package-ring.py
+      - internal/buildinfo/**
+      - internal/deps/**
+      - internal/cli/*deps*
+      - contracts/ring/v2/**
       - scripts/package-linux.sh
       - plugins/hoopa-ring/**
   push:
@@ -88,6 +93,10 @@ jobs:
             goarch: amd64
     runs-on: ${{ matrix.os }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: hoopa-release-${{ github.sha }}
@@ -103,17 +112,22 @@ jobs:
             shasum -a 256 -c SHA256SUMS
           fi
           work=$(mktemp -d)
+          work=$(cd "$work" && pwd -P)
           trap 'rm -rf "$work"' EXIT
           mkdir -p "$work/bin" "$work/home"
           chmod 0700 "$work/home"
           tar -xzf "hoopa-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" -C "$work/bin" hoopa
           tar -xzf "hoopa-ring-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" -C "$work/bin" hoopa-ring
-          "$work/bin/hoopa" --version --json
-          "$work/bin/hoopa-ring" --version --json
-          test "$("$work/bin/hoopa-ring" --protocol)" = "1"
+          python3 ../scripts/package-ring.py "$work/bin/hoopa-ring" "${{ matrix.goos }}/${{ matrix.goarch }}" "$GITHUB_SHA" "$work/bin/hoopa"
           "$work/bin/hoopa" --home "$work/home" deps install hoopa-ring \
             --file "$PWD/hoopa-ring-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" --json
           "$work/bin/hoopa" --home "$work/home" deps check hoopa-ring --offline --strict --json
+          other=arm64
+          if [[ "${{ matrix.goarch }}" == arm64 ]]; then other=amd64; fi
+          rc=0
+          "$work/bin/hoopa" --home "$work/home" deps upgrade hoopa-ring --dry-run \
+            --file "$PWD/hoopa-ring-${{ matrix.goos }}-$other.tar.gz" --json || rc=$?
+          test "$rc" = 3
 
   draft:
     if: github.event_name == 'push' && github.ref_type == 'tag'

@@ -1,13 +1,19 @@
-# Hoopa v1.0 发行说明 · Feature 006（尚未发布）
+# Hoopa v1.0 发行说明 · 功能 006–007（尚未发布）
 
 [English](RELEASE-NOTES.md) · 简体中文 · [README](../README.zh-CN.md) · [安装与迁移](LINUX-SSH.zh-CN.md) · [故障恢复](RECOVERY.zh-CN.md)
 
-本待发行说明覆盖发布打标前的 **Hoopa v1.0（`006-hoopa-ring-cross-platform`）** 里程碑。正式发布标签打标前，CLI 短版本仍保持 `0.2.2`，请通过 `hoopa version --verbose` 比较构建。核心配置架构（`config.yaml`、`routes.yaml`、`routing.yaml`、`pools.yaml`、`notify.yaml`）、策略编译器与现有 `/v1/*` 控制 API 保持 `v1` 兼容；Ring 声明式策略（`config/ring.yaml`）与 `/v2/ring/*` 控制 API 采用 `schema_version: v2`，SQLite 计量库在带校验备份的事务中由 schema `1` 升级至 `2`。
+尚未发布的 **Hoopa v1.0** 分支中，`hoopa` 与 `hoopa-ring` 的配套版本均为 **0.2.3**。请用 `hoopa version --verbose --offline` 比较修订。核心配置架构（`config.yaml`、`routes.yaml`、`routing.yaml`、`pools.yaml`、`notify.yaml`）、策略编译器与现有 `/v1/*` 控制 API 保持 `v1` 兼容；Ring 声明式策略（`config/ring.yaml`）与 `/v2/ring/*` 控制 API 采用 `schema_version: v2`，SQLite 计量库在带校验备份的事务中由 schema `1` 升级至 `2`。
+
+## Ring 入站与升级兼容性
+
+临时 Gate 默认使用 TCP，最长 12 小时。临时 Gate 和明确批准的服务都可通过 HTTPS 访问单个回环目标。只有在授权仍有效时，服务才会续期有限授权。申请公开证书前必须确认绑定节点的完整域名。该名称会永久出现在公开的证书透明度记录中。访问范围仍限于 Tailnet。发布构建保留 ACME，裁剪 Tailscale Serve。
+
+私有 IPC 协议 2 要求插件配套，并具备新增的 `bounded_heartbeat`、`https_gate`、`services` 能力。协议不兼容时拒绝启动这组程序。按[离线配套恢复手册](RECOVERY.zh-CN.md#ring-配套程序离线升级与回退)在 0.2.2 与 0.2.3 之间切换。请保留已验证的旧 CLI 和插件。回退前先禁用服务，切勿恢复旧授权数据库。
 
 ## 运维侧核心变更
 
-- **可选按需 `hoopa-ring` 伴生插件（双模块隔离）**：核心主程序 `hoopa`（Go `1.27.4`、`-mod=vendor`）保持轻量化与**零 `tailscale.com` 依赖**，未启用 Ring 时 Mihomo `v1.19.36` 与外部代理工作流不受影响。可选私有 Tailnet 能力收敛在独立伴生插件 `hoopa-ring`（`plugins/hoopa-ring/`，以 14 个 `ts_omit_*` 发布裁剪标签链接 `tailscale.com@v1.106.8`），仅在用户显式运行 `hoopa deps install hoopa-ring` 时按需安装（严格校验和锁定，绝不回退到 `PATH` 上未校验的可执行文件），并可通过 `hoopa deps check hoopa-ring --strict` 校验。
-- **统一 `hoopa ring` 命令树与动态路由**：通过 `config/ring.yaml`（`schema_version: v2`）与统一 `hoopa ring` 命令树（`up`、`down`、`mode`、`outbound`、`inbound`、`relay`、`login`、`logout`、`status`、`peers`、`ping`、`netcheck`、`doctor`、`watch`、`history`、`logs`、`open`、`list`、`extend`、`close`、`audit`、`lockdown`、`unlock`、`migrate`）管理全部私有 Tailnet 能力。支持在规则分流路由中通过 `ring: auto` + `ring_domains` / MagicDNS / 别名动态接入、交互选择 `ring` 目标，或声明 Fail-Closed 锁定路由（`target: ring`）。三个默认关闭的独立能力开关（`outbound`、`inbound`、`relay`）通过 `/v2/ring/*` 动态切换，**零 Mihomo 重载**且不中断普通代理连接。
+- **可选按需 `hoopa-ring` 伴生插件（双模块隔离）**：核心主程序 `hoopa`（Go `1.27.4`、`-mod=vendor`）保持轻量化与**零 `tailscale.com` 依赖**，未启用 Ring 时 Mihomo `v1.19.36` 与外部代理工作流不受影响。可选私有 Tailnet 能力收敛在独立伴生插件 `hoopa-ring`（`plugins/hoopa-ring/`，以 13 个 `ts_omit_*` 发布裁剪标签链接 `tailscale.com@v1.106.8`），仅在用户显式运行 `hoopa deps install hoopa-ring` 时按需安装（严格校验和锁定，绝不回退到 `PATH` 上未校验的可执行文件），并可通过 `hoopa deps check hoopa-ring --strict` 校验。
+- **统一 `hoopa ring` 命令树与动态路由**：通过 `config/ring.yaml`（`schema_version: v2`）与统一 `hoopa ring` 命令树（`apply`、`service`、`operation`、`up`、`down`、`mode`、`outbound`、`inbound`、`relay`、`login`、`logout`、`status`、`peers`、`ping`、`netcheck`、`doctor`、`watch`、`history`、`logs`、`open`、`list`、`extend`、`close`、`audit`、`lockdown`、`unlock`、`migrate`）管理全部私有 Tailnet 能力。支持在规则分流路由中通过 `ring: auto` + `ring_domains` / MagicDNS / 别名动态接入、交互选择 `ring` 目标，或声明 Fail-Closed 锁定路由（`target: ring`）。三个默认关闭的独立能力开关（`outbound`、`inbound`、`relay`）通过 `/v2/ring/*` 动态切换，**零 Mihomo 重载**且不中断普通代理连接。
 - **有界入站 TCP Gate 与按需私有 Peer Relay**：通过 `hoopa ring open|list|extend|close|audit` 开放带明确 TTL、比较并交换（`CAS`）续期与三层 `WhoIs` Peer 授权（全局白名单、预设/临时白名单、单次开放白名单）的本机回环 TCP Gate。按需私有 Peer Relay（`hoopa ring relay on|status|off`，显式指定 `1024-65535` 内 UDP 端口）强制执行三方撤销证明（零活跃会话、`RelayServerPort == nil`、操作系统 UDP 端口释放核验）与休眠前阻滞守卫（无法证明原生休眠前阻滞器时以 `relay_suspend_guard_unavailable` 失败关闭）。
 - **五级安全优先级、持久 `lockdown` 与休眠/唤醒保护**：能力状态严格遵循五级优先级：持久 `lockdown` > 手动停用 / 分能力停用掩码 / 会话到期 > 当前窗口空闲自动停用抑制（`schedule.idle_timeout`） > 有界临时覆盖（`--for <dur>`） > 周期 IANA 时区/夏令时日程窗口（`schedule.windows`）。`hoopa ring lockdown` 立即撤销全部能力、确认拆链与 Relay 释放、回收 `hoopa-ring` 进程，并持久化覆盖守护进程重启、`hoopa apply` 与日程窗口，直至显式执行 `hoopa ring unlock`（解除锁定后进入持久停用保护，不自动拉起 Ring）。双时钟休眠/唤醒保护在休眠跨过到期/窗口边界或时钟异常跳变时立即拒绝转发（`clock_untrusted`），且处于 `stopped` 状态的普通代理流量绝不触发意外自动唤醒。
 - **L0–L6 + Relay 分层诊断、隔离计数与脱敏 `ring_*` 告警**：六态路径分类器（`direct`、`peer_relay`、`derp`、`derp_likely`、`idle`、`unknown`）与覆盖 L0–L6 + Relay 的 15 条根因规则（`hoopa ring doctor`、`ping`、`netcheck`、`watch`、`history`、`logs`）受 Ring 安全状态门控，在 `stopped`/`lockdown` 下绝不冷启动 `hoopa-ring` 或发出主动探测。Ring Peer、Gate 与 Relay 计数与 Mihomo 订阅流量严格隔离（零重复计费），按需开启的 `diagnostics.alerts` 通过 `config/notify.yaml` 投递防抖、字段白名单脱敏的 `ring_*` 告警。
@@ -30,7 +36,7 @@ Hoopa v1.0 **正式退役** v0.3 外部 `tailscaled` 编排（`config/tailscale.
 
 ## 验证边界与正式发布前仍需验收
 
-遵循 [verification-status.md](../specs/006-hoopa-ring-cross-platform/verification-status.md) 中记录的四层诚实验证模型：
+以下结果仅适用于 [006 基线](../specs/006-hoopa-ring-cross-platform/verification-status.md)。HTTPS、服务及配套迁移的独立验证请看 [007 验收记录](../specs/007-ring-https-services/evidence.md)。
 
 - **已在 Linux `amd64` 实测通过**：Tier 1 双模块离线/隔离门禁与 SC-001 体积/冷启动/RSS 预算（除下文最小容器缺失 `zsh` 的子测试外）、Tier 2 隔离多进程集成（`--mode tier2` 与 `--mode tier2-ring`，官方 Mihomo `v1.19.36` + 回环实验室控制面）以及 Tier 3 `linux/amd64` 原生主机验证（`netns-lo-only`、`--mode tier3-linux`）。
 - **正式发布 / 晋级 GA 前仍需完成（当前标记为 `unverified`）**：

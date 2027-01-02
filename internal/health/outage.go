@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
-	"strings"
+	"sort"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/store"
@@ -52,23 +52,20 @@ func CandidateDigestWithPools(routes []store.ProvenanceRoute, subs []store.Prove
 	for i, s := range normalized.Subscriptions {
 		normalized.Subscriptions[i].AllNodes = sortedSet(s.AllNodes)
 	}
-	slices.SortFunc(normalized.Routes, func(a, b store.ProvenanceRoute) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	slices.SortFunc(normalized.Subscriptions, func(a, b store.ProvenanceSubscription) int {
-		if c := strings.Compare(a.RegistrationID, b.RegistrationID); c != 0 {
-			return c
+	sort.Slice(normalized.Routes, func(i, j int) bool { return normalized.Routes[i].Name < normalized.Routes[j].Name })
+	sort.Slice(normalized.Subscriptions, func(i, j int) bool {
+		a, b := normalized.Subscriptions[i], normalized.Subscriptions[j]
+		if a.RegistrationID != b.RegistrationID {
+			return a.RegistrationID < b.RegistrationID
 		}
-		return strings.Compare(a.Name, b.Name)
+		return a.Name < b.Name
 	})
 	if len(pools) > 0 {
 		normalized.Pools = append([]store.ProvenancePool{}, pools...)
 		for i, p := range normalized.Pools {
 			normalized.Pools[i].EligibleCandidates = sortedSet(p.EligibleCandidates)
 		}
-		slices.SortFunc(normalized.Pools, func(a, b store.ProvenancePool) int {
-			return strings.Compare(a.Name, b.Name)
-		})
+		sort.Slice(normalized.Pools, func(i, j int) bool { return normalized.Pools[i].Name < normalized.Pools[j].Name })
 	}
 	raw, _ := json.Marshal(normalized)
 	return store.SHA256Hex(raw)

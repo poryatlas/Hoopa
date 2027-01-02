@@ -23,6 +23,8 @@ func depsSynopsis(op string) string {
 		return "hoopa deps check hoopa-ring [--offline] [--strict] [--json]\nhoopa deps check [--scenario auto|external|managed] [--offline] [--strict] [--json]\nDefault: auto, compare with the local daemon if present. --offline skips the daemon. --strict exits 3 on missing requirements.\nExample: hoopa deps check --scenario managed --strict"
 	case "list":
 		return "hoopa deps list [--json]\nShow pinned and installed versions. Example: hoopa deps list --json"
+	case "migrate":
+		return "hoopa deps migrate hoopa-ring --to 0.2.3|0.2.2 --cli /absolute/path/to/hoopa --old-cli-sha256 <digest> [--file <archive>] [--json]\nRun a separate trusted 0.2.3 CLI offline. Disable services and stop the daemon first. Upgrade requires the local 0.2.3 companion archive. Rollback restores the saved 0.2.2 pair and compatible Ring config, leaving initialized Ring locked down. Repeat after interruption."
 	case "upgrade":
 		return "hoopa deps upgrade hoopa-ring [--file <archive>]" + end + "\nSelect the verified CLI release for the next launch."
 	case "install", "update":
@@ -38,7 +40,7 @@ func depsSynopsis(op string) string {
 	case "prune":
 		return "hoopa deps prune hoopa-ring" + end + "\nhoopa deps prune" + tool + " [--release <version>]" + end + "\nStop the daemon first. The previous selection is retained unless named. Example: hoopa deps prune mihomo --dry-run"
 	}
-	return "hoopa deps <check|list|install|upgrade|update|use|rollback|prune> [--json]"
+	return "hoopa deps <check|list|install|upgrade|migrate|update|use|rollback|prune> [--json]"
 }
 
 func (a App) depsCommand(inv Invocation, args []string) error {
@@ -207,6 +209,27 @@ func (a App) ringDepsCommand(inv Invocation, op string, args []string) error {
 	var strict, offline bool
 	usage := func() error { return commandUsage("Invalid Ring dependency arguments", depsSynopsis(op)) }
 	switch op {
+	case "migrate":
+		var m deps.RingMigration
+		flags.StringVar(&m.To, "to", "", "target paired release")
+		flags.StringVar(&m.CLI, "cli", "", "installed CLI to replace")
+		flags.StringVar(&m.OldCLISHA256, "old-cli-sha256", "", "trusted original 0.2.2 CLI SHA-256")
+		flags.StringVar(&m.File, "file", "", "local 0.2.3 companion archive")
+		if duplicateRingFlags(args) || flags.Parse(args) != nil || flags.NArg() != 0 ||
+			!m.Valid() || flagPresent(flags, "file") && m.File == "" {
+			return usage()
+		}
+		ctx, cancel := inv.v2CommandContext(210 * time.Second)
+		defer cancel()
+		result, err := deps.MigrateRing(ctx, inv.Paths, m)
+		if err != nil {
+			return err
+		}
+		if inv.JSON {
+			return writeJSON(inv.Stdout, envelope{SchemaVersion: "v2", OK: true, Data: result})
+		}
+		_, err = fmt.Fprintf(inv.Stdout, "hoopa and hoopa-ring %s revision=%s phase=%s lockdown=%t\n", result.Version, result.Revision, result.Phase, result.Lockdown)
+		return err
 	case "check":
 		flags.BoolVar(&offline, "offline", false, "skip runtime inspection")
 		flags.BoolVar(&strict, "strict", false, "exit 3 if verification fails")

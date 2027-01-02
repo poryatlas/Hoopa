@@ -2,8 +2,8 @@
 package doctor
 
 import (
-	"cmp"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/notify"
@@ -182,8 +182,8 @@ func (r *Report) Reduce() Outcome {
 	if r.Advisories == nil {
 		r.Advisories = []string{}
 	}
-	slices.SortFunc(r.Routes, func(a, b RouteReport) int { return cmp.Compare(a.Name, b.Name) })
-	slices.SortFunc(r.Subscriptions, func(a, b SubscriptionHealth) int { return cmp.Compare(a.Name, b.Name) })
+	sort.Slice(r.Routes, func(i, j int) bool { return r.Routes[i].Name < r.Routes[j].Name })
+	sort.Slice(r.Subscriptions, func(i, j int) bool { return r.Subscriptions[i].Name < r.Subscriptions[j].Name })
 	var failed, unavailable, inconclusive, warning, positive bool
 	if r.Notify != nil {
 		warning = r.Notify.State == "config_error" || r.Notify.Failed > 0 || r.Notify.Retrying > 0
@@ -200,7 +200,7 @@ func (r *Report) Reduce() Outcome {
 			for i := range s.Subscriptions {
 				s.Subscriptions[i].updateAge(r.ObservedAt)
 			}
-			slices.SortFunc(s.Subscriptions, func(a, b Subscription) int { return cmp.Compare(a.Name, b.Name) })
+			sort.Slice(s.Subscriptions, func(i, j int) bool { return s.Subscriptions[i].Name < s.Subscriptions[j].Name })
 		}
 		warning = warning || row.healthWarning() || row.Readiness != nil && (row.Readiness.State == "blocked" || row.Readiness.State == "partial")
 		for _, c := range []Check{row.Availability, row.Ingress} {

@@ -38,7 +38,7 @@ func TestSurvivingLeaseShortenAtSameRevision(t *testing.T) {
 	p.Inbound.Global = SourceFilter{State: "restricted", Peers: []string{"n-admin"}, Tags: []string{}}
 	f := p.Inbound.Global
 	omitted := SourceFilter{State: "omitted", Peers: []string{}, Tags: []string{}}
-	lease := Lease{
+	lease := Lease{Kind: "gate", Protocol: "tcp",
 		ID:       "lease-survive",
 		Revision: 1,
 		Name:     "web",
@@ -219,7 +219,7 @@ func TestRevokeOutcomeAndRelayProofEnforcement(t *testing.T) {
 				RelayRevocation: &RelayRevocation{SessionsZero: &yes, PrefsCleared: &yes, UDPReleased: &yes},
 			},
 		}
-		a := attempt{method: "POST", path: "/v1/shutdown", id: NewID(), nonce: NewID(), gen: 0, seq: 1, issued: ms, first: ms}
+		a := attempt{method: "POST", path: "/v2/shutdown", id: NewID(), nonce: NewID(), gen: 0, seq: 1, issued: ms, first: ms}
 		body := []byte(`{"reason_code":"user_stop"}`)
 		s.mu.Lock()
 		rep := s.process(a, signed(s.boot, s.keys, a, body), body, nil, "", now)
@@ -261,20 +261,20 @@ func TestStatusOverlayDiagnosticsExpiryOnUpAndRetryAfter(t *testing.T) {
 	now := s.sample()
 	ms := uint64(now.UnixMilli())
 
-	// OnUp must only run after explicit POST /v1/up succeeds.
+	// OnUp must only run after explicit POST /v2/up succeeds.
 	upCalls := 0
 	s.hooks.OnUp = func() { upCalls++ }
 	s.confirmed, s.live = true, after(now, lifetime)
 	if upCalls != 0 {
-		t.Fatal("OnUp called before /v1/up")
+		t.Fatal("OnUp called before /v2/up")
 	}
 	upBody := marshal(Up{Identity: "id", Dir: "/tmp/node", Hostname: "ring", Deadline: Deadline{TTL: 60000, End: ms + 60000, Issued: ms}})
-	aUp := attempt{method: "POST", path: "/v1/up", id: NewID(), nonce: NewID(), gen: 0, seq: 1, issued: ms, first: ms}
+	aUp := attempt{method: "POST", path: "/v2/up", id: NewID(), nonce: NewID(), gen: 0, seq: 1, issued: ms, first: ms}
 	s.mu.Lock()
 	repUp := s.process(aUp, signed(s.boot, s.keys, aUp, upBody), upBody, nil, "", now)
 	s.mu.Unlock()
 	if repUp.status != 202 || upCalls != 1 {
-		t.Fatalf("POST /v1/up status=%d upCalls=%d body=%s", repUp.status, upCalls, repUp.body)
+		t.Fatalf("POST /v2/up status=%d upCalls=%d body=%s", repUp.status, upCalls, repUp.body)
 	}
 
 	// Status overlay projection.
@@ -306,21 +306,21 @@ func TestStatusOverlayDiagnosticsExpiryOnUpAndRetryAfter(t *testing.T) {
 	}
 
 	// Request timeouts for diagnostic vs ordinary endpoints.
-	if requestTimeout("POST", "/v1/probe/tcp") != 6*time.Second ||
-		requestTimeout("POST", "/v1/ping") != 20*time.Second ||
-		requestTimeout("POST", "/v1/netcheck") != 20*time.Second ||
-		requestTimeout("POST", "/v1/policy/revoke") != 3*time.Second ||
-		requestTimeout("GET", "/v1/status") != 3*time.Second {
+	if requestTimeout("POST", "/v2/probe/tcp") != 6*time.Second ||
+		requestTimeout("POST", "/v2/ping") != 20*time.Second ||
+		requestTimeout("POST", "/v2/netcheck") != 20*time.Second ||
+		requestTimeout("POST", "/v2/policy/revoke") != 3*time.Second ||
+		requestTimeout("GET", "/v2/status") != 3*time.Second {
 		t.Fatal("unexpected endpoint timeout table")
 	}
 
 	// 429 budget_exhausted carries Retry-After header without breaking signed JSON envelope.
 	s.hooks.Control = map[string]func(context.Context, uint64, url.Values, json.RawMessage) (any, string){
-		"/v1/ping": func(context.Context, uint64, url.Values, json.RawMessage) (any, string) {
+		"/v2/ping": func(context.Context, uint64, url.Values, json.RawMessage) (any, string) {
 			return fakeBudgetErr{secs: 4}, "budget_exhausted"
 		},
 	}
-	aPing := attempt{method: "POST", path: "/v1/ping", id: NewID(), nonce: NewID(), gen: 0, seq: 2, issued: ms, first: ms}
+	aPing := attempt{method: "POST", path: "/v2/ping", id: NewID(), nonce: NewID(), gen: 0, seq: 2, issued: ms, first: ms}
 	pingBody := []byte(`{"peer_ref":"p1","trigger":"explicit"}`)
 	s.mu.Lock()
 	repPing := s.process(aPing, signed(s.boot, s.keys, aPing, pingBody), pingBody, nil, "", now)

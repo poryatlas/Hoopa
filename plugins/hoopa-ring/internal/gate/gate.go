@@ -2,8 +2,8 @@ package gate
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
-	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -25,10 +25,12 @@ const (
 )
 
 var (
-	ErrGeneration = errors.New("generation_mismatch")
-	ErrTarget     = errors.New("target_denied")
-	ErrLease      = errors.New("lease_expired")
-	ErrSource     = errors.New("peer_denied")
+	ErrUnconfirmed = errors.New("revocation_unconfirmed")
+	ErrGeneration  = errors.New("generation_mismatch")
+	ErrTarget      = errors.New("target_denied")
+	ErrLease       = errors.New("lease_expired")
+	ErrLeaseBudget = errors.New("budget_exhausted")
+	ErrSource      = errors.New("peer_denied")
 )
 
 // ListenerFactory is satisfied directly by *tsnet.Server.
@@ -65,6 +67,12 @@ type Record struct {
 }
 
 type listener struct {
+	strict        bool
+	fqdn          string
+	lease         ipc.Lease
+	bootEnd       time.Duration
+	checkingOwner bool
+
 	record        Record
 	filters       [3]SourceFilter
 	target        netip.AddrPort
@@ -74,30 +82,50 @@ type listener struct {
 	timer         *time.Timer
 	flows         map[*flow]bool
 }
-type flow struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	src, dst net.Conn
-	remote   netip.AddrPort
-	peer     string
-}
-
 type Manager struct {
+	programs    executableCache
+	certificate func(ipc.Lease) *tls.Certificate
+	dial        func(context.Context, string, string) (net.Conn, error)
+	clock       func() (time.Time, time.Duration, error)
+	first, last reading
+	untrusted   bool
+
 	mu                   sync.Mutex
 	factory              ListenerFactory
 	lookup               Lookup
 	owner                Owner
 	onChange             func(Record)
+	forceExit            func()
+	exitOnce             sync.Once
 	generation, epoch    uint64
 	fenced               bool
 	live                 map[string]*listener
 	retired              map[string]bool
+	leaseIDLimit         int
+	leaseIDsSealed       bool
 	history              []Record
 	pending, connections int
 }
 
 func NewManager(factory ListenerFactory, lookup Lookup, owner Owner) *Manager {
-	return &Manager{factory: factory, lookup: lookup, owner: owner, live: make(map[string]*listener), retired: make(map[string]bool)}
+	return &Manager{
+		clock:        ipc.ContinuousNow,
+		dial:         (&net.Dialer{}).DialContext,
+		factory:      factory,
+		lookup:       lookup,
+		owner:        owner,
+		live:         make(map[string]*listener),
+		retired:      make(map[string]bool),
+		leaseIDLimit: ipc.DefaultLeaseIDLimit,
+	}
+}
+
+// SetForceExit is the runtime watchdog used when resource teardown cannot
+// be confirmed. The callback must schedule termination without blocking.
+func (m *Manager) SetForceExit(fn func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.forceExit = fn
 }
 
 // SetOnChange registers an optional callback invoked (outside internal locks)
@@ -155,7 +183,8 @@ func ValidateTarget(target string, denied []uint16) (netip.AddrPort, error) {
 	return ap, nil
 }
 
-func candidate(l ipc.Lease, global SourceFilter, denied []uint16, now time.Time) (*listener, error) {
+func candidate(l ipc.Lease, global SourceFilter, denied []uint16, stamp reading) (*listener, error) {
+	now := stamp.at
 	target, err := ValidateTarget(l.Target, denied)
 	if err != nil {
 		return nil, err
@@ -163,78 +192,113 @@ func candidate(l ipc.Lease, global SourceFilter, denied []uint16, now time.Time)
 	if len(l.Sources) != 3 || !reflect.DeepEqual(global, l.Sources[0]) || !admissible([3]SourceFilter(l.Sources)) {
 		return nil, ErrSource
 	}
-	if !ipc.ValidStableID(l.ID) || l.Name == "" || l.Listen == 0 || l.Revision == 0 || l.TTL == 0 || l.TTL > uint64((12*time.Hour).Milliseconds()) || l.End <= uint64(now.UnixMilli()) || l.End > uint64(now.Add(12*time.Hour).UnixMilli()) {
+	if now.IsZero() || !l.ValidMetadata() || !ipc.ValidStableID(l.ID) || l.Name == "" || l.Listen == 0 || l.Revision == 0 || l.TTL == 0 || l.TTL > uint64((12*time.Hour).Milliseconds()) || l.End <= uint64(now.UnixMilli()) || l.End > uint64(now.Add(12*time.Hour).UnixMilli()) {
 		return nil, ErrLease
 	}
 	left := min(time.Duration(l.TTL)*time.Millisecond, time.UnixMilli(int64(l.End)).Sub(now))
 	r := Record{ID: l.ID, Revision: l.Revision, Name: l.Name, Listen: l.Listen, State: "open", Target: l.Target, End: l.End, Counts: GateCounts{RejectedByCode: map[string]uint64{}}}
-	g := &listener{record: r, target: target, cutoff: now.Add(left), limit: now.Add(12 * time.Hour), flows: make(map[*flow]bool)}
+	g := &listener{
+		strict: l.TargetProof != "", fqdn: l.FQDN, lease: l,
+		bootEnd: stamp.boot + left, cutoff: now.Add(left), limit: now.Add(12 * time.Hour),
+		record: r, target: target, flows: make(map[*flow]bool),
+	}
 	for j, f := range l.Sources {
 		g.filters[j] = SourceFilter{State: f.State, Peers: slices.Clone(f.Peers), Tags: slices.Clone(f.Tags)}
 	}
+	g.lease.Sources = g.filters[:]
 	return g, nil
 }
 
-func (g *listener) expired() bool {
-	now := time.Now()
-	return !now.Before(g.cutoff) || uint64(now.UnixMilli()) >= g.record.End
+// SetCertificate installs a nonblocking, read-only snapshot lookup.
+// The callback must not perform issuance or call back into the registry.
+func (m *Manager) SetCertificate(fn func(ipc.Lease) *tls.Certificate) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.certificate = fn
 }
 
-// Validate checks candidate inbound leases, source filters, denied targets,
-// revision constraints, and live loopback target ownership during Prepare
-// without binding any Tailnet listener or mutating active Gate state.
+func (m *Manager) ready(g *listener) bool {
+	return g.lease.Protocol == "tcp" || m.certificate != nil && m.certificate(g.lease) != nil
+}
+
+func (m *Manager) expiredLocked(g *listener) bool {
+	return g.expiredAt(m.readLocked()) || !m.ready(g)
+}
+
+func (g *listener) expiredAt(now reading) bool {
+	return now.at.IsZero() || !now.at.Before(g.cutoff) || now.boot >= g.bootEnd || uint64(now.at.UnixMilli()) >= g.record.End
+}
+
+// Validate and Activate must agree on which leases can inherit a listener.
+// Gate extensions keep the original limit. Only a new generation and service
+// grant sequence can hand over an unexpired service to another finite term.
+func (m *Manager) candidatesLocked(in ipc.Inbound, reserved []uint16) (map[string]*listener, error) {
+	wanted := make(map[string]*listener)
+	if len(in.Leases) > maxLeases || len(in.Leases) > 0 && (!in.Enabled || in.Denied == nil || m.lookup == nil || m.owner == nil || m.factory == nil) {
+		return wanted, ErrTarget
+	}
+	ports := append(slices.Clone(in.Denied), reserved...)
+	for _, l := range in.Leases {
+		ports = append(ports, l.Listen)
+	}
+	names, used := map[string]bool{}, map[uint16]bool{}
+	leaseIDs := len(m.live) + len(m.retired)
+	stamp := m.readLocked()
+	var failure error
+	for _, l := range in.Leases {
+		g, err := candidate(l, in.Global, ports, stamp)
+		if err != nil {
+			failure = err
+			continue
+		}
+		if names[l.Name] || used[l.Listen] || wanted[l.ID] != nil || m.retired[l.ID] || !m.ready(g) || slices.Contains(reserved, l.Listen) {
+			failure = ErrLease
+			continue
+		}
+		names[l.Name], used[l.Listen] = true, true
+		if old := m.live[l.ID]; old != nil {
+			if old.expiredAt(stamp) || !l.Continues(old.lease) || l.Kind == "gate" && (l.End > uint64(old.limit.UnixMilli()) || g.cutoff.After(old.limit)) {
+				failure = ErrLease
+				continue
+			}
+			g.owner = old.owner
+		} else if l.Revision != 1 || l.Kind == "service" && l.GrantSeq != 1 {
+			failure = ErrLease
+			continue
+		} else {
+			leaseIDs++
+			if m.leaseIDsSealed || leaseIDs > m.leaseIDLimit {
+				return nil, ErrLeaseBudget
+			}
+		}
+		wanted[l.ID] = g
+	}
+	return wanted, failure
+}
+
+func (m *Manager) verifyListener(ctx context.Context, g *listener) (string, error) {
+	owner, err := m.checkOwner(ctx, g.target, nil, g.lease.TargetProof != "")
+	if err != nil || g.owner != "" && g.owner != owner || g.lease.TargetProof != "" && g.lease.TargetProof != owner {
+		return "", ErrTarget
+	}
+	return owner, nil
+}
+
+// Validate performs local inspection without binding any Tailnet listener.
 func (m *Manager) Validate(ctx context.Context, generation uint64, in ipc.Inbound, reserved ...uint16) error {
 	m.mu.Lock()
 	if generation < m.generation || generation == m.generation && !m.fenced {
 		m.mu.Unlock()
 		return ErrGeneration
 	}
-	if len(in.Leases) > maxLeases || len(in.Leases) > 0 && (!in.Enabled || in.Denied == nil || m.lookup == nil || m.owner == nil || m.factory == nil) {
-		m.mu.Unlock()
-		return ErrTarget
-	}
-	ports := append(slices.Clone(in.Denied), reserved...)
-	for _, l := range in.Leases {
-		ports = append(ports, l.Listen)
-	}
-	names, used, seen := map[string]bool{}, map[uint16]bool{}, map[string]bool{}
-	type targetCheck struct {
-		target   netip.AddrPort
-		oldOwner string
-	}
-	checks := make([]targetCheck, 0, len(in.Leases))
-	now := time.Now()
-	for _, l := range in.Leases {
-		g, err := candidate(l, in.Global, ports, now)
-		if err != nil {
-			m.mu.Unlock()
-			return err
-		}
-		if names[l.Name] || used[l.Listen] || seen[l.ID] || m.retired[l.ID] {
-			m.mu.Unlock()
-			return ErrLease
-		}
-		names[l.Name], used[l.Listen], seen[l.ID] = true, true, true
-		old := m.live[l.ID]
-		if old == nil && l.Revision != 1 || old != nil && (old.expired() || old.record.Revision > l.Revision ||
-			old.record.Name != l.Name || old.record.Listen != l.Listen || old.target != g.target || !reflect.DeepEqual(old.filters, g.filters) ||
-			l.Revision == old.record.Revision && l.End > old.record.End || l.End > uint64(old.limit.UnixMilli())) {
-			m.mu.Unlock()
-			return ErrLease
-		}
-		var oldOwner string
-		if old != nil {
-			oldOwner = old.owner
-		}
-		checks = append(checks, targetCheck{target: g.target, oldOwner: oldOwner})
-	}
-	ownerFn := m.owner
+	wanted, err := m.candidatesLocked(in, reserved)
 	m.mu.Unlock()
-
-	for _, c := range checks {
-		owner, err := ownerFn(ctx, c.target, nil)
-		if err != nil || owner == "" || c.oldOwner != "" && c.oldOwner != owner {
-			return ErrTarget
+	if err != nil {
+		return err
+	}
+	for _, g := range wanted {
+		if _, err := m.verifyListener(ctx, g); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -250,56 +314,33 @@ func (m *Manager) Reconcile(ctx context.Context, generation uint64, in ipc.Inbou
 		m.mu.Unlock()
 		return ErrGeneration
 	}
+	wanted, failure := m.candidatesLocked(in, reserved)
+	if failure == ErrLeaseBudget {
+		m.mu.Unlock()
+		return failure
+	}
 	m.generation, m.fenced = generation, false
 	m.epoch++
 	epoch := m.epoch
-	wanted := make(map[string]*listener)
-	var failure error
-	if len(in.Leases) > maxLeases || len(in.Leases) > 0 && (!in.Enabled || in.Denied == nil || m.lookup == nil || m.owner == nil || m.factory == nil) {
-		failure = ErrTarget
-	} else {
-		ports := append(slices.Clone(in.Denied), reserved...)
-		for _, l := range in.Leases {
-			ports = append(ports, l.Listen)
-		}
-		names, used := map[string]bool{}, map[uint16]bool{}
-		now := time.Now()
-		for _, l := range in.Leases {
-			g, err := candidate(l, in.Global, ports, now)
-			if err != nil {
-				failure = err
-				continue
-			}
-			if names[l.Name] || used[l.Listen] || wanted[l.ID] != nil || m.retired[l.ID] {
-				failure = ErrLease
-				continue
-			}
-			names[l.Name], used[l.Listen] = true, true
-			old := m.live[l.ID]
-			if old == nil && l.Revision != 1 || old != nil && (old.expired() || old.record.Revision > l.Revision ||
-				old.record.Name != l.Name || old.record.Listen != l.Listen || old.target != g.target || !reflect.DeepEqual(old.filters, g.filters) ||
-				l.Revision == old.record.Revision && l.End > old.record.End || l.End > uint64(old.limit.UnixMilli())) {
-				failure = ErrLease
-				continue
-			}
-			wanted[l.ID] = g
-		}
-	}
+	var cleanup drain
 	var events []Record
 	for id, old := range m.live {
 		if wanted[id] == nil {
-			if rec, _, ok := m.closeLocked(old, "closed"); ok {
+			if rec, _, ok := m.closeLocked(old, "closed", &cleanup); ok {
 				events = append(events, rec)
 			}
 			continue
 		}
 		for f := range old.flows {
 			if f.peer == "" {
-				m.dropLocked(old, f)
+				m.dropLocked(old, f, &cleanup)
 			}
 		}
 	}
 	m.mu.Unlock()
+	if err := m.drain(&cleanup); err != nil {
+		return err
+	}
 	m.notify(events)
 	events = nil
 	if failure != nil {
@@ -307,7 +348,9 @@ func (m *Manager) Reconcile(ctx context.Context, generation uint64, in ipc.Inbou
 	}
 
 	// Stage new listeners without accepting. Never hold the registry lock
-	// across external verification or Listen. A higher generation can preempt.
+	// across external verification or Listen. Only this epoch can publish its
+	// reserved IDs. An intervening revoke invalidates the epoch, and automatic
+	// expiry only transfers IDs from live to retired.
 	staged := []net.Listener{}
 	defer func() {
 		for _, ln := range staged {
@@ -315,7 +358,7 @@ func (m *Manager) Reconcile(ctx context.Context, generation uint64, in ipc.Inbou
 		}
 	}()
 	for id, g := range wanted {
-		owner, err := m.owner(ctx, g.target, nil)
+		owner, err := m.verifyListener(ctx, g)
 		m.mu.Lock()
 		if epoch != m.epoch {
 			m.mu.Unlock()
@@ -325,17 +368,20 @@ func (m *Manager) Reconcile(ctx context.Context, generation uint64, in ipc.Inbou
 		if err != nil || owner == "" || old != nil && old.owner != owner {
 			var closedRec []Record
 			if old != nil {
-				if rec, _, ok := m.closeLocked(old, "closed"); ok {
+				if rec, _, ok := m.closeLocked(old, "closed", &cleanup); ok {
 					closedRec = append(closedRec, rec)
 				}
 			}
 			m.mu.Unlock()
+			if err := m.drain(&cleanup); err != nil {
+				return err
+			}
 			m.notify(closedRec)
 			return ErrTarget
 		}
-		retired := m.retired[id]
+		retired := m.retired[id] || m.expiredLocked(g)
 		m.mu.Unlock()
-		if retired || ctx.Err() != nil || g.expired() {
+		if retired || ctx.Err() != nil {
 			return ErrLease
 		}
 		g.owner = owner
@@ -355,7 +401,7 @@ func (m *Manager) Reconcile(ctx context.Context, generation uint64, in ipc.Inbou
 	}
 	for id, g := range wanted {
 		old := m.live[id]
-		if ctx.Err() != nil || m.retired[id] || g.expired() || old != nil && old.expired() {
+		if ctx.Err() != nil || m.retired[id] || m.expiredLocked(g) || old != nil && m.expiredLocked(old) {
 			m.mu.Unlock()
 			return ErrLease
 		}
@@ -363,11 +409,14 @@ func (m *Manager) Reconcile(ctx context.Context, generation uint64, in ipc.Inbou
 	for id, g := range wanted {
 		if old := m.live[id]; old != nil {
 			if old.record.Revision != g.record.Revision {
-				old.cutoff = g.cutoff
+				old.cutoff, old.bootEnd = g.cutoff, g.bootEnd
+				old.lease = g.lease
 				old.record.Revision, old.record.End = g.record.Revision, g.record.End
 				m.armLocked(old)
 				events = append(events, snapshot(old.record))
-			} else if g.cutoff.Before(old.cutoff) || g.record.End < old.record.End {
+			} else if g.cutoff.Before(old.cutoff) || g.bootEnd < old.bootEnd || g.record.End < old.record.End {
+				old.bootEnd = min(old.bootEnd, g.bootEnd)
+				old.lease = g.lease
 				if g.cutoff.Before(old.cutoff) {
 					old.cutoff = g.cutoff
 				}
@@ -392,22 +441,51 @@ func (m *Manager) armLocked(g *listener) {
 	if g.timer != nil {
 		g.timer.Stop()
 	}
-	id, rev := g.record.ID, g.record.Revision
-	g.timer = time.AfterFunc(min(time.Second, time.Until(g.cutoff)), func() {
-		var expired []Record
+	id := g.record.ID
+	var timer *time.Timer
+	timer = time.AfterFunc(min(time.Second, g.cutoff.Sub(m.readLocked().at)), func() {
 		m.mu.Lock()
-		if m.live[id] == g && g.record.Revision == rev {
-			if g.expired() {
-				if rec, _, ok := m.closeLocked(g, "expired"); ok {
-					expired = append(expired, rec)
-				}
-			} else {
-				m.armLocked(g)
-			}
+		if m.live[id] != g || g.timer != timer {
+			m.mu.Unlock()
+			return
+		}
+		if m.expiredLocked(g) {
+			m.endLocked(g, "expired")
+			return
+		}
+		// Entry ownership can change even with no arriving requests.
+		revision := g.record.Revision
+		check := g.lease.TargetProof != "" && !g.checkingOwner
+		if check {
+			g.checkingOwner = true
+		}
+		m.armLocked(g)
+		m.mu.Unlock()
+		if !check {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		owner, err := m.checkOwner(ctx, g.target, nil, true)
+		cancel()
+		m.mu.Lock()
+		g.checkingOwner = false
+		if m.live[id] == g && g.record.Revision == revision && (err != nil || owner != g.owner) {
+			m.endLocked(g, "closed")
+			return
 		}
 		m.mu.Unlock()
-		m.notify(expired)
 	})
+	g.timer = timer
+}
+
+func (m *Manager) endLocked(g *listener, state string) {
+	var cleanup drain
+	rec, _, ok := m.closeLocked(g, state, &cleanup)
+	m.mu.Unlock()
+	m.drain(&cleanup)
+	if ok {
+		m.notify([]Record{rec})
+	}
 }
 
 // Revoke also works during an in-flight Reconcile. Empty ids revokes all.
@@ -430,13 +508,11 @@ func (m *Manager) RevokeInbound(generation uint64, keep bool, ids ...string) (cl
 	m.fenced = generation > m.generation
 	m.generation = generation
 	m.epoch++
-	for _, id := range ids {
-		m.retired[id] = true
-	}
 	var events []Record
+	var cleanup drain
 	for id, g := range m.live {
 		if !keep || slices.Contains(ids, id) {
-			if rec, flows, ok := m.closeLocked(g, "closed"); ok {
+			if rec, flows, ok := m.closeLocked(g, "closed", &cleanup); ok {
 				closedGates++
 				closedFlows += flows
 				events = append(events, rec)
@@ -445,31 +521,29 @@ func (m *Manager) RevokeInbound(generation uint64, keep bool, ids ...string) (cl
 		}
 		for f := range g.flows {
 			if f.peer == "" {
-				m.dropLocked(g, f)
+				m.dropLocked(g, f, &cleanup)
 			}
 		}
 	}
+	for _, id := range ids {
+		if m.retired[id] {
+			continue
+		}
+		if len(m.live)+len(m.retired) >= m.leaseIDLimit {
+			// Retiring live IDs always has room. An unseen ID may not
+			// fit, so deny future new IDs without blocking revocation.
+			m.leaseIDsSealed = true
+			break
+		}
+		m.retired[id] = true
+	}
 	m.mu.Unlock()
+	err = m.drain(&cleanup)
 	m.notify(events)
-	return closedGates, closedFlows, nil
+	return closedGates, closedFlows, err
 }
 
-func (m *Manager) dropLocked(g *listener, f *flow) {
-	if !g.flows[f] {
-		return
-	}
-	delete(g.flows, f)
-	m.connections--
-	f.cancel()
-	_ = f.src.Close()
-	if f.dst != nil {
-		_ = f.dst.Close()
-	}
-	if f.peer != "" {
-		g.record.ActiveConnections--
-	}
-}
-func (m *Manager) closeLocked(g *listener, state string) (Record, uint64, bool) {
+func (m *Manager) closeLocked(g *listener, state string, cleanup *drain) (Record, uint64, bool) {
 	if m.live[g.record.ID] != g {
 		return Record{}, 0, false
 	}
@@ -477,10 +551,10 @@ func (m *Manager) closeLocked(g *listener, state string) (Record, uint64, bool) 
 	m.retired[g.record.ID] = true
 	g.timer.Stop()
 	g.record.State = state
-	_ = g.ln.Close()
+	cleanup.listeners = append(cleanup.listeners, g.ln)
 	closedFlows := g.record.ActiveConnections
 	for f := range g.flows {
-		m.dropLocked(g, f)
+		m.dropLocked(g, f, cleanup)
 	}
 	rec := snapshot(g.record)
 	if len(m.history) >= maxHistory {
@@ -525,21 +599,11 @@ func (m *Manager) accept(g *listener) {
 		c, err := g.ln.Accept()
 		m.mu.Lock()
 		if err != nil {
-			var closed []Record
-			if rec, _, ok := m.closeLocked(g, "closed"); ok {
-				closed = append(closed, rec)
-			}
-			m.mu.Unlock()
-			m.notify(closed)
+			m.endLocked(g, "closed")
 			return
 		}
-		if m.live[g.record.ID] != g || g.expired() {
-			var expired []Record
-			if rec, _, ok := m.closeLocked(g, "expired"); ok {
-				expired = append(expired, rec)
-			}
-			m.mu.Unlock()
-			m.notify(expired)
+		if m.live[g.record.ID] != g || m.expiredLocked(g) {
+			m.endLocked(g, "expired")
 			c.Close()
 			return
 		}
@@ -558,7 +622,7 @@ func (m *Manager) accept(g *listener) {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		f := &flow{src: c, remote: remote, ctx: ctx, cancel: cancel}
+		f := &flow{src: c, remote: remote, ctx: ctx, cancel: cancel, done: make(chan struct{}), upstreams: make(map[*upstream]bool)}
 		m.connections++
 		m.pending++
 		g.flows[f] = true
@@ -574,117 +638,4 @@ func (m *Manager) authorized(ctx context.Context, g *listener, f *flow) string {
 		return ""
 	}
 	return id
-}
-
-func (m *Manager) admit(g *listener, f *flow) string {
-	ctx, cancel := context.WithTimeout(f.ctx, time.Second)
-	defer cancel()
-	id := m.authorized(ctx, g, f)
-	if id == "" {
-		return "peer_denied"
-	}
-	if owner, err := m.owner(ctx, g.target, nil); err != nil || owner != g.owner {
-		return "target_denied"
-	}
-	if ctx.Err() != nil || !m.current(g, f) {
-		return "lease_expired"
-	}
-	dst, err := (&net.Dialer{}).DialContext(ctx, "tcp", g.target.String())
-	if err != nil {
-		return "target_unavailable"
-	}
-	m.mu.Lock()
-	if !g.flows[f] || g.expired() {
-		m.mu.Unlock()
-		dst.Close()
-		return "lease_expired"
-	}
-	f.dst = dst
-	m.mu.Unlock()
-	if owner, err := m.owner(ctx, g.target, dst); err != nil || owner != g.owner || ctx.Err() != nil {
-		return "target_denied"
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !g.flows[f] || g.expired() {
-		return "lease_expired"
-	}
-	f.peer = id
-	g.record.ActiveConnections++
-	g.record.Counts.Allowed++
-	return ""
-}
-
-func (m *Manager) current(g *listener, f *flow) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return g.flows[f] && !g.expired()
-}
-func (m *Manager) serve(g *listener, f *flow) {
-	code := m.admit(g, f)
-	m.mu.Lock()
-	m.pending--
-	if code != "" || !g.flows[f] {
-		if g.flows[f] {
-			g.record.Counts.RejectedByCode[code]++
-			if strings.HasPrefix(code, "target_") {
-				g.record.Counts.TargetFailures++
-			}
-			m.dropLocked(g, f)
-		}
-		m.mu.Unlock()
-		return
-	}
-	m.mu.Unlock()
-	defer func() { m.mu.Lock(); m.dropLocked(g, f); m.mu.Unlock() }()
-	done := make(chan bool, 2)
-	go func() { done <- m.copy(g, f, f.dst, f.src, true) }()
-	go func() { done <- m.copy(g, f, f.src, f.dst, false) }()
-	ticker := time.NewTicker(400 * time.Millisecond)
-	defer ticker.Stop()
-	for halves := 0; halves < 2; {
-		select {
-		case <-f.ctx.Done():
-			return
-		case ok := <-done:
-			if !ok {
-				return
-			}
-			halves++
-		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(f.ctx, 600*time.Millisecond)
-			id := m.authorized(ctx, g, f)
-			cancel()
-			if id != f.peer {
-				return
-			}
-		}
-	}
-}
-
-func (m *Manager) copy(g *listener, f *flow, dst, src net.Conn, rx bool) bool {
-	var buf [16 << 10]byte
-	for {
-		n, err := src.Read(buf[:])
-		if n > 0 {
-			if dst.SetWriteDeadline(time.Now().Add(time.Second)) != nil || !m.current(g, f) {
-				return false
-			}
-			sent, werr := dst.Write(buf[:n])
-			m.mu.Lock()
-			if rx {
-				g.record.Counts.AppRXBytes += uint64(sent)
-			} else {
-				g.record.Counts.AppTXBytes += uint64(sent)
-			}
-			m.mu.Unlock()
-			if werr != nil || sent != n {
-				return false
-			}
-		}
-		if err != nil {
-			cw, ok := dst.(interface{ CloseWrite() error })
-			return err == io.EOF && ok && cw.CloseWrite() == nil
-		}
-	}
 }

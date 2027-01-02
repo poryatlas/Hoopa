@@ -44,6 +44,8 @@ type apiTestPlugin struct {
 	leaseClosed        map[string]bool
 	leaseMismatchErr   error
 	prepareCalls       int
+	prepareErr         error
+	observePolicy      func(wire.Policy)
 }
 
 func newAPITestPlugin(instanceID string) *apiTestPlugin {
@@ -164,6 +166,12 @@ func (p *apiTestPlugin) PolicyPrepare(_ context.Context, r wire.PrepareRequest) 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.prepareCalls++
+	if p.observePolicy != nil {
+		p.observePolicy(r.Policy)
+	}
+	if p.prepareErr != nil {
+		return wire.PrepareResponse{}, p.prepareErr
+	}
 	// Mirror plugin ipc/policy.go retired-lease & immutable-metadata invariants!
 	for _, l := range r.Policy.Inbound.ActiveLeases {
 		if p.leaseClosed[l.LeaseID] {
@@ -210,6 +218,9 @@ func (p *apiTestPlugin) PolicyCommit(_ context.Context, r wire.CommitRequest) (w
 	defer p.mu.Unlock()
 	pol := p.prepared.Policy
 	p.committed = pol
+	if p.observePolicy != nil {
+		p.observePolicy(pol)
+	}
 	p.effective = wire.Capabilities{Outbound: pol.Outbound.Enabled, Inbound: pol.Inbound.Enabled, Relay: pol.Relay.Enabled}
 	clear(p.leaseSeen)
 	var listenPorts []uint16
@@ -255,6 +266,9 @@ func (p *apiTestPlugin) InboundList(_ context.Context, g uint64, _ wire.Page) (w
 	}
 	items := make([]wire.Gate, 0, len(p.committed.Inbound.ActiveLeases)+1)
 	for _, l := range p.committed.Inbound.ActiveLeases {
+		if !p.effective.Inbound || p.leaseClosed[l.LeaseID] {
+			continue
+		}
 		items = append(items, wire.Gate{
 			LeaseID:           l.LeaseID,
 			LeaseRevision:     l.LeaseRevision,
@@ -362,6 +376,7 @@ type ringAPIHarness struct {
 	plugins  []*apiTestPlugin
 	monitor  *apiSleepMonitor
 	expiring []ring.RingInboundLease
+	warned   chan struct{}
 }
 
 func newRingAPIHarness(t *testing.T, ringYAML string, monitor platform.SleepMonitor) *ringAPIHarness {
@@ -390,7 +405,7 @@ func newRingAPIHarness(t *testing.T, ringYAML string, monitor platform.SleepMoni
 	}))
 	us1Must(t, st.Close())
 
-	h := &ringAPIHarness{t: t, s: s, listen: listen, token: token}
+	h := &ringAPIHarness{t: t, s: s, listen: listen, token: token, warned: make(chan struct{}, 1)}
 	if mon, ok := monitor.(*apiSleepMonitor); ok {
 		h.monitor = mon
 	}
@@ -398,10 +413,14 @@ func newRingAPIHarness(t *testing.T, ringYAML string, monitor platform.SleepMoni
 		SleepMonitor:     monitor,
 		PortReservations: s.ringPortReservations,
 		OnGateExpiring: func(l ring.RingInboundLease) {
+			s.onRingGateExpiring(l)
 			h.mu.Lock()
 			h.expiring = append(h.expiring, l)
 			h.mu.Unlock()
-			s.onRingGateExpiring(l)
+			select {
+			case h.warned <- struct{}{}:
+			default:
+			}
 		},
 		LabPlugin: func(_ context.Context, id string) (ring.PluginTransport, func(), chan struct{}, error) {
 			p := newAPITestPlugin(id)
@@ -412,7 +431,10 @@ func newRingAPIHarness(t *testing.T, ringYAML string, monitor platform.SleepMoni
 		},
 	})
 	us1Must(t, err)
-	t.Cleanup(func() { _ = mgr.Shutdown(context.Background()) })
+	t.Cleanup(func() {
+		_ = mgr.Shutdown(context.Background())
+		s.finishRingEvents()
+	})
 	s.ring = mgr
 	h.h = s.handler()
 	return h
@@ -527,12 +549,17 @@ relay:
 	if strings.Contains(w.Body.String(), "n-admin") || strings.Contains(w.Body.String(), "tag:ops") {
 		t.Fatalf("raw source identifiers leaked in open response: %s", w.Body.String())
 	}
-	// Immediate warn_before callback must have fired for 10m <= 15m!
+	// Projection installs deliver the immediately due warning asynchronously.
+	select {
+	case <-h.warned:
+	case <-time.After(time.Second):
+		t.Fatal("missing immediately due warn_before event")
+	}
 	h.mu.Lock()
-	warnCount := len(h.expiring)
+	warnings := slices.Clone(h.expiring)
 	h.mu.Unlock()
-	if warnCount != 1 || h.expiring[0].LeaseID != sshLeaseID || h.expiring[0].LeaseRevision != 1 {
-		t.Fatalf("expected immediate warn_before event, got %d", warnCount)
+	if len(warnings) != 1 || warnings[0].LeaseID != sshLeaseID || warnings[0].LeaseRevision != 1 {
+		t.Fatalf("expected one immediate warn_before event: %+v", warnings)
 	}
 
 	// Idempotent retry with same request_id returns cached HTTP 201 without opening a second lease or advancing generation.
@@ -859,6 +886,61 @@ relay:
 	}
 	if !plugin.killed.Load() {
 		t.Fatal("missing Relay revocation proof did not force-reap plugin child")
+	}
+}
+
+func TestRingReductionWithRelayIgnoresUncommittedPortConflict(t *testing.T) {
+	h := newRingAPIHarness(t, `schema_version: v2
+node: {hostname: h, tailnet_id: tn-test, magic_dns_suffix: lab.ts.net}
+inbound: {allow_peers: [n-admin]}
+relay: {port: 43210}
+`, &apiSleepMonitor{supported: true})
+	requireIngressAPIResponse(t, h, http.MethodPut, "mode", map[string]any{
+		"request_id": testRingRequestID(), "expected_auth_generation": h.gen(), "mode": "inbound-only", "for": "1h",
+	}, http.StatusOK)
+	requireIngressAPIResponse(t, h, http.MethodPost, "relay/on", map[string]any{
+		"request_id": testRingRequestID(), "expected_auth_generation": h.gen(), "for": "15m",
+	}, http.StatusOK)
+	openGate := func(name string, port uint16) string {
+		t.Helper()
+		data := requireIngressAPIResponse(t, h, http.MethodPost, "inbound/open", map[string]any{
+			"request_id": testRingRequestID(), "expected_auth_generation": h.gen(),
+			"name": name, "port": port, "target": "127.0.0.1:2222",
+		}, http.StatusCreated)
+		return data["lease"].(map[string]any)["lease_id"].(string)
+	}
+	first, second := openGate("first", 18022), openGate("second", 18023)
+	cfg, err := store.OpenRoot(h.s.paths.ConfigDir, false)
+	us1Must(t, err)
+	defer cfg.Close()
+	us1Must(t, cfg.WriteFileAtomic(store.ConfigFile, []byte("schema_version: v1\ndaemon: {listen: '127.0.0.1:17890'}\ncore: {controller_listen: '127.0.0.1:43210'}\n"), store.PrivateFileMode))
+	if got := h.s.ringPortReservations().MihomoControllerPort; got != 43210 {
+		t.Fatalf("desired controller port = %d, want conflict with the active relay", got)
+	}
+
+	closed := requireIngressAPIResponse(t, h, http.MethodPost, "inbound/close", map[string]any{
+		"request_id": testRingRequestID(), "lease_id": first,
+	}, http.StatusOK)
+	if !slices.Equal(closed["closed"].([]any), []any{first}) {
+		t.Fatalf("wrong close receipt: %+v", closed)
+	}
+	afterClose := h.s.ring.Snapshot()
+	if leases := afterClose.Inbound.ActiveLeases; len(leases) != 1 || leases[0].LeaseID != second || !afterClose.Effective.Relay {
+		t.Fatalf("close did not preserve the unrelated lease and relay: %+v", afterClose)
+	}
+	requireIngressAPIResponse(t, h, http.MethodPut, "capabilities", map[string]any{
+		"request_id": testRingRequestID(), "capability": "inbound", "enabled": false,
+	}, http.StatusOK)
+	afterDisable := h.s.ring.Snapshot()
+	if afterDisable.Effective.Inbound || !afterDisable.Effective.Relay || len(afterDisable.Inbound.ActiveLeases) != 0 {
+		t.Fatalf("disable did not revoke the remaining lease and retain relay: %+v", afterDisable)
+	}
+	raw, err := h.s.state.ReadFile("ring/per_capability_stops.json")
+	us1Must(t, err)
+	var record struct{ Value store.RingCapabilityStops }
+	us1Must(t, json.Unmarshal(raw, &record))
+	if !record.Value.Inbound.Active || record.Value.Relay.Active {
+		t.Fatalf("wrong durable stop: %+v", record.Value)
 	}
 }
 

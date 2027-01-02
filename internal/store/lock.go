@@ -44,6 +44,10 @@ type DaemonLock struct {
 	file  *os.File
 }
 
+// beforeDaemonFlock is a test hook invoked after opening .daemon.lock and
+// before taking the exclusive flock.
+var beforeDaemonFlock func(*Root)
+
 // LockDaemon verifies any existing binding without creating files, then opens
 // the state directory and takes the daemon lock. Call before runtimeMu and
 // LockConfig. A running daemon's lock is reported without blocking.
@@ -60,12 +64,36 @@ func (p Paths) LockDaemon() (*DaemonLock, error) {
 		root.Close()
 		return nil, err
 	}
+	if beforeDaemonFlock != nil {
+		beforeDaemonFlock(root)
+	}
 	if err := flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		file.Close()
 		root.Close()
 		return nil, fmt.Errorf("lock %s: %w", daemonLockFile, err)
 	}
+	if err := verifyLockedDaemonFile(root, file); err != nil {
+		file.Close()
+		root.Close()
+		return nil, err
+	}
 	return &DaemonLock{paths: p, root: root, file: file}, nil
+}
+
+func verifyLockedDaemonFile(root *Root, file *os.File) error {
+	fd := int(file.Fd())
+	var st, entry unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return pathError("stat file", daemonLockFile, err)
+	}
+	if err := unix.Fstatat(root.FD(), daemonLockFile, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return pathError("stat directory entry", daemonLockFile, err)
+	}
+	if st.Uid != uint32(os.Geteuid()) || uint32(st.Mode) != unix.S_IFREG|uint32(PrivateFileMode) ||
+		st.Nlink != 1 || st.Dev != entry.Dev || st.Ino != entry.Ino {
+		return invalidf("managed file %q failed post-lock verification", daemonLockFile)
+	}
+	return nil
 }
 
 func (l *DaemonLock) Root() *Root { return l.root }

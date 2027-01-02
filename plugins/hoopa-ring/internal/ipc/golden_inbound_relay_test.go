@@ -14,7 +14,7 @@ import (
 
 func loadVectors(t *testing.T, family string, dst any) {
 	t.Helper()
-	b, err := os.ReadFile("../../../../contracts/ring/v1/" + family + "/vectors.json")
+	b, err := os.ReadFile("../../../../contracts/ring/v2/" + family + "/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

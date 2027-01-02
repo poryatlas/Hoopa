@@ -472,6 +472,11 @@ func (c ringCatalog) manage(ctx context.Context, p store.Paths, q Request) (out 
 	if root != nil {
 		defer root.Close()
 	}
+	if write {
+		if _, err := os.Lstat(filepath.Join(p.StateDir, migrationBarrier)); !errors.Is(err, fs.ErrNotExist) {
+			return out, invalid("Ring migration incomplete; resume deps migrate hoopa-ring offline")
+		}
+	}
 	sel, err := ringSelection(root)
 	if err != nil {
 		return out, err
@@ -479,6 +484,9 @@ func (c ringCatalog) manage(ctx context.Context, p store.Paths, q Request) (out 
 	if sel.Current != "" {
 		current, known := c.releases.Find(sel.Current)
 		if !known {
+			if sel.Current == legacyRingVersion && installing {
+				return out, invalid("stop the daemon and use deps migrate hoopa-ring with trusted offline media")
+			}
 			return out, binselect.ErrInvalid
 		}
 		out.Disk, err = ringInstalled(root, current)
@@ -515,16 +523,9 @@ func (c ringCatalog) manage(ctx context.Context, p store.Paths, q Request) (out 
 			if q.File != "" {
 				source = "file"
 			}
-			files := map[string]string{binselect.RingTool: target.ExecutableSHA256}
-			err = publish(ctx, root, target.Version, files, ringReceipt{target, source}, func(stage *store.Root) error {
-				return extractExecutable(stage, binselect.RingTool, bytes.NewReader(image), target.ExecutableSHA256)
-			})
+			disk, err = publishRing(ctx, root, target, image, source)
 			if err != nil {
 				return out, err
-			}
-			disk, err = ringInstalled(root, target)
-			if err != nil || disk == nil {
-				return out, binselect.ErrInvalid
 			}
 		}
 	} else {
@@ -552,6 +553,21 @@ func (c ringCatalog) manage(ctx context.Context, p store.Paths, q Request) (out 
 		out.Disk, out.Ready = disk, true
 	}
 	return out, nil
+}
+
+func publishRing(ctx context.Context, root *store.Root, target binselect.RingRelease, image []byte, source string) (*RingDisk, error) {
+	files := map[string]string{binselect.RingTool: target.ExecutableSHA256}
+	err := publish(ctx, root, target.Version, files, ringReceipt{target, source}, func(stage *store.Root) error {
+		return extractExecutable(stage, binselect.RingTool, bytes.NewReader(image), target.ExecutableSHA256)
+	})
+	if err != nil {
+		return nil, err
+	}
+	disk, err := ringInstalled(root, target)
+	if err != nil || disk == nil {
+		return nil, binselect.ErrInvalid
+	}
+	return disk, nil
 }
 
 // A child can outlive its daemon. A held identity lock cannot tell us which

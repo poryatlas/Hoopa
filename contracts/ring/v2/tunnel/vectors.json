@@ -1,0 +1,161 @@
+{
+  "connect": "CONNECT db.corp.internal:8080 HTTP/1.1\r\nHost: db.corp.internal:8080\r\n\r\n",
+  "socksConnectHex": "050100031064622e636f72702e696e7465726e616c1f90",
+  "exchanges": [
+    {
+      "method": "POST",
+      "path": "/v2/tunnel",
+      "body": "{\"stream_id\":\"YGFiY2RlZmdoaWprbG1ubw\",\"generation\":9007199254740993,\"destination\":{\"host\":\"100.64.0.2\",\"port\":8080},\"dial_timeout_ms\":5000}",
+      "headers": {
+        "Connection": "Upgrade",
+        "Upgrade": "hoopa-ring-tunnel/2",
+        "Ring-Auth-Generation": "9007199254740993",
+        "Ring-Stream-ID": "YGFiY2RlZmdoaWprbG1ubw",
+        "Ring-Tunnel-Seq": "4294967303",
+        "Ring-Instance-ID": "AAECAwQFBgcICQoLDA0ODw",
+        "Ring-Nonce": "cHFyc3R1dnd4eXp7fH1-fw",
+        "Ring-MAC": "vtFgwMzSrONfkyeodYF4eKKdB76o1xPGRN6KnKpKK-I"
+      },
+      "requestHex": "00000018686f6f70612d72696e672f322f74756e6e656c2f6f70656e00000004504f53540000000a2f76322f74756e6e656c00000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010606162636465666768696a6b6c6d6e6f00000008000000010000000700000010707172737475767778797a7b7c7d7e7f00000020729da49810564aac2f2f65ec01001eb363a9bff3019e7ba75bf14d10c5e11f8a",
+      "status": 101,
+      "responseHeaders": {
+        "Connection": "Upgrade",
+        "Upgrade": "hoopa-ring-tunnel/2",
+        "Ring-Auth-Generation": "9007199254740993",
+        "Ring-Stream-ID": "YGFiY2RlZmdoaWprbG1ubw",
+        "Ring-Tunnel-Seq": "4294967303",
+        "Ring-Target-Addr": "100.64.0.2:8080",
+        "Ring-Server-MAC": "YbqPo_JP8jK7Hh8IKv1Od4zK1xShKrKDRBFSdwul4qY"
+      },
+      "responseHex": "0000001a686f6f70612d72696e672f322f74756e6e656c2f616363657074000000040000006500000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010606162636465666768696a6b6c6d6e6f00000008000000010000000700000010707172737475767778797a7b7c7d7e7f0000000f3130302e36342e302e323a38303830"
+    },
+    {
+      "method": "POST",
+      "path": "/v2/tunnel",
+      "body": "{\"stream_id\":\"gIGCg4SFhoeIiYqLjI2Ojw\",\"generation\":9007199254740993,\"destination\":{\"host\":\"db.corp.internal\",\"port\":8080},\"dial_timeout_ms\":5000,\"route_ref\":\"private-net\",\"diagnostic_run_id\":\"0123456789abcdef0123456789abcdef\"}",
+      "headers": {
+        "Connection": "Upgrade",
+        "Upgrade": "hoopa-ring-tunnel/2",
+        "Ring-Auth-Generation": "9007199254740993",
+        "Ring-Stream-ID": "gIGCg4SFhoeIiYqLjI2Ojw",
+        "Ring-Tunnel-Seq": "4294967304",
+        "Ring-Instance-ID": "AAECAwQFBgcICQoLDA0ODw",
+        "Ring-Nonce": "kJGSk5SVlpeYmZqbnJ2enw",
+        "Ring-MAC": "0L-RJ6LBPJFE2ZEragWZkGWhT-tNOXXVNbq636Lr-j0"
+      },
+      "requestHex": "00000018686f6f70612d72696e672f322f74756e6e656c2f6f70656e00000004504f53540000000a2f76322f74756e6e656c00000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010808182838485868788898a8b8c8d8e8f00000008000000010000000800000010909192939495969798999a9b9c9d9e9f0000002091a0ab854e149861f519d83dec763275b776641966e523df20ba4f3639532be9",
+      "status": 101,
+      "responseHeaders": {
+        "Connection": "Upgrade",
+        "Upgrade": "hoopa-ring-tunnel/2",
+        "Ring-Auth-Generation": "9007199254740993",
+        "Ring-Stream-ID": "gIGCg4SFhoeIiYqLjI2Ojw",
+        "Ring-Tunnel-Seq": "4294967304",
+        "Ring-Target-Addr": "100.64.0.2:8080",
+        "Ring-Server-MAC": "w7bWwk_Tnn2nKkiaKYWDMId8kbkhntJqxdp03C_AspY"
+      },
+      "responseHex": "0000001a686f6f70612d72696e672f322f74756e6e656c2f616363657074000000040000006500000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010808182838485868788898a8b8c8d8e8f00000008000000010000000800000010909192939495969798999a9b9c9d9e9f0000000f3130302e36342e302e323a38303830"
+    }
+  ],
+  "requestReject": [
+    "replayed_stream",
+    "replayed_seq",
+    "replayed_nonce",
+    "diagnostic_run_id",
+    "invalid_diagnostic",
+    "diagnostic_disabled",
+    "empty_host",
+    "zero_port",
+    "early_payload"
+  ],
+  "responseReject": [
+    "missing_mac",
+    "tampered_mac",
+    "wrong_port",
+    "malformed_target",
+    "substituted_ip",
+    "substituted_socket",
+    "late_dial"
+  ],
+  "halfClose": "PEER\n",
+  "dials": [
+    {
+      "name": "positive_control",
+      "error": "",
+      "status": 101,
+      "reply": "",
+      "netstackCalls": 1,
+      "canaries": {
+        "hostDNS": 1,
+        "tcpAccept": 1,
+        "http": 1,
+        "alternateProxy": 1
+      }
+    },
+    {
+      "name": "nil_adapter",
+      "error": "netstack_unavailable",
+      "status": 503,
+      "reply": "{\"protocol\":2,\"request_id\":\"YGFiY2RlZmdoaWprbG1ubw\",\"instance_id\":\"AAECAwQFBgcICQoLDA0ODw\",\"auth_generation\":9007199254740993,\"ok\":false,\"error\":{\"code\":\"netstack_unavailable\",\"retryable\":false,\"message\":\"netstack_unavailable\"}}",
+      "netstackCalls": 0,
+      "canaries": {
+        "hostDNS": 0,
+        "tcpAccept": 0,
+        "http": 0,
+        "alternateProxy": 0
+      }
+    },
+    {
+      "name": "nil_use_netstack_for_ip",
+      "error": "netstack_unavailable",
+      "status": 503,
+      "reply": "{\"protocol\":2,\"request_id\":\"YGFiY2RlZmdoaWprbG1ubw\",\"instance_id\":\"AAECAwQFBgcICQoLDA0ODw\",\"auth_generation\":9007199254740993,\"ok\":false,\"error\":{\"code\":\"netstack_unavailable\",\"retryable\":false,\"message\":\"netstack_unavailable\"}}",
+      "netstackCalls": 0,
+      "canaries": {
+        "hostDNS": 0,
+        "tcpAccept": 0,
+        "http": 0,
+        "alternateProxy": 0
+      }
+    },
+    {
+      "name": "nil_netstack_dial_tcp",
+      "error": "netstack_unavailable",
+      "status": 503,
+      "reply": "{\"protocol\":2,\"request_id\":\"YGFiY2RlZmdoaWprbG1ubw\",\"instance_id\":\"AAECAwQFBgcICQoLDA0ODw\",\"auth_generation\":9007199254740993,\"ok\":false,\"error\":{\"code\":\"netstack_unavailable\",\"retryable\":false,\"message\":\"netstack_unavailable\"}}",
+      "netstackCalls": 0,
+      "canaries": {
+        "hostDNS": 0,
+        "tcpAccept": 0,
+        "http": 0,
+        "alternateProxy": 0
+      }
+    },
+    {
+      "name": "withdrawn_route",
+      "error": "peer_denied",
+      "status": 403,
+      "reply": "{\"protocol\":2,\"request_id\":\"YGFiY2RlZmdoaWprbG1ubw\",\"instance_id\":\"AAECAwQFBgcICQoLDA0ODw\",\"auth_generation\":9007199254740993,\"ok\":false,\"error\":{\"code\":\"peer_denied\",\"retryable\":false,\"message\":\"peer_denied\"}}",
+      "netstackCalls": 0,
+      "canaries": {
+        "hostDNS": 0,
+        "tcpAccept": 0,
+        "http": 0,
+        "alternateProxy": 0
+      }
+    },
+    {
+      "name": "late_dial",
+      "error": "peer_denied",
+      "status": 403,
+      "reply": "{\"protocol\":2,\"request_id\":\"YGFiY2RlZmdoaWprbG1ubw\",\"instance_id\":\"AAECAwQFBgcICQoLDA0ODw\",\"auth_generation\":9007199254740993,\"ok\":false,\"error\":{\"code\":\"peer_denied\",\"retryable\":false,\"message\":\"peer_denied\"}}",
+      "netstackCalls": 1,
+      "canaries": {
+        "hostDNS": 0,
+        "tcpAccept": 0,
+        "http": 0,
+        "alternateProxy": 0
+      }
+    }
+  ]
+}

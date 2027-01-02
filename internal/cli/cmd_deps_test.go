@@ -26,6 +26,11 @@ func TestDepsCLI(t *testing.T) {
 		forbid string
 	}
 	cases := []depsCase{
+		{"migrate hoopa-ring --help", 0, "--old-cli-sha256", ""},
+		{"migrate hoopa-ring --to 0.2.3", ExitUsage, "invalid_request", ""},
+		{"migrate hoopa-ring --to 0.2.2 --file bad", ExitUsage, "invalid_request", ""},
+		{"migrate hoopa-ring --to 0.2.3 --to 0.2.2", ExitUsage, "invalid_request", ""},
+		{"migrate mihomo", ExitUsage, "invalid_request", ""},
 		{"check --scenario managed --strict", ExitValidation, `"ready":false`, ""},
 		{"check --scenario external --strict", 0, `"ready":true`, ""},
 		{"check --scenario gate --strict", ExitUsage, "invalid_request", ""},

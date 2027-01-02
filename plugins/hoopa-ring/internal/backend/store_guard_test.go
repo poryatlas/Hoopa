@@ -50,6 +50,7 @@ func TestColdStore(t *testing.T) {
 		value string
 		want  error
 	}{
+		{ipn.ServeConfigKey("abc"), `{"TCP":{"443":{"HTTPS":true}}}`, invalidConfig},
 		{"profile-abc", `{"RelayServerPort":0}`, dirtyRelay},
 		{"profile-abc", `{"RelayServerPort":4444}`, dirtyRelay},
 		{"_daemon", `{"RelayServerStaticEndpoints":["192.0.2.1:44"]}`, dirtyRelay},
@@ -82,6 +83,9 @@ func TestColdStore(t *testing.T) {
 func TestRelayClearingStore(t *testing.T) {
 	base := new(mem.Store)
 	s := &RelayClearingStore{base}
+	if err := s.WriteState(ipn.ServeConfigKey("abc"), []byte("{}")); err != invalidConfig {
+		t.Fatal("Serve configuration accepted")
+	}
 	p := ipn.NewPrefs()
 	port := uint16(4242)
 	p.RelayServerPort = &port

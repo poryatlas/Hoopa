@@ -57,16 +57,17 @@ type Options struct {
 	afterOutageInventoryRead  func(context.Context)
 	afterRouteInventoryRead   func(context.Context)
 
-	afterWAL        func(context.Context)
-	beforeApplyLock func(context.Context)
-	beforeLaunch    func(context.Context)
-	stateIO         func(name string, op stateFileOperation, perform func() error) error
-	getSelector     func(context.Context, *core.Client, string) (core.Group, error)
-	putSelector     func(context.Context, *core.Client, string, string) (core.MutationResult, error)
-	reload          func(context.Context, *core.Client, []byte) (core.MutationResult, error)
-	signalCore      func(int, unix.Signal) error
-	waitLogDrain    func(context.Context, *store.Root) (bool, error)
-	beforeProbeWait func()
+	afterWAL             func(context.Context)
+	beforeApplyLock      func(context.Context)
+	beforeRingCommitLock func()
+	beforeLaunch         func(context.Context)
+	stateIO              func(name string, op stateFileOperation, perform func() error) error
+	getSelector          func(context.Context, *core.Client, string) (core.Group, error)
+	putSelector          func(context.Context, *core.Client, string, string) (core.MutationResult, error)
+	reload               func(context.Context, *core.Client, []byte) (core.MutationResult, error)
+	signalCore           func(int, unix.Signal) error
+	waitLogDrain         func(context.Context, *store.Root) (bool, error)
+	beforeProbeWait      func()
 }
 
 type Server struct {
@@ -74,6 +75,8 @@ type Server struct {
 	ringRequests         ringRequestCache
 	ringJournal          *RingEventJournal
 	ringEventWG          sync.WaitGroup
+	ringEventMu          sync.Mutex
+	ringEventsClosed     bool
 	ringCounters         meter.RingCounters
 	ringCounterMu        sync.Mutex
 	ringCounterInst      string
@@ -91,6 +94,7 @@ type Server struct {
 	ringLastACLReject    *doctor.ACLRejectEvidence
 	ringPeerIPs          map[string]ringPeerIPRef
 	startupReport        *startupReport
+	adoptingCore         bool
 	paths                store.Paths
 	opts                 Options
 	daemonLock           *store.DaemonLock
@@ -99,13 +103,14 @@ type Server struct {
 	shutdown             shutdownCoord
 
 	// Lock order: daemon flock, runtimeMu, config flock, probeBudgetMu.
-	runtimeMu             sync.Mutex
-	current               store.RuntimeState
-	lastReconciledRingSHA string
-	coreBinary            string
-	pendingStateDirSync   bool
-	unconfirmedW1TxID     string
-	txDispatches          map[string]dispatchCounts
+	runtimeMu               sync.Mutex
+	current                 store.RuntimeState
+	lastReconciledRingSHA   string
+	pendingRingApplyRelease func()
+	coreBinary              string
+	pendingStateDirSync     bool
+	unconfirmedW1TxID       string
+	txDispatches            map[string]dispatchCounts
 
 	coreMutationEpoch     atomic.Uint64
 	selectionEpoch        atomic.Uint64
@@ -272,7 +277,7 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 	s.probeRPCContext = probeRPCContext
 	defer stopProbeRPCs()
 
-	listen, err := s.startup(ctx)
+	listen, err := s.bindConfig(ctx)
 	if err != nil {
 		return err
 	}
@@ -293,7 +298,8 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 	if err != nil {
 		return err
 	}
-	if err := s.startTelemetry(ctx); err != nil {
+	telemetryReady := make(chan struct{})
+	if err := s.startTelemetryAfter(ctx, telemetryReady); err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, s.stopTelemetry()) }()
@@ -302,6 +308,18 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 	options, err := s.ringOptions()
 	if err != nil {
 		return err
+	}
+	var ringSettled func()
+	var cancelRingStartup context.CancelFunc
+	if pending, err := s.promoteStartupRingCommit(); err != nil {
+		return err
+	} else if pending {
+		startupCtx, cancel := context.WithCancel(ctx)
+		cancelRingStartup = cancel
+		defer cancel()
+		ready := make(chan struct{})
+		options.Interlock = startupRingInterlock{ready: ready, startup: startupCtx}
+		ringSettled = func() { close(ready) }
 	}
 	s.ringJournal = NewRingEventJournal(s)
 	s.ensureRingDiagnostics()
@@ -322,16 +340,27 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 			if !ringClosed {
 				_ = s.ring.Shutdown(context.Background())
 			}
-			s.ringEventWG.Wait()
+			s.finishRingEvents()
 		}()
+		s.initReconciledRingDigest()
+	}
+	if err := s.reconcileStartup(ctx, ringSettled); err != nil {
+		if cancelRingStartup != nil {
+			cancelRingStartup()
+		}
+		return err
+	}
+	s.drainPendingSettlementHandoffs(ctx)
+	if s.ring != nil {
 		_, _ = s.ring.LegacyExposure(ctx)
 		_ = s.ringJournal.Replay(ctx)
-		s.initReconciledRingDigest()
 	}
 	if opts.ringLab && opts.onRingServer != nil {
 		opts.onRingServer(s)
 	}
 	s.restoreCoreOnStartup(ctx)
+	s.refreshServiceCoreReady(ctx)
+	close(telemetryReady)
 	if err := runtime.WriteJSONAtomic(store.DaemonDiscoveryFile, s.discovery); err != nil {
 		return errors.Join(err, s.removeDiscovery(runtime))
 	}
@@ -360,7 +389,7 @@ func Run(ctx context.Context, paths store.Paths, opts Options) (err error) {
 		ringErr = s.ring.Shutdown(context.Background())
 		ringClosed = true
 	}
-	s.ringEventWG.Wait()
+	s.finishRingEvents()
 	s.shutdown.mutatingWG.Wait()
 	s.shutdown.v2WG.Wait()
 
@@ -606,6 +635,11 @@ func (s *Server) runtimeResponse(ctx context.Context, op func(context.Context) (
 	before := s.publishedRuntime.Load()
 	data, err := op(ctx)
 	runtimeChanged := before != s.publishedRuntime.Load()
+	if runtimeChanged {
+		// A restart, rollback or stop may invalidate a mixed node's bridge
+		// or listener inventory independently of a Ring configuration edit.
+		s.refreshServiceCoreReadyLocked(ctx)
+	}
 	authSeq, coreKey = s.nextEpochSeq(), s.outageCoreComponent()
 	s.runtimeMu.Unlock()
 	if result, ok := data.(applyResult); ok && err == nil && result.SnapshotID != "" {
@@ -734,6 +768,41 @@ func (r jsonResponse) write(w http.ResponseWriter) {
 	_, _ = w.Write(r.body)
 }
 
+// A startup baseline can read the promoted declaration immediately, but
+// waits for its manager to install the matching W2 receipt before launching.
+type startupRingInterlock struct {
+	ready   <-chan struct{}
+	startup context.Context
+}
+
+func (l startupRingInterlock) Check(ctx context.Context, paths store.Paths) (ring.LegacyExposureSummary, error) {
+	select {
+	case <-l.ready:
+		return (ring.FilesystemInterlock{}).Check(ctx, paths)
+	case <-l.startup.Done():
+		return ring.LegacyExposureSummary{}, l.startup.Err()
+	case <-ctx.Done():
+		return ring.LegacyExposureSummary{}, ctx.Err()
+	}
+}
+
+func (s *Server) beginRingEvent() bool {
+	s.ringEventMu.Lock()
+	defer s.ringEventMu.Unlock()
+	if s.ringEventsClosed {
+		return false
+	}
+	s.ringEventWG.Add(1)
+	return true
+}
+
+func (s *Server) finishRingEvents() {
+	s.ringEventMu.Lock()
+	s.ringEventsClosed = true
+	s.ringEventMu.Unlock()
+	s.ringEventWG.Wait()
+}
+
 func (s *Server) advanceEpoch() {
 	s.probeBudgetMu.Lock()
 	defer s.probeBudgetMu.Unlock()
@@ -742,6 +811,7 @@ func (s *Server) advanceEpoch() {
 }
 
 func (s *Server) markDrift() {
+	s.invalidateCoreEvidence()
 	s.probeBudgetMu.Lock()
 	defer s.probeBudgetMu.Unlock()
 	s.unreconciledCoreDrift.Store(true)
@@ -753,6 +823,10 @@ func (s *Server) markDrift() {
 }
 
 func (s *Server) publishMemory(state store.RuntimeState) {
+	if s.current.Generation != state.Generation || s.current.ActiveSnapshotID != state.ActiveSnapshotID ||
+		s.current.CoreHealth != state.CoreHealth || s.current.CommittedTxID != state.CommittedTxID {
+		s.invalidateCoreEvidence()
+	}
 	s.current = state
 	published := state
 	published.Routes = maps.Clone(state.Routes)

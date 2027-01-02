@@ -47,6 +47,10 @@ type RelayOptions struct {
 	ForceReap func(RelayBinding)
 	OnWake    func()
 
+	armRevocation       func(time.Time) *stopWatchdog
+	forceReapByDeadline func(RelayBinding, time.Time)
+	onIdleSample        func(RelayBinding, store.RingSuppression)
+
 	Sessions RelaySessionReader
 	Idle     *IdleTracker
 	// Activity must cover all non-Relay business since the prior sample.
@@ -84,9 +88,8 @@ type RelayCoordinator struct {
 	revokeErr               error
 	status                  RingRelayStatus
 
-	sampling                    sync.Mutex
-	lastSample, lastObservation time.Time
-	observationGeneration       uint64
+	sampling sync.Mutex
+	baseline relaySampleBaseline
 }
 
 func NewRelayCoordinator(opts RelayOptions) *RelayCoordinator {
@@ -107,11 +110,11 @@ func (r *RelayCoordinator) Enable(ctx context.Context) error {
 		return ErrReservedPort
 	case b.InstanceID == "" || b.AuthGeneration == 0 || b.ServiceGeneration == 0:
 		return ErrGeneration
-	case o.Monitor == nil || !o.Monitor.Supported() || o.Seal == nil || o.Revoke == nil || o.ForceReap == nil:
+	case o.Monitor == nil || !o.Monitor.Supported() || o.Seal == nil || o.Revoke == nil || o.ForceReap == nil && o.forceReapByDeadline == nil:
 		return ErrRelaySuspendGuardUnavailable
 	case !o.GrantVerified || !o.GrantFresh || o.NodeAttrDisableRelayServer:
 		return ErrRelayUnavailable
-	case o.Bind == nil || o.Idle != nil && (o.Activity == nil || o.Sessions == nil || o.OnIdle == nil):
+	case o.Bind == nil || o.Idle != nil && (o.Activity == nil || o.Sessions == nil || o.OnIdle == nil && o.onIdleSample == nil):
 		return ErrValidation
 	}
 	r.mu.Lock()
@@ -190,8 +193,7 @@ func (r *RelayCoordinator) wake() {
 func (r *RelayCoordinator) SetAuthGeneration(gen uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.active && gen > r.opts.Binding.AuthGeneration {
-		r.opts.Binding.AuthGeneration = gen
+	if !r.sealed && gen > r.status.AuthGeneration {
 		r.status.AuthGeneration = gen
 	}
 }
@@ -214,7 +216,7 @@ func (r *RelayCoordinator) Finish(proof wire.RelayRevocation, err error) {
 	}
 	r.sealed, r.active = true, false
 	r.status = RingRelayStatus{
-		RelayBinding: r.opts.Binding, Configured: r.status.Configured,
+		RelayBinding: r.status.RelayBinding, Configured: r.status.Configured,
 		Authorized: new(false), Coverage: "unknown", Freshness: "unknown",
 		Revocation: cloneProof(proof),
 	}
@@ -273,7 +275,11 @@ func (r *RelayCoordinator) Status() RingRelayStatus {
 // Revoke is also the blocking pre-sleep callback. Concurrent callers can
 // acknowledge suspend only after the original revocation has succeeded.
 func (r *RelayCoordinator) Revoke(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, HardExitWatchdog)
+	end := time.Now().Add(HardExitWatchdog)
+	if limit, ok := ctx.Deadline(); ok {
+		end = earlierEnd(end, limit)
+	}
+	ctx, cancel := context.WithDeadline(ctx, end)
 	defer cancel()
 	r.mu.Lock()
 	if r.sealed {
@@ -286,36 +292,48 @@ func (r *RelayCoordinator) Revoke(ctx context.Context) error {
 		}
 	}
 	r.sealed, r.active = true, false
-	r.status = RingRelayStatus{RelayBinding: r.opts.Binding, Configured: r.status.Configured, Authorized: new(false), Coverage: "unknown", Freshness: "unknown"}
-	binding := r.binding
+	r.status = RingRelayStatus{RelayBinding: r.status.RelayBinding, Configured: r.status.Configured, Authorized: new(false), Coverage: "unknown", Freshness: "unknown"}
+	binding, b, o := r.binding, r.status.RelayBinding, r.opts
 	if r.cancel != nil {
 		r.cancel()
 	}
 	r.mu.Unlock()
-	o := r.opts
+	if o.armRevocation != nil {
+		if watch := o.armRevocation(end); watch != nil {
+			ctx = context.WithValue(ctx, stopWatchdogKey{}, watch)
+		}
+	}
 	if o.Seal != nil {
 		o.Seal()
 	}
-	if o.Idle != nil {
+	if o.Idle != nil && o.armRevocation == nil {
 		o.Idle.Observe(time.Time{}, EffectiveDecision{}, ActivitySnapshot{})
 	}
 	var proof wire.RelayRevocation
 	var result error
-	if binding != nil {
+	if binding != nil || o.armRevocation != nil {
 		ack, err := bounded(ctx, func() (wire.RevokeResponse, error) {
-			select {
-			case <-binding:
-				return o.Revoke(ctx, o.Binding)
-			case <-ctx.Done():
-				return wire.RevokeResponse{}, ctx.Err()
+			if binding != nil {
+				select {
+				case <-binding:
+				case <-ctx.Done():
+					return wire.RevokeResponse{}, ctx.Err()
+				}
 			}
+			return o.Revoke(ctx, b)
 		})
 		proof = cloneProof(ack.RelayRevocation)
-		yes := func(v *bool) bool { return v != nil && *v }
+		// A manager-backed coordinator also handles sleep before the
+		// first Commit. In that case the manager can prove that no Relay
+		// grant was issued and still must confirm Shutdown and reap.
 		if err != nil || ctx.Err() != nil || ack.Effective.Relay || ack.Bindings.RelayUDPPort != nil ||
-			!yes(proof.SessionsZero) || !yes(proof.PrefsCleared) || !yes(proof.UDPReleased) {
+			o.armRevocation == nil && !relayProofComplete(proof) {
 			result = ErrUnconfirmed
-			o.ForceReap(o.Binding)
+			if o.forceReapByDeadline != nil {
+				o.forceReapByDeadline(b, end)
+			} else {
+				o.ForceReap(b)
+			}
 		}
 	}
 	r.mu.Lock()
@@ -334,10 +352,8 @@ func (r *RelayCoordinator) Revoke(ctx context.Context) error {
 func (r *RelayCoordinator) SampleOnce(ctx context.Context) (RingRelayStatus, error) {
 	r.sampling.Lock()
 	defer r.sampling.Unlock()
-	o := r.opts
 	r.mu.Lock()
-	active := r.active
-	gen := r.opts.Binding.AuthGeneration
+	o, active, binding, baseline := r.opts, r.active, r.status.RelayBinding, r.baseline
 	r.mu.Unlock()
 	if !active || o.Sessions == nil {
 		return RingRelayStatus{}, ErrStopped
@@ -345,7 +361,7 @@ func (r *RelayCoordinator) SampleOnce(ctx context.Context) (RingRelayStatus, err
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	resp, err := bounded(ctx, func() (wire.RelaySessionsResponse, error) {
-		return o.Sessions.RelaySessions(ctx, gen, wire.Page{Limit: 256})
+		return o.Sessions.RelaySessions(ctx, binding.AuthGeneration, wire.Page{Limit: 256})
 	})
 	if err == nil {
 		err = ctx.Err()
@@ -354,7 +370,7 @@ func (r *RelayCoordinator) SampleOnce(ctx context.Context) (RingRelayStatus, err
 		resp = wire.RelaySessionsResponse{}
 	}
 	now := time.Now().UTC()
-	s := r.observe(resp, now)
+	s := baseline.observe(binding, resp, now)
 	var d EffectiveDecision
 	var a ActivitySnapshot
 	if o.Idle != nil {
@@ -365,6 +381,11 @@ func (r *RelayCoordinator) SampleOnce(ctx context.Context) (RingRelayStatus, err
 		r.mu.Unlock()
 		return RingRelayStatus{}, ErrStopped
 	}
+	if r.status.RelayBinding != binding {
+		r.mu.Unlock()
+		return RingRelayStatus{}, ErrGeneration
+	}
+	r.baseline = baseline
 	s.Configured, s.Authorized, s.Effective = true, new(true), new(true)
 	if !s.Gap && s.ReportedUDPPort != nil && *s.ReportedUDPPort == s.UDPPort && r.bound {
 		s.Bound = new(true)
@@ -391,13 +412,22 @@ func (r *RelayCoordinator) SampleOnce(ctx context.Context) (RingRelayStatus, err
 	}
 	r.mu.Unlock()
 	if idle {
-		o.OnIdle(stop)
+		if o.onIdleSample != nil {
+			o.onIdleSample(binding, stop)
+		} else {
+			o.OnIdle(stop)
+		}
 	}
 	return s, err
 }
 
-func (r *RelayCoordinator) observe(resp wire.RelaySessionsResponse, now time.Time) RingRelayStatus {
-	s := RingRelayStatus{RelayBinding: r.opts.Binding, RelayState: resp.RelayState, ObservationGeneration: resp.ObservationGeneration,
+type relaySampleBaseline struct {
+	lastSample, lastObservation time.Time
+	observationGeneration       uint64
+}
+
+func (r *relaySampleBaseline) observe(binding RelayBinding, resp wire.RelaySessionsResponse, now time.Time) RingRelayStatus {
+	s := RingRelayStatus{RelayBinding: binding, RelayState: resp.RelayState, ObservationGeneration: resp.ObservationGeneration,
 		AllocatedCount: resp.SessionCount, ReportedUDPPort: resp.ReportedUDPPort, ObservedAt: now, Freshness: "unknown", Coverage: resp.Coverage}
 	if s.Coverage == "" {
 		s.Coverage = "unknown"

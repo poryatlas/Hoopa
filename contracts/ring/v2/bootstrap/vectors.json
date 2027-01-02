@@ -1,0 +1,80 @@
+{
+  "bootID": "synthetic-boot",
+  "startTicks": 987654321,
+  "protocol": 2,
+  "instanceID": "AAECAwQFBgcICQoLDA0ODw",
+  "keyHex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+  "parentPID": 300,
+  "parentUID": 501,
+  "startTokenHex": "4a566d67ad57d88eaa7dfd409a3214d9cd1f16640286b25e5fb8b1c48a0e2d43",
+  "records": [
+    {
+      "name": "valid",
+      "fd3Hex": "00000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0000012c000001f54a566d67ad57d88eaa7dfd409a3214d9cd1f16640286b25e5fb8b1c48a0e2d43",
+      "valid": true
+    },
+    {
+      "name": "truncated",
+      "fd3Hex": "00000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0000012c000001f54a566d67ad57d88eaa7dfd409a3214d9cd1f16640286b25e5fb8b1c48a0e2d",
+      "valid": false
+    },
+    {
+      "name": "extra",
+      "fd3Hex": "00000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0000012c000001f54a566d67ad57d88eaa7dfd409a3214d9cd1f16640286b25e5fb8b1c48a0e2d4300",
+      "valid": false
+    },
+    {
+      "name": "swapped_fd3_fd4",
+      "fd3Hex": "",
+      "valid": false
+    },
+    {
+      "name": "wrong_protocol",
+      "fd3Hex": "00000001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0000012c000001f54a566d67ad57d88eaa7dfd409a3214d9cd1f16640286b25e5fb8b1c48a0e2d43",
+      "valid": false
+    },
+    {
+      "name": "zero_key",
+      "fd3Hex": "00000002000102030405060708090a0b0c0d0e0f00000000000000000000000000000000000000000000000000000000000000000000012c000001f54a566d67ad57d88eaa7dfd409a3214d9cd1f16640286b25e5fb8b1c48a0e2d43",
+      "valid": false
+    },
+    {
+      "name": "wrong_uid",
+      "fd3Hex": "00000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0000012c000001f64a566d67ad57d88eaa7dfd409a3214d9cd1f16640286b25e5fb8b1c48a0e2d43",
+      "valid": false
+    },
+    {
+      "name": "same_uid_sibling",
+      "fd3Hex": "00000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0000012d000001f54a566d67ad57d88eaa7dfd409a3214d9cd1f16640286b25e5fb8b1c48a0e2d43",
+      "valid": false
+    },
+    {
+      "name": "reused_pid",
+      "fd3Hex": "00000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0000012c000001f5432d0e8ac4b1b85f5eb2860264161fcdd914329a40fd7daa8ed857ad676d564a",
+      "valid": false
+    }
+  ],
+  "paths": [
+    {
+      "path": "/a界界界界界界界界界界界界界界界界界界界界界/hr-000102030405060708090a0b0c0d0e0f/c",
+      "bytes": 103,
+      "error": ""
+    },
+    {
+      "path": "/ba界界界界界界界界界界界界界界界界界界界界界/hr-000102030405060708090a0b0c0d0e0f/c",
+      "bytes": 104,
+      "error": "uds_path_too_long"
+    },
+    {
+      "path": "/x\u0000/c",
+      "bytes": 5,
+      "error": "socket_path_unusable"
+    }
+  ],
+  "guards": [
+    "bad_mode",
+    "symlink",
+    "leaked_writer",
+    "identity_in_use"
+  ]
+}

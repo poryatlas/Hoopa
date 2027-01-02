@@ -17,12 +17,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/certificate"
 	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/gate"
 	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/ipc"
 	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/observe"
 	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/outbound"
 	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/peer"
 	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/relay"
+	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/udprelay/status"
@@ -62,6 +64,7 @@ type pluginRuntime struct {
 	dialer   func(*tsnet.Server) peer.PeerTCPDialer
 	outbound *outbound.Handler
 	gate     *gate.Manager
+	certs    *certificate.Manager
 	relay    *relay.Manager
 	observe  *observe.Observer
 
@@ -146,7 +149,22 @@ func newPluginRuntime(parent context.Context, cfg runtimeConfig) *pluginRuntime 
 		owner = gate.LoopbackOwner
 	}
 	r.gate = gate.NewManager(factory, lookup, owner)
+	r.certs = certificate.New(ctx, r.backend.Identity, func() (string, *local.Client) {
+		if r.node == nil {
+			return "", nil
+		}
+		s, lc, tail, suffix := r.node()
+		id := r.backend.Identity()
+		if s == nil || lc == nil || !id.Match || id.TailnetID != tail || id.MagicDNSSuffix != suffix {
+			return "", nil
+		}
+		return s.Dir, lc
+	}, r.gate.TargetProof)
+	r.gate.SetCertificate(r.certs.Certificate)
 	r.gate.SetOnChange(func(rec gate.Record) {
+		if rec.State == "closed" || rec.State == "expired" {
+			r.certs.Release(rec.ID)
+		}
 		r.observe.Gate(toGateUpdate(rec))
 	})
 
@@ -161,9 +179,12 @@ func newPluginRuntime(parent context.Context, cfg runtimeConfig) *pluginRuntime 
 	}
 	// Allow a brief window for IPC to flush the signed 503 revocation_unconfirmed
 	// receipt before hard-exiting well within the 2s revocation watchdog.
-	r.relay.SetForceExit(func() {
+	watchdog := sync.OnceFunc(func() {
 		time.AfterFunc(150*time.Millisecond, forceExit)
 	})
+	r.relay.SetForceExit(watchdog)
+	r.gate.SetForceExit(watchdog)
+	r.certs.SetForceExit(watchdog)
 	return r
 }
 
@@ -194,11 +215,13 @@ func (r *pluginRuntime) Hooks() ipc.Hooks {
 			r.observe.SetStatus(st)
 		},
 		Control: map[string]func(context.Context, uint64, url.Values, json.RawMessage) (any, string){
-			"/v1/inbound/list":   r.handleInboundList,
-			"/v1/relay/sessions": r.handleRelaySessions,
-			"/v1/ping":           r.observe.Ping,
-			"/v1/probe/tcp":      r.observe.ProbeTCP,
-			"/v1/netcheck":       r.handleNetcheck,
+			"/v2/inbound/list":        r.handleInboundList,
+			"/v2/inbound/inspect":     r.handleInspect,
+			"/v2/inbound/certificate": r.handleCertificate,
+			"/v2/relay/sessions":      r.handleRelaySessions,
+			"/v2/ping":                r.observe.Ping,
+			"/v2/probe/tcp":           r.observe.ProbeTCP,
+			"/v2/netcheck":            r.handleNetcheck,
 		},
 		Watch: func(ctx context.Context, gen uint64, q url.Values) (func(io.Writer), string) {
 			r.observe.SyncAuth(gen)
@@ -212,6 +235,7 @@ func (r *pluginRuntime) Hooks() ipc.Hooks {
 func (r *pluginRuntime) Close() {
 	r.stopRelaySampler()
 	r.cancel()
+	r.certs.Close()
 }
 
 type runtimeBackend struct {
@@ -232,6 +256,7 @@ func (b runtimeBackend) Login(ctx context.Context, v ipc.Login) (ipc.Operation, 
 	return b.inner.Login(ctx, v)
 }
 func (b runtimeBackend) Logout(ctx context.Context, v ipc.Logout) (string, string) {
+	b.rt.certs.Close()
 	return b.inner.Logout(ctx, v)
 }
 func (b runtimeBackend) Identity() ipc.Identity { return b.inner.Identity() }
@@ -529,6 +554,8 @@ func (r *pluginRuntime) Revoke(gen uint64, keep ipc.Capabilities, peers, leases 
 	r.gen = gen
 	r.mu.Unlock()
 
+	r.certs.Revoke(gen, keep.Inbound, leases)
+
 	// 1. Immediately cancel active diagnostic probes if outbound is disabled or generation advanced.
 	if bump || !keep.Outbound {
 		r.observe.Revoke(gen)
@@ -605,6 +632,9 @@ func (r *pluginRuntime) Prepare(ctx context.Context, gen uint64, p ipc.Policy) s
 
 	// 2. Validate inbound Gates (ports, loopback targets, denied targets, source filters, owners) without binding listeners.
 	if len(p.Inbound.Leases) > 0 {
+		if !r.certs.Prepared(gen, p.Inbound) {
+			return "lease_expired"
+		}
 		if err := r.gate.Validate(ctx, gen, p.Inbound, r.gateReservedPorts(p)...); err != nil {
 			return gateErrorCode(err)
 		}
@@ -640,6 +670,9 @@ func (r *pluginRuntime) Prepare(ctx context.Context, gen uint64, p ipc.Policy) s
 // Activate implements ipc.Resources.Activate, enabling Relay strictly last and
 // rolling back activated resources if any step fails.
 func (r *pluginRuntime) Activate(ctx context.Context, gen uint64, p ipc.Policy) (any, string) {
+	if !r.certs.Prepared(gen, p.Inbound) {
+		return nil, "lease_expired"
+	}
 	// 1. Activate outbound policy.
 	if _, code := r.outbound.Activate(ctx, gen, p); code != "" {
 		return nil, code
@@ -656,7 +689,7 @@ func (r *pluginRuntime) Activate(ctx context.Context, gen uint64, p ipc.Policy) 
 	r.observe.SetActive(p.Outbound.Enabled || p.Inbound.Enabled || p.Relay.Enabled)
 	r.observe.RefreshNow(ctx)
 
-	// 4. Enable Relay LAST per contracts/plugin-ipc-v1.md.
+	// 4. Enable Relay LAST in the policy transaction.
 	if p.Relay.Enabled {
 		cfg, code := parseRelayConfig(gen, p, r.relayReservedPorts(p))
 		if code != "" {
@@ -699,10 +732,15 @@ func (r *pluginRuntime) Activate(ctx context.Context, gen uint64, p ipc.Policy) 
 		r.emitRelayState("disabled", nil, nil)
 	}
 
+	if ctx.Err() != nil || !r.certs.Activate(gen, p.Inbound) {
+		r.rollbackActivation(gen)
+		return nil, "revocation_unconfirmed"
+	}
 	return r.currentBindings(), ""
 }
 
 func (r *pluginRuntime) rollbackActivation(gen uint64) {
+	r.certs.Revoke(gen, false, nil)
 	r.observe.Revoke(gen)
 	_, _ = r.outbound.RevokeFlows(gen, ipc.Capabilities{}, nil)
 	_, _, _ = r.gate.RevokeInbound(gen, false)
@@ -814,6 +852,27 @@ func (r *pluginRuntime) emitRelayState(state string, port *uint16, obs *relay.Ob
 		}
 	}
 	r.observe.Relay(u)
+}
+
+// The IPC boundary checks the complete schema and generation before dispatch.
+func (r *pluginRuntime) handleInspect(ctx context.Context, _ uint64, _ url.Values, raw json.RawMessage) (any, string) {
+	var req ipc.InspectRequest
+	if json.Unmarshal(raw, &req) != nil {
+		return nil, "invalid_request"
+	}
+	proof, err := r.gate.TargetProof(ctx, req.Target)
+	if err != nil {
+		return nil, gateErrorCode(err)
+	}
+	return ipc.InspectResponse{TargetProof: proof}, ""
+}
+
+func (r *pluginRuntime) handleCertificate(ctx context.Context, gen uint64, _ url.Values, raw json.RawMessage) (any, string) {
+	var req ipc.CertificateRequest
+	if json.Unmarshal(raw, &req) != nil {
+		return nil, "invalid_request"
+	}
+	return r.certs.Control(ctx, gen, req)
 }
 
 type inboundListResponse struct {
@@ -974,10 +1033,14 @@ func toGateUpdate(rec gate.Record) observe.GateUpdate {
 
 func gateErrorCode(err error) string {
 	switch {
+	case errors.Is(err, gate.ErrUnconfirmed):
+		return "revocation_unconfirmed"
 	case errors.Is(err, gate.ErrGeneration):
 		return "generation_mismatch"
 	case errors.Is(err, gate.ErrLease):
 		return "lease_expired"
+	case errors.Is(err, gate.ErrLeaseBudget):
+		return "budget_exhausted"
 	case errors.Is(err, gate.ErrSource):
 		return "peer_denied"
 	case errors.Is(err, gate.ErrTarget):
