@@ -1,4 +1,4 @@
-# Hoopa v1.0 发行说明 · 功能 006–007（尚未发布）
+# Hoopa v1.0 发行说明 · 功能 006–008（尚未发布）
 
 [English](RELEASE-NOTES.md) · 简体中文 · [README](../README.zh-CN.md) · [安装与迁移](LINUX-SSH.zh-CN.md) · [故障恢复](RECOVERY.zh-CN.md)
 
@@ -8,9 +8,14 @@
 
 临时 Gate 默认使用 TCP，最长 12 小时。临时 Gate 和明确批准的服务都可通过 HTTPS 访问单个回环目标。只有在授权仍有效时，服务才会续期有限授权。申请公开证书前必须确认绑定节点的完整域名。该名称会永久出现在公开的证书透明度记录中。访问范围仍限于 Tailnet。发布构建保留 ACME，裁剪 Tailscale Serve。
 
-私有 IPC 协议 2 要求插件配套，并具备新增的 `bounded_heartbeat`、`https_gate`、`services` 能力。协议不兼容时拒绝启动这组程序。按[离线配套恢复手册](RECOVERY.zh-CN.md#ring-配套程序离线升级与回退)在 0.2.2 与 0.2.3 之间切换。请保留已验证的旧 CLI 和插件。回退前先禁用服务，切勿恢复旧授权数据库。
+私有 IPC 协议 2 要求插件配套，并具备新增的 `bounded_heartbeat`、`https_gate`、`services` 与 `clock_policy_v2` 能力。协议不兼容时拒绝启动这组程序。按[离线配套恢复手册](RECOVERY.zh-CN.md#ring-配套程序离线升级与回退)在 0.2.2 与 0.2.3 之间切换。请保留已验证的旧 CLI 和插件。回退前先禁用服务，切勿恢复旧授权数据库。
 
 ## 运维侧核心变更
+
+- **会话人机工学、72h 有界会话与无计数非 Relay 唤醒恢复（Feature 008）**：
+  - `hoopa ring login` 仅做身份认证（保持 `stopped` 与 `template_armed=false`）；无参数 `hoopa ring up` 仅激活非零已提交模板（全零返回 `template_empty`、窗外返回 `outside_window`）；所有非零手动覆盖（`--mode`、`--outbound/--inbound/--relay`、`enable`、`relay on`）均必须显式传入 `--for`。
+  - `schedule.max_session` 默认为 `12h`、支持 `1m..72h` 整秒配置，与提前 15 分钟轮换的 `<= 12h` 线缆切片解耦（`inbound.max_ttl` 严格保持 `<= 12h`），采用 `DigestVersion: 2` 服务同意摘要，并在 `hoopa ring status` 完整暴露 `hard_end`、`wire_end`、`rotate_at`、`stop_trigger_reason` 与 `clock_diagnostics`。
+  - 插件 `ipc` 在 `gate` 与 `certificate` 统一执行无锁 `AdmissionState` 与 250ms 三分支故障分型时钟策略；自启动起无内核唤醒计数的非 Relay 已提交策略支持确认旧插件退出及稳定采样后的有界 `1s/2s/4s` 自动恢复，而临时会话与临时 Gate 绝不自动重建，Relay 严格保留休眠前三证撤权与人工重新授权。
 
 - **可选按需 `hoopa-ring` 伴生插件（双模块隔离）**：核心主程序 `hoopa`（Go `1.27.4`、`-mod=vendor`）保持轻量化与**零 `tailscale.com` 依赖**，未启用 Ring 时 Mihomo `v1.19.36` 与外部代理工作流不受影响。可选私有 Tailnet 能力收敛在独立伴生插件 `hoopa-ring`（`plugins/hoopa-ring/`，以 13 个 `ts_omit_*` 发布裁剪标签链接 `tailscale.com@v1.106.8`），仅在用户显式运行 `hoopa deps install hoopa-ring` 时按需安装（严格校验和锁定，绝不回退到 `PATH` 上未校验的可执行文件），并可通过 `hoopa deps check hoopa-ring --strict` 校验。
 - **统一 `hoopa ring` 命令树与动态路由**：通过 `config/ring.yaml`（`schema_version: v2`）与统一 `hoopa ring` 命令树（`apply`、`service`、`operation`、`up`、`down`、`mode`、`outbound`、`inbound`、`relay`、`login`、`logout`、`status`、`peers`、`ping`、`netcheck`、`doctor`、`watch`、`history`、`logs`、`open`、`list`、`extend`、`close`、`audit`、`lockdown`、`unlock`、`migrate`）管理全部私有 Tailnet 能力。支持在规则分流路由中通过 `ring: auto` + `ring_domains` / MagicDNS / 别名动态接入、交互选择 `ring` 目标，或声明 Fail-Closed 锁定路由（`target: ring`）。三个默认关闭的独立能力开关（`outbound`、`inbound`、`relay`）通过 `/v2/ring/*` 动态切换，**零 Mihomo 重载**且不中断普通代理连接。
