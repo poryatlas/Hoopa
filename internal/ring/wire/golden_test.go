@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,6 +87,11 @@ type liveVectors struct {
 		Name                                       string
 		ReceivedMS, TTLMS, AbsoluteMS, EffectiveMS uint64
 	}
+	ClockSamples []struct {
+		Name                   string
+		WallMS, MonoMS, BootMS int64
+		Trusted                bool
+	}
 	Events []struct {
 		Name, Error    string
 		WallMS, BootMS int64
@@ -94,7 +100,7 @@ type liveVectors struct {
 
 func golden[T any](t *testing.T, family string) T {
 	t.Helper()
-	raw, err := os.ReadFile("../../../contracts/ring/v1/" + family + "/vectors.json")
+	raw, err := os.ReadFile("../../../contracts/ring/v2/" + family + "/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +305,7 @@ func TestGoldenHello(t *testing.T) {
 			switch change {
 			case "valid":
 			case "protocol":
-				res.Protocol++
+				res.Protocol = 1
 			case "release":
 				res.HoopaVersion += "x"
 			case "upstream":
@@ -357,8 +363,8 @@ func (x exchangeVector) checkTuples(t *testing.T, requestKey, responseKey []byte
 	inst, id, nonce := decode(h.Get("Ring-Instance-ID"), 16), decode(h.Get("Ring-Request-ID"), 16), decode(h.Get("Ring-Nonce"), 16)
 	hash := decode(h.Get("Ring-Policy-Hash"), 32)
 	body, reply := sha256.Sum256([]byte(x.Body)), sha256.Sum256([]byte(x.Reply))
-	req := tuple([]byte("hoopa-ring/1/control/request"), []byte(x.Method), []byte(x.Path), inst, u64(gen), id, u64(seq), hash, nonce, u64(issued), u64(first), body[:])
-	res := tuple([]byte("hoopa-ring/1/control/response"), u32(uint32(x.Status)), []byte(x.Method), []byte(x.Path), inst, u64(gen), id, u64(resp), u64(seq), nonce, reply[:])
+	req := tuple([]byte("hoopa-ring/2/control/request"), []byte(x.Method), []byte(x.Path), inst, u64(gen), id, u64(seq), hash, nonce, u64(issued), u64(first), body[:])
+	res := tuple([]byte("hoopa-ring/2/control/response"), u32(uint32(x.Status)), []byte(x.Method), []byte(x.Path), inst, u64(gen), id, u64(resp), u64(seq), nonce, reply[:])
 	checkHex(t, "request tuple", req, x.RequestHex)
 	checkHex(t, "response tuple", res, x.ResponseHex)
 	for _, p := range []struct {
@@ -445,7 +451,7 @@ func TestGoldenControlAuth(t *testing.T) {
 					case "body":
 						body = append(body, ' ')
 					case "path":
-						bad.RequestURI = "/v1/status"
+						bad.RequestURI = "/v2/status"
 					case "query":
 						bad.RequestURI = bad.URL.Path + "?after_seq=43"
 					case "direction":
@@ -488,7 +494,7 @@ func TestGoldenControlAuth(t *testing.T) {
 					case "body":
 						reply = append(reply, ' ')
 					case "path":
-						path = "/v1/status"
+						path = "/v2/status"
 					case "query":
 						path = r.URL.Path + "?after_seq=43"
 					case "status":
@@ -556,8 +562,8 @@ func TestGoldenLiveness(t *testing.T) {
 	if err := strict([]byte(v.RenewBody), &req); err != nil {
 		t.Fatal(err)
 	}
-	_, raw, err := request("/v1/renew", req)
-	if err != nil || string(raw) != v.RenewBody || decode(req.Challenge, 16) == nil || req.TTLMS != v.CutoffMS || req.NotAfterUnixMS != v.StartMS+v.CadenceMS+v.CutoffMS {
+	_, raw, err := request("/v2/renew", req)
+	if err != nil || string(raw) != v.RenewBody || !validChallenge(req.HeartbeatSeq, req.Challenge) || req.TTLMS != v.CutoffMS || req.NotAfterUnixMS != v.StartMS+v.CadenceMS+v.CutoffMS {
 		t.Fatal("heartbeat encoding", err)
 	}
 	if len(v.Renewals) != 9 || len(v.Events) != 7 || v.CadenceMS != 5000 || v.CutoffMS != 13000 || v.WatchdogMS != 2000 || v.ExitMS != v.CutoffMS+v.WatchdogMS || v.ExitMS > 15000 {
@@ -590,6 +596,23 @@ func TestGoldenLiveness(t *testing.T) {
 			}
 		})
 	}
+	if len(v.ClockSamples) != 6 {
+		t.Fatal("incomplete clock samples")
+	}
+	for _, tc := range v.ClockSamples {
+		t.Run(tc.Name, func(t *testing.T) {
+			wall := time.Duration(tc.WallMS) * time.Millisecond
+			mono := time.Duration(tc.MonoMS) * time.Millisecond
+			boot := time.Duration(tc.BootMS) * time.Millisecond
+			trusted := wall >= 0 && mono >= 0 && boot >= 0 && (boot-mono).Abs() < 10*time.Millisecond &&
+				(wall-mono).Abs() <= 2*time.Second && (wall-boot).Abs() <= 2*time.Second
+			if trusted != tc.Trusted {
+				t.Fatal("clock trust", trusted)
+			}
+		})
+	}
+	// The server event fixture uses time.UnixMilli, so monotonic elapsed
+	// time equals wall elapsed time. The table above varies all three.
 	for _, tc := range v.Events {
 		t.Run(tc.Name, func(t *testing.T) {
 			var code string
@@ -610,7 +633,7 @@ func TestGoldenLiveness(t *testing.T) {
 					t.Fatal("missing parent EOF", err)
 				}
 				code = "plugin_not_ready"
-			case tc.WallMS < 0 || tc.BootMS < 0 || (time.Duration(tc.WallMS-tc.BootMS)*time.Millisecond).Abs() > 2*time.Second:
+			case tc.WallMS < 0 || tc.BootMS < 0 || (time.Duration(tc.WallMS-tc.BootMS)*time.Millisecond).Abs() >= 10*time.Millisecond:
 				code = "clock_untrusted"
 			case max(tc.WallMS, tc.BootMS) >= int64(v.CutoffMS):
 				code = "request_expired"
@@ -724,7 +747,7 @@ func runGoldenChild(t *testing.T, binary string, stall bool) {
 		t.Logf("stalled backend exited in %v", elapsed)
 		return
 	}
-	renew := RenewRequest{0, 1, NewID(), 13000, uint64(time.Now().UnixMilli()) + 13000}
+	renew := RenewRequest{0, 1, NewChallenge(1), 13000, uint64(time.Now().UnixMilli()) + 13000}
 	if _, err := client.Renew(ctx, renew); err != nil {
 		t.Fatal("renew", err)
 	}
@@ -735,6 +758,18 @@ func runGoldenChild(t *testing.T, binary string, stall bool) {
 	deadline := Deadline{60000, now + 60000, now}
 	if _, err := client.Up(ctx, 0, UpRequest{IdentityRef: "fixture", IdentityDirRef: "fixture", Hostname: "fixture", ExpectedTailnet: "synthetic", Deadline: deadline}); err != nil {
 		t.Fatal("up", err)
+	}
+	inspected, err := client.Inspect(ctx, 0, InspectRequest{Target: "127.0.0.1:8080"})
+	if err != nil || inspected.TargetProof != strings.Repeat("a", 64) {
+		t.Fatal("inspect", err)
+	}
+	cert, err := client.Certificate(ctx, 0, CertificateRequest{Action: "status", FQDN: "node.lab.ts.net"})
+	if err != nil || cert.State != "cert_pending" {
+		t.Fatal("certificate status", err)
+	}
+	_, err = client.Certificate(ctx, 0, CertificateRequest{Action: "prepare", OperationID: NewID(), LeaseID: NewID(), FQDN: "node.lab.ts.net", Target: "127.0.0.1:8080", TargetProof: inspected.TargetProof, NotAfterUnixMS: now + 5000})
+	if err == nil || err.Error() != "capability_disabled" {
+		t.Fatal("uncommitted certificate preparation", err)
 	}
 	policy := golden[controlVectors](t, "control-auth").Policy
 	policy.Deadline = deadline

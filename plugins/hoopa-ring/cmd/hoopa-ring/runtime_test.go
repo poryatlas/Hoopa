@@ -95,7 +95,7 @@ func (c *synthRelayClient) EditPrefs(ctx context.Context, mp *ipn.MaskedPrefs) (
 		return nil, errors.New("missing relay masks")
 	}
 	if mp.RelayServerPort != nil {
-		sock, err := net.ListenUDP("udp4", &net.UDPAddr{Port: int(*mp.RelayServerPort)})
+		sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(*mp.RelayServerPort)})
 		if err != nil {
 			return nil, err
 		}
@@ -138,6 +138,8 @@ func (b *synthBackend) Up(context.Context, ipc.Up) (ipc.Operation, string) {
 	b.started = true
 	b.id = ipc.Identity{
 		SelfStableID:   "n-self",
+		DNSName:        testFQDN,
+		CertDomains:    []string{testFQDN},
 		NodeKeyHash:    strings.Repeat("a", 64),
 		TailnetID:      testTailnet,
 		MagicDNSSuffix: testSuffix,
@@ -157,7 +159,9 @@ func (b *synthBackend) Identity() ipc.Identity {
 	if !b.started {
 		return ipc.Identity{State: "stopped"}
 	}
-	return b.id
+	id := b.id
+	id.IdentityObservedAtUnixMS = uint64(time.Now().UnixMilli())
+	return id
 }
 func (b *synthBackend) Close() error { return nil }
 
@@ -223,7 +227,7 @@ func runSynthChild(t *testing.T, dir, mode string) {
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(b))}, nil
 			case "/localapi/v0/ping":
 				// Sleep 1.1s per sample; with 3 samples (+ 2*250ms spacing = ~3.8s)
-				// this proves POST /v1/ping is not cut off by ordinaryTimeout (3s).
+				// this proves POST /v2/ping is not cut off by ordinaryTimeout (3s).
 				select {
 				case <-time.After(1100 * time.Millisecond):
 				case <-r.Context().Done():
@@ -256,7 +260,7 @@ func runSynthChild(t *testing.T, dir, mode string) {
 	}
 
 	dialer := synthDialFunc(func(callCtx context.Context, dst netip.AddrPort) (net.Conn, error) {
-		// Simulate >3s probe latency on port 8443 to prove POST /v1/probe/tcp
+		// Simulate >3s probe latency on port 8443 to prove POST /v2/probe/tcp
 		// is not cut off by ordinaryTimeout (3s).
 		if dst.Port() == 8443 {
 			select {
@@ -281,6 +285,12 @@ func runSynthChild(t *testing.T, dir, mode string) {
 		relayGuard = relayGuardFunc(runtime.GOOS, false, false, true)
 	}
 
+	var factory gate.ListenerFactory = &synthLoopFactory{}
+	var server *tsnet.Server
+	if root, ok := strings.CutPrefix(mode, "https:"); ok {
+		server = &tsnet.Server{Dir: root}
+		factory = setupSyntheticTLS(t, dir, root, lc)
+	}
 	rt := newPluginRuntime(ctx, runtimeConfig{
 		Backend: backend,
 		Node: func() (*tsnet.Server, *local.Client, string, string) {
@@ -288,10 +298,10 @@ func runSynthChild(t *testing.T, dir, mode string) {
 				nodeLookupsBeforeUp.Add(1)
 				return nil, nil, "", ""
 			}
-			return nil, lc, testTailnet, testSuffix
+			return server, lc, testTailnet, testSuffix
 		},
 		Dialer:      func(*tsnet.Server) peer.PeerTCPDialer { return dialer },
-		GateFactory: &synthLoopFactory{},
+		GateFactory: factory,
 		GateLookup: func(context.Context, netip.AddrPort, uint16) (string, []string) {
 			return "n-db", []string{"tag:ops"}
 		},
@@ -338,7 +348,7 @@ func runSynthChild(t *testing.T, dir, mode string) {
 		t.Fatal(err)
 	}
 	if nodeLookupsBeforeUp.Load() != 0 {
-		t.Fatalf("observer or node source polled before POST /v1/up: %d", nodeLookupsBeforeUp.Load())
+		t.Fatalf("observer or node source polled before POST /v2/up: %d", nodeLookupsBeforeUp.Load())
 	}
 }
 
@@ -390,26 +400,15 @@ type udsClient struct {
 
 func startUDSPlugin(t *testing.T, testName, mode string) *udsClient {
 	t.Helper()
-	if runtime.GOOS != "linux" {
-		t.Skip("UDS subprocess harness derives the Linux parent start token")
-	}
 	pid, uid := uint32(os.Getpid()), uint32(os.Geteuid())
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		t.Fatal(err)
-	}
-	stat, err := os.ReadFile("/proc/self/stat")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ticks, err := strconv.ParseUint(strings.Fields(string(stat[bytes.LastIndex(stat, []byte(") "))+2:]))[19], 10, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	token := sha256.Sum256(testTuple("linux", strings.TrimSpace(string(boot)), pid, uid, ticks))
+	token := parentToken(t, pid, uid)
 	instance := testDecode(ipc.NewID())
 	secret := bytes.Repeat([]byte{42}, 32)
-	dir := fmt.Sprintf("/tmp/hr-%x", instance)
+	temp, err := filepath.EvalSymlinks("/tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(temp, fmt.Sprintf("hr-%x", instance))
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +443,7 @@ func startUDSPlugin(t *testing.T, testName, mode string) *udsClient {
 	r.Close()
 	parent.Close()
 
-	for _, field := range []any{uint32(1), instance, secret, pid, uid, token} {
+	for _, field := range []any{uint32(ipc.Protocol), instance, secret, pid, uid, token} {
 		if err := binary.Write(w, binary.BigEndian, field); err != nil {
 			t.Fatal(err)
 		}
@@ -467,12 +466,12 @@ func startUDSPlugin(t *testing.T, testName, mode string) *udsClient {
 	daemonNonce := bytes.Repeat([]byte{7}, 32)
 	hello := map[string]any{
 		"phase":         "challenge",
-		"protocol":      1,
+		"protocol":      ipc.Protocol,
 		"hoopa_version": "fixture",
 		"instance_id":   uc.instanceStr,
 		"daemon_nonce":  testEncode(daemonNonce),
 	}
-	res := uc.rawRequest(ctrl, br, "POST", "/v1/hello", nil, mustJSON(t, hello), 200)
+	res := uc.rawRequest(ctrl, br, "POST", "/v2/hello", nil, mustJSON(t, hello), 200)
 	var ch struct {
 		Nonce string `json:"plugin_nonce"`
 	}
@@ -485,15 +484,15 @@ func startUDSPlugin(t *testing.T, testName, mode string) *udsClient {
 	for _, capName := range ipc.CapabilitiesList {
 		caps = append(caps, testTuple(capName)...)
 	}
-	transcript := testTuple(uint32(1), "fixture", ipc.Upstream, instance, pid, uint32(cmd.Process.Pid), daemonNonce, testDecode(ch.Nonce), caps)
+	transcript := testTuple(uint32(ipc.Protocol), "fixture", ipc.Upstream, instance, pid, uint32(cmd.Process.Pid), daemonNonce, testDecode(ch.Nonce), caps)
 	delete(hello, "daemon_nonce")
 	hello["phase"] = "finish"
-	hello["nonce_proof"] = testProof(secret, "hoopa-ring/1/hello", "finish", "daemon", transcript)
-	uc.rawRequest(ctrl, br, "POST", "/v1/hello", nil, mustJSON(t, hello), 200).Body.Close()
+	hello["nonce_proof"] = testProof(secret, "hoopa-ring/2/hello", "finish", "daemon", transcript)
+	uc.rawRequest(ctrl, br, "POST", "/v2/hello", nil, mustJSON(t, hello), 200).Body.Close()
 
 	salt := sha256.Sum256(transcript)
 	derive := func(use, dir string) []byte {
-		k, err := hkdf.Key(sha256.New, secret, salt[:], string(testTuple("hoopa-ring/1/session", use, dir, instance)), 32)
+		k, err := hkdf.Key(sha256.New, secret, salt[:], string(testTuple("hoopa-ring/2/session", use, dir, instance)), 32)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -575,7 +574,7 @@ func (u *udsClient) controlCall(method, path string, gen uint64, hash string, pa
 	} {
 		h.Set("Ring-"+k, v)
 	}
-	h.Set("Ring-MAC", testProof(u.controlKey, "hoopa-ring/1/control/request", method, path, u.instance, gen, testDecode(reqID), seq, testDecode(hash), testDecode(nonce), now, now, sum[:]))
+	h.Set("Ring-MAC", testProof(u.controlKey, "hoopa-ring/2/control/request", method, path, u.instance, gen, testDecode(reqID), seq, testDecode(hash), testDecode(nonce), now, now, sum[:]))
 	res := u.rawRequest(c, br, method, path, h, body, wantStatus)
 	defer res.Body.Close()
 	respBody, err := io.ReadAll(res.Body)
@@ -589,7 +588,7 @@ func (u *udsClient) controlCall(method, path string, gen uint64, hash string, pa
 	}
 	u.respSeq = respSeq
 	respSum := sha256.Sum256(respBody)
-	wantMAC := testProof(u.respKey, "hoopa-ring/1/control/response", uint32(res.StatusCode), method, path, u.instance, gen, testDecode(reqID), respSeq, seq, testDecode(nonce), respSum[:])
+	wantMAC := testProof(u.respKey, "hoopa-ring/2/control/response", uint32(res.StatusCode), method, path, u.instance, gen, testDecode(reqID), respSeq, seq, testDecode(nonce), respSum[:])
 	if res.Header.Get("Ring-Server-MAC") != wantMAC {
 		u.t.Fatalf("%s %s: server MAC mismatch", method, path)
 	}
@@ -618,14 +617,14 @@ func (u *udsClient) openWatch(gen uint64) (*net.UnixConn, *bufio.Reader) {
 	} {
 		h.Set("Ring-"+k, v)
 	}
-	h.Set("Ring-MAC", testProof(u.controlKey, "hoopa-ring/1/control/request", "GET", "/v1/watch", u.instance, gen, testDecode(reqID), seq, []byte(nil), testDecode(nonce), now, now, emptySum[:]))
-	res := u.rawRequest(c, br, "GET", "/v1/watch", h, nil, 200)
+	h.Set("Ring-MAC", testProof(u.controlKey, "hoopa-ring/2/control/request", "GET", "/v2/watch", u.instance, gen, testDecode(reqID), seq, []byte(nil), testDecode(nonce), now, now, emptySum[:]))
+	res := u.rawRequest(c, br, "GET", "/v2/watch", h, nil, 200)
 	respSeq, err := strconv.ParseUint(res.Header.Get("Ring-Resp-Seq"), 10, 64)
 	if err != nil || respSeq <= u.respSeq {
 		u.t.Fatalf("watch Ring-Resp-Seq invalid: %q", res.Header.Get("Ring-Resp-Seq"))
 	}
 	u.respSeq = respSeq
-	wantMAC := testProof(u.respKey, "hoopa-ring/1/control/response", uint32(200), "GET", "/v1/watch", u.instance, gen, testDecode(reqID), respSeq, seq, testDecode(nonce), emptySum[:])
+	wantMAC := testProof(u.respKey, "hoopa-ring/2/control/response", uint32(200), "GET", "/v2/watch", u.instance, gen, testDecode(reqID), respSeq, seq, testDecode(nonce), emptySum[:])
 	if res.Header.Get("Ring-Server-MAC") != wantMAC {
 		u.t.Fatal("watch initial header Ring-Server-MAC mismatch")
 	}
@@ -644,7 +643,7 @@ func (u *udsClient) openTunnel(gen uint64, host string, port uint16, runID strin
 	body := mustJSON(u.t, o)
 	sum := sha256.Sum256(body)
 	nonce := ipc.NewID()
-	h := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"hoopa-ring-tunnel/1"}}
+	h := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"hoopa-ring-tunnel/2"}}
 	for k, v := range map[string]string{
 		"Instance-ID":     u.instanceStr,
 		"Auth-Generation": strconv.FormatUint(gen, 10),
@@ -654,8 +653,8 @@ func (u *udsClient) openTunnel(gen uint64, host string, port uint16, runID strin
 	} {
 		h.Set("Ring-"+k, v)
 	}
-	h.Set("Ring-MAC", testProof(u.openKey, "hoopa-ring/1/tunnel/open", "POST", "/v1/tunnel", u.instance, gen, testDecode(o.StreamID), seq, testDecode(nonce), sum[:]))
-	res := u.rawRequest(c, br, "POST", "/v1/tunnel", h, body, wantStatus)
+	h.Set("Ring-MAC", testProof(u.openKey, "hoopa-ring/2/tunnel/open", "POST", "/v2/tunnel", u.instance, gen, testDecode(o.StreamID), seq, testDecode(nonce), sum[:]))
+	res := u.rawRequest(c, br, "POST", "/v2/tunnel", h, body, wantStatus)
 	return c, res
 }
 
@@ -670,7 +669,7 @@ func mustJSON(t *testing.T, v any) []byte {
 
 func freeUDPPort(t *testing.T) uint16 {
 	t.Helper()
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(0, 0, 0, 0), Port: 0})
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,8 +703,8 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 
 	u := startUDSPlugin(t, "TestRuntimeEndToEndUDS", "full")
 
-	// 1. Before /v1/up, status is stopped.
-	_, raw := u.controlCall("GET", "/v1/status", 0, "", nil, 5*time.Second, 200)
+	// 1. Before /v2/up, status is stopped.
+	_, raw := u.controlCall("GET", "/v2/status", 0, "", nil, 5*time.Second, 200)
 	var preEnv struct {
 		OK     bool       `json:"ok"`
 		Result ipc.Status `json:"result"`
@@ -714,8 +713,8 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 		t.Fatalf("pre-up status: %s (%v)", raw, err)
 	}
 
-	// 2. Explicit POST /v1/up activates backend and starts observe.Run (WatchIPNBus).
-	u.controlCall("POST", "/v1/up", 0, "", ipc.Up{
+	// 2. Explicit POST /v2/up activates backend and starts observe.Run (WatchIPNBus).
+	u.controlCall("POST", "/v2/up", 0, "", ipc.Up{
 		Identity: "id-synth",
 		Dir:      "/tmp/synth",
 		Hostname: "hoopa-ring",
@@ -728,7 +727,7 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 	var liveStatus ipc.Status
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		_, raw = u.controlCall("GET", "/v1/status", 0, "", nil, 5*time.Second, 200)
+		_, raw = u.controlCall("GET", "/v2/status", 0, "", nil, 5*time.Second, 200)
 		var env struct {
 			Result ipc.Status `json:"result"`
 		}
@@ -756,8 +755,8 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 			Global:  globalFilter,
 			Denied:  []uint16{17890, 19090},
 			Leases: []ipc.Lease{
-				{ID: "lease-a", Revision: 1, Name: "gate-a", Listen: 23001, Target: targetA.Addr().String(), Sources: []ipc.SourceFilter{globalFilter, omitted, omitted}, TTL: d.TTL, End: d.End},
-				{ID: "lease-b", Revision: 1, Name: "gate-b", Listen: 23002, Target: targetB.Addr().String(), Sources: []ipc.SourceFilter{globalFilter, omitted, omitted}, TTL: d.TTL, End: d.End},
+				{Kind: "gate", Protocol: "tcp", ID: "lease-a", Revision: 1, Name: "gate-a", Listen: 23001, Target: targetA.Addr().String(), Sources: []ipc.SourceFilter{globalFilter, omitted, omitted}, TTL: d.TTL, End: d.End},
+				{Kind: "gate", Protocol: "tcp", ID: "lease-b", Revision: 1, Name: "gate-b", Listen: 23002, Target: targetB.Addr().String(), Sources: []ipc.SourceFilter{globalFilter, omitted, omitted}, TTL: d.TTL, End: d.End},
 			},
 		},
 		Relay: ipc.Relay{
@@ -771,16 +770,16 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.controlCall("POST", "/v1/policy/revoke", 1, h1, ipc.Revoke{Generation: 1, Hash: h1, Peers: []string{}, Leases: []string{}}, 5*time.Second, 200)
-	u.controlCall("POST", "/v1/policy/prepare", 1, h1, ipc.Prepare{Generation: 1, Hash: h1, Policy: p1}, 5*time.Second, 200)
-	u.controlCall("POST", "/v1/policy/commit", 1, h1, ipc.Commit{
+	u.controlCall("POST", "/v2/policy/revoke", 1, h1, ipc.Revoke{Generation: 1, Hash: h1, Peers: []string{}, Leases: []string{}}, 5*time.Second, 200)
+	u.controlCall("POST", "/v2/policy/prepare", 1, h1, ipc.Prepare{Generation: 1, Hash: h1, Policy: p1}, 5*time.Second, 200)
+	u.controlCall("POST", "/v2/policy/commit", 1, h1, ipc.Commit{
 		Generation: 1,
 		Hash:       h1,
 		Permit:     ipc.Permit{ID: ipc.NewID(), Instance: u.instanceStr, Generation: 1, Hash: h1, TTL: 5000, End: makeDeadline(5 * time.Second).End},
 	}, 5*time.Second, 200)
 
-	// 4. Verify GET /v1/status live active_counts.
-	_, raw = u.controlCall("GET", "/v1/status", 1, "", nil, 5*time.Second, 200)
+	// 4. Verify GET /v2/status live active_counts.
+	_, raw = u.controlCall("GET", "/v2/status", 1, "", nil, 5*time.Second, 200)
 	var stEnv struct {
 		Result ipc.Status `json:"result"`
 	}
@@ -791,15 +790,15 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 		t.Fatalf("unexpected live status: %+v", stEnv.Result)
 	}
 
-	// 5. Verify paginated GET /v1/inbound/list.
-	_, raw = u.controlCall("GET", "/v1/inbound/list?limit=1", 1, "", nil, 5*time.Second, 200)
+	// 5. Verify paginated GET /v2/inbound/list.
+	_, raw = u.controlCall("GET", "/v2/inbound/list?limit=1", 1, "", nil, 5*time.Second, 200)
 	var inPage1 struct {
 		Result inboundListResponse `json:"result"`
 	}
 	if err := json.Unmarshal(raw, &inPage1); err != nil || len(inPage1.Result.Items) != 1 || inPage1.Result.NextCursor == nil {
 		t.Fatalf("inbound page 1: %s (%v)", raw, err)
 	}
-	_, raw = u.controlCall("GET", "/v1/inbound/list?limit=1&cursor="+*inPage1.Result.NextCursor, 1, "", nil, 5*time.Second, 200)
+	_, raw = u.controlCall("GET", "/v2/inbound/list?limit=1&cursor="+*inPage1.Result.NextCursor, 1, "", nil, 5*time.Second, 200)
 	var inPage2 struct {
 		Result inboundListResponse `json:"result"`
 	}
@@ -810,10 +809,10 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 		t.Fatal("duplicate item across inbound pages")
 	}
 	// Wrong-view cursor must fail with 400 invalid_request.
-	u.controlCall("GET", "/v1/relay/sessions?cursor="+*inPage1.Result.NextCursor, 1, "", nil, 5*time.Second, 400)
+	u.controlCall("GET", "/v2/relay/sessions?cursor="+*inPage1.Result.NextCursor, 1, "", nil, 5*time.Second, 400)
 
-	// 6. Verify paginated GET /v1/relay/sessions.
-	_, raw = u.controlCall("GET", "/v1/relay/sessions?limit=1", 1, "", nil, 5*time.Second, 200)
+	// 6. Verify paginated GET /v2/relay/sessions.
+	_, raw = u.controlCall("GET", "/v2/relay/sessions?limit=1", 1, "", nil, 5*time.Second, 200)
 	var relPage1 struct {
 		Result relaySessionsResponse `json:"result"`
 	}
@@ -825,7 +824,7 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 		r1.SessionCount != 2 || r1.SampleAtUnixMS == nil || len(r1.Items) != 1 || r1.NextCursor == nil || r1.Coverage != "complete" {
 		t.Fatalf("relay sessions page 1 mismatch: %+v", r1)
 	}
-	_, raw = u.controlCall("GET", "/v1/relay/sessions?limit=1&cursor="+*r1.NextCursor, 1, "", nil, 5*time.Second, 200)
+	_, raw = u.controlCall("GET", "/v2/relay/sessions?limit=1&cursor="+*r1.NextCursor, 1, "", nil, 5*time.Second, 200)
 	var relPage2 struct {
 		Result relaySessionsResponse `json:"result"`
 	}
@@ -833,7 +832,7 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 		t.Fatalf("relay sessions page 2: %s (%v)", raw, err)
 	}
 
-	// 7. Open GET /v1/watch and verify snapshot_begin -> snapshot_peers -> snapshot_end.
+	// 7. Open GET /v2/watch and verify snapshot_begin -> snapshot_peers -> snapshot_end.
 	watchConn, watchBR := u.openWatch(1)
 	defer watchConn.Close()
 	readFrame := func() map[string]any {
@@ -857,9 +856,9 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 		t.Fatalf("watch snapshot sequence invalid: %v / %v / %v", fBegin, fPeers, fEnd)
 	}
 
-	// 8. POST /v1/ping taking ~3.8s (3 samples x 1.1s + spacing) must succeed (> ordinaryTimeout 3s!).
+	// 8. POST /v2/ping taking ~3.8s (3 samples x 1.1s + spacing) must succeed (> ordinaryTimeout 3s!).
 	startPing := time.Now()
-	_, raw = u.controlCall("POST", "/v1/ping", 1, "", map[string]any{
+	_, raw = u.controlCall("POST", "/v2/ping", 1, "", map[string]any{
 		"peer_ref":          "n-db",
 		"method":            "disco",
 		"samples":           3,
@@ -881,10 +880,10 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 		t.Fatalf("ping response: %s (%v)", raw, err)
 	}
 
-	// 9. Paired POST /v1/probe/tcp taking 3.2s (> ordinaryTimeout 3s!) reusing diagnostic_run_id succeeds once,
+	// 9. Paired POST /v2/probe/tcp taking 3.2s (> ordinaryTimeout 3s!) reusing diagnostic_run_id succeeds once,
 	//    then returns 429 + Retry-After on second call.
 	startProbe := time.Now()
-	_, raw = u.controlCall("POST", "/v1/probe/tcp", 1, "", map[string]any{
+	_, raw = u.controlCall("POST", "/v2/probe/tcp", 1, "", map[string]any{
 		"peer_ref":          "n-db",
 		"port":              8443,
 		"timeout_ms":        4500,
@@ -894,7 +893,7 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 	if time.Since(startProbe) < 3*time.Second || !strings.Contains(string(raw), `"outcome":"connected"`) {
 		t.Fatalf("probe/tcp elapsed=%v body=%s", time.Since(startProbe), raw)
 	}
-	hdr429, _ := u.controlCall("POST", "/v1/probe/tcp", 1, "", map[string]any{
+	hdr429, _ := u.controlCall("POST", "/v2/probe/tcp", 1, "", map[string]any{
 		"peer_ref":          "n-db",
 		"port":              8443,
 		"timeout_ms":        3000,
@@ -905,7 +904,7 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 		t.Fatalf("missing Retry-After header on 429 response: %v", hdr429)
 	}
 
-	// 10. Paired L6 POST /v1/tunnel reusing active diagnostic_run_id allows concurrent
+	// 10. Paired L6 POST /v2/tunnel reusing active diagnostic_run_id allows concurrent
 	//     and retried dials (101) without double-charging budget, while unreserved IDs fail 429.
 	tun1, res1 := u.openTunnel(1, "db.corp.internal", 443, testRunID, 101)
 	tun2, res2 := u.openTunnel(1, "db.corp.internal", 443, testRunID, 101)
@@ -920,18 +919,18 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 	resBad.Body.Close()
 	tunBad.Close()
 
-	// 11. POST /v1/netcheck (node + standalone + budget_exhausted on repeat standalone).
-	u.controlCall("POST", "/v1/netcheck", 1, "", map[string]any{"source": "node"}, 10*time.Second, 200)
-	u.controlCall("POST", "/v1/netcheck", 1, "", map[string]any{"source": "standalone", "trigger": "explicit"}, 15*time.Second, 200)
-	hdrNC429, _ := u.controlCall("POST", "/v1/netcheck", 1, "", map[string]any{"source": "standalone", "trigger": "explicit"}, 15*time.Second, 429)
+	// 11. POST /v2/netcheck (node + standalone + budget_exhausted on repeat standalone).
+	u.controlCall("POST", "/v2/netcheck", 1, "", map[string]any{"source": "node"}, 10*time.Second, 200)
+	u.controlCall("POST", "/v2/netcheck", 1, "", map[string]any{"source": "standalone", "trigger": "explicit"}, 15*time.Second, 200)
+	hdrNC429, _ := u.controlCall("POST", "/v2/netcheck", 1, "", map[string]any{"source": "standalone", "trigger": "explicit"}, 15*time.Second, 429)
 	if hdrNC429.Get("Retry-After") == "" {
 		t.Fatalf("missing Retry-After on netcheck 429: %v", hdrNC429)
 	}
 
-	// 12. POST /v1/policy/revoke disabling all capabilities returns real 3-way OS-verified relay_revocation
-	//     and emits live gate_update + relay_update events on GET /v1/watch!
+	// 12. POST /v2/policy/revoke disabling all capabilities returns real 3-way OS-verified relay_revocation
+	//     and emits live gate_update + relay_update events on GET /v2/watch!
 	h2 := testEncode(make([]byte, 32))
-	_, raw = u.controlCall("POST", "/v1/policy/revoke", 2, h2, ipc.Revoke{
+	_, raw = u.controlCall("POST", "/v2/policy/revoke", 2, h2, ipc.Revoke{
 		Generation: 2,
 		Hash:       h2,
 		Keep:       ipc.Capabilities{},
@@ -983,7 +982,7 @@ func TestRuntimeEndToEndUDS(t *testing.T) {
 	}
 
 	// 13. Clean shutdown.
-	u.controlCall("POST", "/v1/shutdown", 2, "", map[string]string{"reason_code": "test_done"}, 5*time.Second, 202)
+	u.controlCall("POST", "/v2/shutdown", 2, "", map[string]string{"reason_code": "test_done"}, 5*time.Second, 202)
 	if err := u.cmd.Wait(); err != nil {
 		t.Fatalf("plugin wait: %v", err)
 	}
@@ -996,7 +995,7 @@ func TestRuntimeUnconfirmedRelayRevocationStopsPlugin(t *testing.T) {
 	}
 
 	u := startUDSPlugin(t, "TestRuntimeUnconfirmedRelayRevocationStopsPlugin", "unconfirmed_relay")
-	u.controlCall("POST", "/v1/up", 0, "", ipc.Up{
+	u.controlCall("POST", "/v2/up", 0, "", ipc.Up{
 		Identity: "id-synth",
 		Dir:      "/tmp/synth",
 		Hostname: "hoopa-ring",
@@ -1017,9 +1016,9 @@ func TestRuntimeUnconfirmedRelayRevocationStopsPlugin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.controlCall("POST", "/v1/policy/revoke", 1, h1, ipc.Revoke{Generation: 1, Hash: h1, Peers: []string{}, Leases: []string{}}, 5*time.Second, 200)
-	u.controlCall("POST", "/v1/policy/prepare", 1, h1, ipc.Prepare{Generation: 1, Hash: h1, Policy: p}, 5*time.Second, 200)
-	u.controlCall("POST", "/v1/policy/commit", 1, h1, ipc.Commit{
+	u.controlCall("POST", "/v2/policy/revoke", 1, h1, ipc.Revoke{Generation: 1, Hash: h1, Peers: []string{}, Leases: []string{}}, 5*time.Second, 200)
+	u.controlCall("POST", "/v2/policy/prepare", 1, h1, ipc.Prepare{Generation: 1, Hash: h1, Policy: p}, 5*time.Second, 200)
+	u.controlCall("POST", "/v2/policy/commit", 1, h1, ipc.Commit{
 		Generation: 1,
 		Hash:       h1,
 		Permit:     ipc.Permit{ID: ipc.NewID(), Instance: u.instanceStr, Generation: 1, Hash: h1, TTL: 5000, End: makeDeadline(5 * time.Second).End},
@@ -1028,7 +1027,7 @@ func TestRuntimeUnconfirmedRelayRevocationStopsPlugin(t *testing.T) {
 	// Because fault="udp" keeps the UDP socket open, revoke MUST fail closed with
 	// HTTP 503 revocation_unconfirmed and stop the plugin process.
 	h2 := testEncode(make([]byte, 32))
-	_, raw := u.controlCall("POST", "/v1/policy/revoke", 2, h2, ipc.Revoke{Generation: 2, Hash: h2, Peers: []string{}, Leases: []string{}}, 5*time.Second, 503)
+	_, raw := u.controlCall("POST", "/v2/policy/revoke", 2, h2, ipc.Revoke{Generation: 2, Hash: h2, Peers: []string{}, Leases: []string{}}, 5*time.Second, 503)
 	if !strings.Contains(string(raw), `"revocation_unconfirmed"`) {
 		t.Fatalf("expected revocation_unconfirmed error, got %s", raw)
 	}
@@ -1117,7 +1116,7 @@ func TestRuntimeGenerationRotationRebindsGateAndRelay(t *testing.T) {
 	defer targetA.Close()
 
 	u := startUDSPlugin(t, "TestRuntimeGenerationRotationRebindsGateAndRelay", "full")
-	u.controlCall("POST", "/v1/up", 0, "", ipc.Up{
+	u.controlCall("POST", "/v2/up", 0, "", ipc.Up{
 		Identity: "id-synth",
 		Dir:      "/tmp/synth",
 		Hostname: "hoopa-ring",
@@ -1131,6 +1130,7 @@ func TestRuntimeGenerationRotationRebindsGateAndRelay(t *testing.T) {
 	globalFilter := ipc.SourceFilter{State: "restricted", Peers: []string{"n-db"}, Tags: []string{}}
 	omitted := ipc.SourceFilter{State: "omitted", Peers: []string{}, Tags: []string{}}
 	lease := ipc.Lease{
+		Kind: "gate", Protocol: "tcp",
 		ID:       "lease-rotate",
 		Revision: 1,
 		Name:     "gate-rotate",
@@ -1150,9 +1150,9 @@ func TestRuntimeGenerationRotationRebindsGateAndRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.controlCall("POST", "/v1/policy/revoke", 1, h1, ipc.Revoke{Generation: 1, Hash: h1, Peers: []string{}, Leases: []string{}}, 5*time.Second, 200)
-	u.controlCall("POST", "/v1/policy/prepare", 1, h1, ipc.Prepare{Generation: 1, Hash: h1, Policy: p1}, 5*time.Second, 200)
-	u.controlCall("POST", "/v1/policy/commit", 1, h1, ipc.Commit{
+	u.controlCall("POST", "/v2/policy/revoke", 1, h1, ipc.Revoke{Generation: 1, Hash: h1, Peers: []string{}, Leases: []string{}}, 5*time.Second, 200)
+	u.controlCall("POST", "/v2/policy/prepare", 1, h1, ipc.Prepare{Generation: 1, Hash: h1, Policy: p1}, 5*time.Second, 200)
+	u.controlCall("POST", "/v2/policy/commit", 1, h1, ipc.Commit{
 		Generation: 1,
 		Hash:       h1,
 		Permit:     ipc.Permit{ID: ipc.NewID(), Instance: u.instanceStr, Generation: 1, Hash: h1, TTL: 5000, End: makeDeadline(5 * time.Second).End},
@@ -1171,15 +1171,15 @@ func TestRuntimeGenerationRotationRebindsGateAndRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.controlCall("POST", "/v1/policy/revoke", 2, h2, ipc.Revoke{
+	u.controlCall("POST", "/v2/policy/revoke", 2, h2, ipc.Revoke{
 		Generation: 2,
 		Hash:       h2,
 		Keep:       ipc.Capabilities{Outbound: true, Inbound: true, Relay: true},
 		Peers:      []string{},
 		Leases:     []string{},
 	}, 5*time.Second, 200)
-	u.controlCall("POST", "/v1/policy/prepare", 2, h2, ipc.Prepare{Generation: 2, Hash: h2, Policy: p2}, 5*time.Second, 200)
-	_, raw := u.controlCall("POST", "/v1/policy/commit", 2, h2, ipc.Commit{
+	u.controlCall("POST", "/v2/policy/prepare", 2, h2, ipc.Prepare{Generation: 2, Hash: h2, Policy: p2}, 5*time.Second, 200)
+	_, raw := u.controlCall("POST", "/v2/policy/commit", 2, h2, ipc.Commit{
 		Generation: 2,
 		Hash:       h2,
 		Permit:     ipc.Permit{ID: ipc.NewID(), Instance: u.instanceStr, Generation: 2, Hash: h2, TTL: 5000, End: makeDeadline(5 * time.Second).End},
@@ -1189,7 +1189,7 @@ func TestRuntimeGenerationRotationRebindsGateAndRelay(t *testing.T) {
 	}
 
 	// Clean shutdown confirms 3-way Relay release.
-	u.controlCall("POST", "/v1/shutdown", 2, "", map[string]string{"reason_code": "rotate_done"}, 5*time.Second, 202)
+	u.controlCall("POST", "/v2/shutdown", 2, "", map[string]string{"reason_code": "rotate_done"}, 5*time.Second, 202)
 	if err := u.cmd.Wait(); err != nil {
 		t.Fatalf("plugin wait: %v", err)
 	}
@@ -1244,7 +1244,7 @@ func TestDaemonSleepGuardPolicyAndFlags(t *testing.T) {
 	// (a) Default production launch without -daemon-sleep-guard MUST fail closed with relay_suspend_guard_unavailable.
 	t.Run("default_production_fails_closed", func(t *testing.T) {
 		u := startUDSPlugin(t, "TestDaemonSleepGuardPolicyAndFlags", "prod_default_guard")
-		u.controlCall("POST", "/v1/up", 0, "", ipc.Up{
+		u.controlCall("POST", "/v2/up", 0, "", ipc.Up{
 			Identity: "id-synth",
 			Dir:      "/tmp/synth",
 			Hostname: "hoopa-ring",
@@ -1264,12 +1264,12 @@ func TestDaemonSleepGuardPolicyAndFlags(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		u.controlCall("POST", "/v1/policy/revoke", 1, h1, ipc.Revoke{Generation: 1, Hash: h1, Peers: []string{}, Leases: []string{}}, 5*time.Second, 200)
-		_, raw := u.controlCall("POST", "/v1/policy/prepare", 1, h1, ipc.Prepare{Generation: 1, Hash: h1, Policy: p}, 5*time.Second, 503)
+		u.controlCall("POST", "/v2/policy/revoke", 1, h1, ipc.Revoke{Generation: 1, Hash: h1, Peers: []string{}, Leases: []string{}}, 5*time.Second, 200)
+		_, raw := u.controlCall("POST", "/v2/policy/prepare", 1, h1, ipc.Prepare{Generation: 1, Hash: h1, Policy: p}, 5*time.Second, 503)
 		if !strings.Contains(string(raw), `"relay_suspend_guard_unavailable"`) {
 			t.Fatalf("expected relay_suspend_guard_unavailable, got %s", raw)
 		}
-		u.controlCall("POST", "/v1/shutdown", 1, "", map[string]string{"reason_code": "guard_denied_done"}, 5*time.Second, 202)
+		u.controlCall("POST", "/v2/shutdown", 1, "", map[string]string{"reason_code": "guard_denied_done"}, 5*time.Second, 202)
 		if err := u.cmd.Wait(); err != nil {
 			t.Fatalf("plugin wait: %v", err)
 		}
@@ -1278,7 +1278,7 @@ func TestDaemonSleepGuardPolicyAndFlags(t *testing.T) {
 	// (b) Linux -daemon-sleep-guard permits Relay prepare & commit.
 	t.Run("linux_daemon_sleep_guard_permits_relay", func(t *testing.T) {
 		u := startUDSPlugin(t, "TestDaemonSleepGuardPolicyAndFlags", "linux_daemon_sleep_guard")
-		u.controlCall("POST", "/v1/up", 0, "", ipc.Up{
+		u.controlCall("POST", "/v2/up", 0, "", ipc.Up{
 			Identity: "id-synth",
 			Dir:      "/tmp/synth",
 			Hostname: "hoopa-ring",
@@ -1298,9 +1298,9 @@ func TestDaemonSleepGuardPolicyAndFlags(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		u.controlCall("POST", "/v1/policy/revoke", 1, h1, ipc.Revoke{Generation: 1, Hash: h1, Peers: []string{}, Leases: []string{}}, 5*time.Second, 200)
-		u.controlCall("POST", "/v1/policy/prepare", 1, h1, ipc.Prepare{Generation: 1, Hash: h1, Policy: p}, 5*time.Second, 200)
-		_, raw := u.controlCall("POST", "/v1/policy/commit", 1, h1, ipc.Commit{
+		u.controlCall("POST", "/v2/policy/revoke", 1, h1, ipc.Revoke{Generation: 1, Hash: h1, Peers: []string{}, Leases: []string{}}, 5*time.Second, 200)
+		u.controlCall("POST", "/v2/policy/prepare", 1, h1, ipc.Prepare{Generation: 1, Hash: h1, Policy: p}, 5*time.Second, 200)
+		_, raw := u.controlCall("POST", "/v2/policy/commit", 1, h1, ipc.Commit{
 			Generation: 1,
 			Hash:       h1,
 			Permit:     ipc.Permit{ID: ipc.NewID(), Instance: u.instanceStr, Generation: 1, Hash: h1, TTL: 5000, End: makeDeadline(5 * time.Second).End},
@@ -1308,7 +1308,7 @@ func TestDaemonSleepGuardPolicyAndFlags(t *testing.T) {
 		if !strings.Contains(string(raw), fmt.Sprintf(`"relay_udp_port":%d`, relayPort)) {
 			t.Fatalf("expected relay_udp_port in commit ACK: %s", raw)
 		}
-		u.controlCall("POST", "/v1/shutdown", 1, "", map[string]string{"reason_code": "guard_allowed_done"}, 5*time.Second, 202)
+		u.controlCall("POST", "/v2/shutdown", 1, "", map[string]string{"reason_code": "guard_allowed_done"}, 5*time.Second, 202)
 		if err := u.cmd.Wait(); err != nil {
 			t.Fatalf("plugin wait: %v", err)
 		}

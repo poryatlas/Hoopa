@@ -85,7 +85,7 @@ func checkValue(d *json.Decoder, t reflect.Type, depth int) bool {
 			}
 		}
 		for k, f := range fields {
-			if !seen[k] && !strings.HasSuffix(f.Tag.Get("json"), ",omitempty") {
+			if !seen[k] && !strings.HasSuffix(f.Tag.Get("json"), ",omitempty") && !strings.HasSuffix(f.Tag.Get("json"), ",omitzero") {
 				return false
 			}
 		}
@@ -202,13 +202,18 @@ func normalize(p *Policy) string {
 	i.Denied = slices.Compact(i.Denied)
 	slices.SortFunc(i.Leases, func(a, b Lease) int { return strings.Compare(a.ID, b.ID) })
 	ports := map[uint16]bool{}
+	names, services := map[string]bool{}, map[string]bool{}
 	for j, l := range i.Leases {
-		if !ValidStableID(l.ID) || l.Revision == 0 || !namePattern.MatchString(l.Name) || l.Listen == 0 || len(l.Sources) != 3 {
+		if !l.ValidMetadata() || !ValidStableID(l.ID) || l.Revision == 0 || !namePattern.MatchString(l.Name) || l.Listen == 0 || len(l.Sources) != 3 {
 			return "invalid_request"
 		}
 		if j > 0 && i.Leases[j-1].ID == l.ID {
 			return "revision_mismatch"
 		}
+		if names[l.Name] || l.Kind == "service" && services[l.ServiceID] {
+			return "revision_mismatch"
+		}
+		names[l.Name], services[l.ServiceID] = true, true
 		if ports[l.Listen] {
 			return "port_conflict"
 		}
@@ -223,8 +228,8 @@ func normalize(p *Policy) string {
 		}
 	}
 	for _, l := range i.Leases {
-		a, err := netip.ParseAddrPort(l.Target)
-		if err != nil || a.String() != l.Target || a.Port() == 0 || a.Addr().String() != "127.0.0.1" && a.Addr().String() != "::1" || ports[a.Port()] || slices.Contains(i.Denied, a.Port()) {
+		port, ok := localTarget(l.Target)
+		if !ok || ports[port] || slices.Contains(i.Denied, port) {
 			return "target_denied"
 		}
 	}

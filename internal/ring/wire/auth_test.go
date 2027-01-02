@@ -14,8 +14,8 @@ func TestHelloKnownAnswers(t *testing.T) {
 		secret[n] = byte(n)
 	}
 	instance := encode(secret[:16])
-	req := HelloChallengeRequest{"challenge", 1, "v0.6", instance, encode(bytes.Repeat([]byte{1}, 32))}
-	res := HelloChallengeResponse{1, "v0.6", "v1.106.8", instance, []string{"ipn_watch", "peer_tcp"}, encode(bytes.Repeat([]byte{2}, 32)), ""}
+	req := HelloChallengeRequest{"challenge", Protocol, "v0.6", instance, encode(bytes.Repeat([]byte{1}, 32))}
+	res := HelloChallengeResponse{Protocol, "v0.6", "v1.106.8", instance, []string{"ipn_watch", "peer_tcp"}, encode(bytes.Repeat([]byte{2}, 32)), ""}
 	tr, err := helloTranscript(req, res, 300, 400, []string{"peer_tcp"})
 	if err != nil {
 		t.Fatal(err)
@@ -30,14 +30,14 @@ func TestHelloKnownAnswers(t *testing.T) {
 		got  []byte
 		want string
 	}{
-		{"transcript", sum[:], "bc0f7a9550489b303174da63a205c0f29301537fbcbdc166830c0df83e47baa8"},
-		{"challenge", helloProof(secret, "challenge", "plugin", tr), "b34c729ac43c696d2ca4a7e3a98c9acecd1ecd5f0ff7f4e35acbe8783aae8694"},
-		{"finish", helloProof(secret, "finish", "daemon", tr), "42cb19440d394a7388fa492e0268c4ccf89c22fa70a1effc534ede6675c60921"},
-		{"ack", helloProof(keys.controlResponse, "ack", "plugin", tr), "ee616432dc250368770fdc531f603de8068c0243df606d9565ba1922a55d038d"},
-		{"request", keys.controlRequest[:], "95adddb01e375cabcf80b4ff8505876025167b08153d27a2c7a4d83548161da1"},
-		{"response", keys.controlResponse[:], "18bd452135a8582c49a7e02581c55f1f7f893a73a520ef7198416ca0e933094d"},
-		{"open", keys.tunnelOpen[:], "e6de06b8cfcff142a2881bf94ea28d01810ba79c881721e8bf4194bb4fe6392d"},
-		{"accept", keys.tunnelAccept[:], "c38e818475e2594c7e61cf59e9bbc72e1911862014f0270392ccf419b457fac6"},
+		{"transcript", sum[:], "bdabdfb71c99a57ab9a9b13e2d7519e19f3c249361794e155934b7765b652180"},
+		{"challenge", helloProof(secret, "challenge", "plugin", tr), "5cbcbd4e1cd7a9cb0510cecaadda43dab9c1bcff7babc4ffb1121df994be582a"},
+		{"finish", helloProof(secret, "finish", "daemon", tr), "da8c76eee12cde65f452f2927d623cb6915cc0be71aae22b0e200f14acd7fd78"},
+		{"ack", helloProof(keys.controlResponse, "ack", "plugin", tr), "11c3c3772d2d93fe0d490d00d0baba941262f078f925bfc80c817017089c8398"},
+		{"request", keys.controlRequest[:], "68277c036c0f7eb7d06abbb9a35fea35766a8710b0ad14263c740151df5ccad9"},
+		{"response", keys.controlResponse[:], "5e9fa1c9d29e4de6e9571df046d5d2456c8210595e467844b623b78805db1562"},
+		{"open", keys.tunnelOpen[:], "7181ac8b090a1b6f43f4ea81dc79469da1ad28d768b06c56858b50eee830ddf2"},
+		{"accept", keys.tunnelAccept[:], "ff342979254b4a4c737f3dbb0b53f41b386ce443c1e48e3c8c8072cfc53b9c22"},
 	} {
 		if hex.EncodeToString(tc.got) != tc.want {
 			t.Error(tc.name)
@@ -60,13 +60,13 @@ func responseHeaders(s *session, a attempt, status int, seq uint64, body []byte)
 	h.Set("Ring-Echo-Seq", decimal(a.seq))
 	h.Set("Ring-Echo-Nonce", a.nonce)
 	sum := sha256.Sum256(body)
-	h.Set("Ring-Server-MAC", encode(mac(s.keys.controlResponse, []byte("hoopa-ring/1/control/response"), u32(uint32(status)), []byte(a.method), []byte(a.path), decode(s.instance, 16), u64(a.generation), decode(a.id, 16), u64(seq), u64(a.seq), decode(a.nonce, 16), sum[:])))
+	h.Set("Ring-Server-MAC", encode(mac(s.keys.controlResponse, []byte("hoopa-ring/2/control/response"), u32(uint32(status)), []byte(a.method), []byte(a.path), decode(s.instance, 16), u64(a.generation), decode(a.id, 16), u64(seq), u64(a.seq), decode(a.nonce, 16), sum[:])))
 	return h
 }
 
 func TestResponseProofAndReplay(t *testing.T) {
 	s := &session{instance: NewID()}
-	r, b, err := request("/v1/status?view=summary", nil)
+	r, b, err := request("/v2/status?view=summary", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestResponseProofAndReplay(t *testing.T) {
 	}
 	res := &http.Response{StatusCode: 200, Header: h}
 	changed := a
-	changed.path = "/v1/status"
+	changed.path = "/v2/status"
 	if s.verifyResponse(changed, res, body) == nil || s.verifyResponse(a, res, nil) == nil || s.verifyResponse(a, &http.Response{StatusCode: 202, Header: h}, body) == nil {
 		t.Fatal("accepted tampering")
 	}

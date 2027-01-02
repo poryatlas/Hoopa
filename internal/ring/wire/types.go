@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	Protocol         = 1
+	Protocol         = 2
 	MaxHeaderBytes   = 8 << 10
 	MaxRequestBytes  = 64 << 10
 	MaxWatchLine     = 64 << 10
@@ -116,14 +116,21 @@ type SourceFilter struct {
 }
 
 type Lease struct {
-	LeaseID        string          `json:"lease_id"`
-	LeaseRevision  uint64          `json:"lease_revision"`
-	GateName       string          `json:"gate_name"`
-	ListenPort     uint16          `json:"listen_port"`
-	Target         string          `json:"target"`
-	SourceFilters  [3]SourceFilter `json:"source_filters"`
-	TTLMS          uint64          `json:"ttl_ms"`
-	NotAfterUnixMS uint64          `json:"not_after_unix_ms"`
+	Kind            string          `json:"kind"`
+	Protocol        string          `json:"protocol"`
+	ServiceID       string          `json:"service_id,omitempty"`
+	ServiceRevision uint64          `json:"service_revision,omitzero"`
+	GrantSeq        uint64          `json:"grant_seq,omitzero"`
+	FQDN            string          `json:"fqdn,omitempty"`
+	TargetProof     string          `json:"target_proof,omitempty"`
+	LeaseID         string          `json:"lease_id"`
+	LeaseRevision   uint64          `json:"lease_revision"`
+	GateName        string          `json:"gate_name"`
+	ListenPort      uint16          `json:"listen_port"`
+	Target          string          `json:"target"`
+	SourceFilters   [3]SourceFilter `json:"source_filters"`
+	TTLMS           uint64          `json:"ttl_ms"`
+	NotAfterUnixMS  uint64          `json:"not_after_unix_ms"`
 }
 
 type Relay struct {
@@ -165,26 +172,54 @@ type Counts struct {
 	RelaySessions uint64 `json:"relay_sessions"`
 }
 
+type InspectRequest struct {
+	Target string `json:"target"`
+}
+
+type InspectResponse struct {
+	TargetProof string `json:"target_proof"`
+}
+
+type CertificateRequest struct {
+	OperationID     string `json:"operation_id,omitempty"`
+	FQDN            string `json:"fqdn,omitempty"`
+	LeaseID         string `json:"lease_id,omitempty"`
+	ServiceRevision uint64 `json:"service_revision,omitzero"`
+	Target          string `json:"target,omitempty"`
+	TargetProof     string `json:"target_proof,omitempty"`
+	NotAfterUnixMS  uint64 `json:"not_after_unix_ms,omitzero"`
+	Action          string `json:"action"`
+}
+
+type CertificateResponse struct {
+	State           string `json:"state"`
+	ExpiresAtUnixMS uint64 `json:"expires_at_unix_ms"`
+	RetryAtUnixMS   uint64 `json:"retry_at_unix_ms"`
+}
+
 type StatusResponse struct {
-	SelfStableID          string          `json:"self_stable_id,omitempty"`
-	NodeKeyHash           string          `json:"node_key_hash,omitempty"`
-	TailnetID             string          `json:"tailnet_id,omitempty"`
-	MagicDNSSuffix        string          `json:"magic_dns_suffix,omitempty"`
-	State                 string          `json:"state"`
-	Desired               Capabilities    `json:"desired"`
-	Effective             Capabilities    `json:"effective"`
-	BackendState          string          `json:"backend_state"`
-	IdentityMatch         *bool           `json:"identity_match"`
-	ObservationGeneration uint64          `json:"observation_generation"`
-	ControlConnected      *bool           `json:"control_connected"`
-	ControlObservation    PrivateEvidence `json:"control_observation"`
-	HomeDERP              *uint16         `json:"home_derp"`
-	KeyExpiryAtUnixMS     *uint64         `json:"key_expiry_at_unix_ms"`
-	LeaseRemainingMS      uint64          `json:"lease_remaining_ms"`
-	LoginRequired         bool            `json:"login_required"`
-	EventSeq              uint64          `json:"event_seq"`
-	Observation           PrivateEvidence `json:"observation"`
-	ActiveCounts          Counts          `json:"active_counts"`
+	DNSName                  string          `json:"dns_name,omitempty"`
+	CertDomains              []string        `json:"cert_domains,omitempty"`
+	IdentityObservedAtUnixMS uint64          `json:"identity_observed_at_unix_ms,omitzero"`
+	SelfStableID             string          `json:"self_stable_id,omitempty"`
+	NodeKeyHash              string          `json:"node_key_hash,omitempty"`
+	TailnetID                string          `json:"tailnet_id,omitempty"`
+	MagicDNSSuffix           string          `json:"magic_dns_suffix,omitempty"`
+	State                    string          `json:"state"`
+	Desired                  Capabilities    `json:"desired"`
+	Effective                Capabilities    `json:"effective"`
+	BackendState             string          `json:"backend_state"`
+	IdentityMatch            *bool           `json:"identity_match"`
+	ObservationGeneration    uint64          `json:"observation_generation"`
+	ControlConnected         *bool           `json:"control_connected"`
+	ControlObservation       PrivateEvidence `json:"control_observation"`
+	HomeDERP                 *uint16         `json:"home_derp"`
+	KeyExpiryAtUnixMS        *uint64         `json:"key_expiry_at_unix_ms"`
+	LeaseRemainingMS         uint64          `json:"lease_remaining_ms"`
+	LoginRequired            bool            `json:"login_required"`
+	EventSeq                 uint64          `json:"event_seq"`
+	Observation              PrivateEvidence `json:"observation"`
+	ActiveCounts             Counts          `json:"active_counts"`
 }
 
 type PeerSnapshot struct {

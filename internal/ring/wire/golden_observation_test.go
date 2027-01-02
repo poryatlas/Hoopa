@@ -124,7 +124,7 @@ func TestGoldenObservation(t *testing.T) {
 		}
 	}
 
-	// 2. Typed GET /v1/status including control_connected true/false/null.
+	// 2. Typed GET /v2/status including control_connected true/false/null.
 	for _, tc := range v.Status {
 		st := checkStrictContract[StatusResponse](t, tc.Body)
 		if !reflect.DeepEqual(st.ControlConnected, tc.ControlConnected) {
@@ -135,7 +135,7 @@ func TestGoldenObservation(t *testing.T) {
 		}
 	}
 
-	// 3. POST /v1/ping carrying collection-time observation_generation.
+	// 3. POST /v2/ping carrying collection-time observation_generation.
 	for _, tc := range v.Ping {
 		req := checkStrictContract[PingRequest](t, tc.Request)
 		if !validProbe(req.Trigger, req.DiagnosticRunID) {
@@ -166,7 +166,7 @@ func TestGoldenObservation(t *testing.T) {
 		}
 	}
 
-	// 4. POST /v1/netcheck cached and standalone with distinct send vs round-trip NAT fields.
+	// 4. POST /v2/netcheck cached and standalone with distinct send vs round-trip NAT fields.
 	for _, tc := range v.Netcheck {
 		req := checkStrictContract[NetcheckRequest](t, tc.Request)
 		if req.Source == "standalone" && !validProbe(req.Trigger, "") {
@@ -183,7 +183,7 @@ func TestGoldenObservation(t *testing.T) {
 		}
 	}
 
-	// 5. POST /v1/probe/tcp covering all 6 outcomes.
+	// 5. POST /v2/probe/tcp covering all 6 outcomes.
 	seenOutcomes := make(map[string]bool)
 	for _, tc := range v.ProbeTCP {
 		req := checkStrictContract[ProbeTCPRequest](t, tc.Request)
@@ -227,7 +227,7 @@ func TestGoldenObservation(t *testing.T) {
 		}
 	}
 
-	// 7. Private /v1/watch valid multi-frame & event sequences.
+	// 7. Private /v2/watch valid multi-frame & event sequences.
 	seenKinds := make(map[string]bool)
 	seenGateStates := make(map[string]bool)
 	seenDirActions := make(map[string]bool)
@@ -288,7 +288,7 @@ func TestGoldenObservation(t *testing.T) {
 		t.Fatal("watch_valid missing peer_directory_update upsert/remove")
 	}
 
-	// 8. Private /v1/watch negative fixtures + >64 KiB oversized line rejection.
+	// 8. Private /v2/watch negative fixtures + >64 KiB oversized line rejection.
 	for _, bad := range v.WatchInvalid {
 		if _, err := decodeFrame([]byte(bad.Frame)); err == nil {
 			t.Fatalf("watch_invalid %s was accepted", bad.Name)
@@ -299,7 +299,7 @@ func TestGoldenObservation(t *testing.T) {
 		t.Fatal("accepted > 64 KiB watch frame")
 	}
 
-	// 9. Private /v1/watch sequence-level negative fixtures (chunk_index order, watermark mismatch).
+	// 9. Private /v2/watch sequence-level negative fixtures (chunk_index order, watermark mismatch).
 	for _, badSeq := range v.WatchSequenceInvalid {
 		ws := WatchStream{instance: v.InstanceID}
 		rejected := false
@@ -369,7 +369,7 @@ func TestPingTimeoutAndBudgetRetryAfter(t *testing.T) {
 		h := req.Header
 		a := attempt{req.Method, req.RequestURI, h.Get("Ring-Request-ID"), h.Get("Ring-Nonce"), 7, 1}
 		raw, _ := json.Marshal(Envelope{
-			Protocol: 1, RequestID: a.id, InstanceID: c.auth.instance, AuthGeneration: 7,
+			Protocol: Protocol, RequestID: a.id, InstanceID: c.auth.instance, AuthGeneration: 7,
 			OK: false, Error: &IPCError{Code: "budget_exhausted", Message: "budget_exhausted"},
 		})
 		headers := responseHeaders(&c.auth, a, 429, 1, raw)

@@ -122,6 +122,10 @@ func guardedStore(dir string) (*RelayClearingStore, error) {
 	var entries map[ipn.ProfileID]ipn.LoginProfile
 	for key, data := range dirStore.All() {
 		switch {
+		// Untagged developer builds may link Serve. Never let persisted
+		// Serve listeners or its automatic ACME loop bypass Ring grants.
+		case strings.HasPrefix(string(key), string(ipn.ServeConfigKey(""))) && len(data) > 0:
+			return nil, invalidConfig
 		case key == ipn.KnownProfilesStateKey:
 			if !ipc.ValidObject(data) || json.Unmarshal(data, &entries) != nil {
 				return nil, invalidConfig
@@ -156,6 +160,9 @@ func guardedStore(dir string) (*RelayClearingStore, error) {
 type RelayClearingStore struct{ ipn.StateStore }
 
 func (s *RelayClearingStore) WriteState(k ipn.StateKey, data []byte) error {
+	if strings.HasPrefix(string(k), string(ipn.ServeConfigKey(""))) && len(data) > 0 {
+		return invalidConfig
+	}
 	if data != nil && profile(k) {
 		if _, err := prefs(data); err != nil {
 			return err

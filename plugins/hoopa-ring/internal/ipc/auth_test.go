@@ -53,22 +53,22 @@ func marshal(v any) []byte {
 	return data
 }
 
-// Same synthetic Protocol 1 inputs as the independent daemon known answers.
+// Same synthetic Protocol 2 inputs as the independent daemon known answers.
 func TestDirectionalKeys(t *testing.T) {
 	s, _ := fixture(t)
 	b := s.boot
-	transcript := tuple(uint32(1), "v0.6", Upstream, b.Instance[:], uint32(300), uint32(400), bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32), tuple("ipn_watch", "peer_tcp"))
+	transcript := tuple(uint32(Protocol), "v0.6", Upstream, b.Instance[:], uint32(300), uint32(400), bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32), tuple("ipn_watch", "peer_tcp"))
 	if err := s.keys.derive(b.Key[:], transcript, b.Instance[:]); err != nil {
 		t.Fatal(err)
 	}
 	for want, got := range map[string][]byte{
-		"95adddb01e375cabcf80b4ff8505876025167b08153d27a2c7a4d83548161da1": s.keys.request,
-		"18bd452135a8582c49a7e02581c55f1f7f893a73a520ef7198416ca0e933094d": s.keys.response,
-		"e6de06b8cfcff142a2881bf94ea28d01810ba79c881721e8bf4194bb4fe6392d": s.keys.open,
-		"c38e818475e2594c7e61cf59e9bbc72e1911862014f0270392ccf419b457fac6": s.keys.accept,
-		"b34c729ac43c696d2ca4a7e3a98c9acecd1ecd5f0ff7f4e35acbe8783aae8694": mac(b.Key[:], "hoopa-ring/1/hello", "challenge", "plugin", transcript),
-		"42cb19440d394a7388fa492e0268c4ccf89c22fa70a1effc534ede6675c60921": mac(b.Key[:], "hoopa-ring/1/hello", "finish", "daemon", transcript),
-		"ee616432dc250368770fdc531f603de8068c0243df606d9565ba1922a55d038d": mac(s.keys.response, "hoopa-ring/1/hello", "ack", "plugin", transcript),
+		"68277c036c0f7eb7d06abbb9a35fea35766a8710b0ad14263c740151df5ccad9": s.keys.request,
+		"5e9fa1c9d29e4de6e9571df046d5d2456c8210595e467844b623b78805db1562": s.keys.response,
+		"7181ac8b090a1b6f43f4ea81dc79469da1ad28d768b06c56858b50eee830ddf2": s.keys.open,
+		"ff342979254b4a4c737f3dbb0b53f41b386ce443c1e48e3c8c8072cfc53b9c22": s.keys.accept,
+		"5cbcbd4e1cd7a9cb0510cecaadda43dab9c1bcff7babc4ffb1121df994be582a": mac(b.Key[:], "hoopa-ring/2/hello", "challenge", "plugin", transcript),
+		"da8c76eee12cde65f452f2927d623cb6915cc0be71aae22b0e200f14acd7fd78": mac(b.Key[:], "hoopa-ring/2/hello", "finish", "daemon", transcript),
+		"11c3c3772d2d93fe0d490d00d0baba941262f078f925bfc80c817017089c8398": mac(s.keys.response, "hoopa-ring/2/hello", "ack", "plugin", transcript),
 	} {
 		if hex.EncodeToString(got) != want {
 			t.Error("protocol vector mismatch")
@@ -84,13 +84,13 @@ func TestHelloBindingAndExpiration(t *testing.T) {
 		{0, time.Second, 1, true}, {0, 3 * time.Second, 1, false}, {4 * time.Second, time.Second, 1, false}, {0, time.Second, 2, false},
 	} {
 		s, now := fixture(t)
-		h := hello{Phase: "challenge", Version: s.version, Protocol: 1, Instance: s.instance, Nonce: encode(random(32))}
+		h := hello{Phase: "challenge", Version: s.version, Protocol: Protocol, Instance: s.instance, Nonce: encode(random(32))}
 		if _, code := s.hello(1, marshal(h), sample{now.Add(tc.delay), tc.delay}); code != "" {
 			t.Fatal(code)
 		}
 		h.Phase = "finish"
 		h.Nonce = ""
-		h.Proof = encode(mac(s.boot.Key[:], "hoopa-ring/1/hello", "finish", "daemon", s.transcript))
+		h.Proof = encode(mac(s.boot.Key[:], "hoopa-ring/2/hello", "finish", "daemon", s.transcript))
 		_, code := s.hello(tc.conn, marshal(h), sample{now.Add(tc.delay + tc.finish), tc.delay + tc.finish})
 		if (code == "") != tc.ok {
 			t.Fatal("unexpected hello result", tc, code)
@@ -111,7 +111,7 @@ func signed(b *bootstrap, k keys, a attempt, body []byte) *http.Request {
 	h.Set("Ring-Issued-At", decimal(a.issued))
 	h.Set("Ring-First-Issued-At", decimal(a.first))
 	sum := sha256.Sum256(body)
-	h.Set("Ring-MAC", encode(mac(k.request, "hoopa-ring/1/control/request", a.method, a.path, b.Instance[:], a.gen, binaryField(a.id, 16), a.seq, binaryField(a.hash, 32), binaryField(a.nonce, 16), a.issued, a.first, sum[:])))
+	h.Set("Ring-MAC", encode(mac(k.request, "hoopa-ring/2/control/request", a.method, a.path, b.Instance[:], a.gen, binaryField(a.id, 16), a.seq, binaryField(a.hash, 32), binaryField(a.nonce, 16), a.issued, a.first, sum[:])))
 	r, _ := http.NewRequest(a.method, "http://hoopa-ring"+a.path, nil)
 	r.RequestURI = a.path
 	r.Header = h
@@ -120,7 +120,7 @@ func signed(b *bootstrap, k keys, a attempt, body []byte) *http.Request {
 func TestReplayAndRetry(t *testing.T) {
 	s, now := fixture(t)
 	ms := uint64(now.UnixMilli())
-	a := attempt{"POST", "/v1/renew", NewID(), NewID(), "", 0, 1, ms, ms}
+	a := attempt{"POST", "/v2/renew", NewID(), NewID(), "", 0, 1, ms, ms}
 	body := []byte("{}")
 	r := signed(s.boot, s.keys, a, body)
 	if _, _, code := s.verify(r, []byte("{ }"), now); code != "authentication_failed" {

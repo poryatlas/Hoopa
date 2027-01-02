@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/certificate"
 	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/ipc"
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
@@ -179,11 +180,24 @@ func sameCandidate(a, b ipc.Identity) bool {
 func runningIdentity(st *ipnstate.Status) ipc.Identity {
 	id := ipc.Identity{
 		State: "needs_confirmation", TailnetID: string(st.CurrentTailnet.StableID),
-		MagicDNSSuffix: suffix(st.CurrentTailnet.MagicDNSSuffix),
+		MagicDNSSuffix:           ipc.NormalizeDNSName(st.CurrentTailnet.MagicDNSSuffix),
+		IdentityObservedAtUnixMS: uint64(time.Now().UnixMilli()),
 	}
 	if st.Self != nil && st.Self.ID != "" && !st.Self.PublicKey.IsZero() {
 		hash := sha256.Sum256([]byte(st.Self.PublicKey.String()))
 		id.SelfStableID, id.NodeKeyHash = string(st.Self.ID), hex.EncodeToString(hash[:])
+		id.DNSName = ipc.NormalizeDNSName(st.Self.DNSName)
+		// Expose at most the one eligible self name. A wildcard, another
+		// application domain, or a supplemental SAN cannot grant eligibility.
+		if st.CurrentTailnet.MagicDNSEnabled && strings.Count(id.DNSName, ".") == 3 && strings.Count(id.MagicDNSSuffix, ".") == 2 && strings.HasSuffix(id.MagicDNSSuffix, ".ts.net") &&
+			strings.HasSuffix(id.DNSName, "."+id.MagicDNSSuffix) {
+			for _, raw := range st.CertDomains {
+				if ipc.NormalizeDNSName(raw) == id.DNSName {
+					id.CertDomains = []string{id.DNSName}
+					break
+				}
+			}
+		}
 	}
 	if st.Self != nil && st.Self.KeyExpiry != nil && !st.Self.KeyExpiry.IsZero() {
 		ms := uint64(st.Self.KeyExpiry.UnixMilli())
@@ -195,6 +209,10 @@ func runningIdentity(st *ipnstate.Status) ipc.Identity {
 func (s *Server) setRunning(id ipc.Identity) {
 	if s.suffix == "" {
 		s.suffix = id.MagicDNSSuffix
+	}
+	if s.LabMode {
+		// An isolated test control server must never reach public ACME.
+		id.CertDomains = nil
 	}
 	id.State, id.Match = "running", true
 	s.snapshot.Store(&id)
@@ -348,6 +366,9 @@ func (s *Server) Logout(ctx context.Context, v ipc.Logout) (string, string) {
 	}
 	s.snapshot.Store(&ipc.Identity{State: "auth_logout"})
 	s.cancel()
+	if s.server.Dir != "" && certificate.Quarantine(s.server.Dir) != nil {
+		return "unknown", ""
+	}
 	if s.client.Logout(ctx) != nil {
 		return "unknown", ""
 	}

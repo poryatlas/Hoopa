@@ -1,4 +1,4 @@
-// Package observe projects an already-running Ring node into private Protocol 1
+// Package observe projects an already-running Ring node into private Protocol 2
 // evidence. Its observation epoch is independent of policy authorization.
 package observe
 

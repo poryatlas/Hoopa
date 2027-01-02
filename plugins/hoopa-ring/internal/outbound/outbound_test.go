@@ -662,7 +662,7 @@ func TestTunnelUpgrade(t *testing.T) {
 	}()
 	r.Close()
 	parent.Close()
-	for _, field := range []any{uint32(1), instance, secret, pid, uid, token} {
+	for _, field := range []any{uint32(ipc.Protocol), instance, secret, pid, uid, token} {
 		if err := binary.Write(w, binary.BigEndian, field); err != nil {
 			t.Fatal(err)
 		}
@@ -712,8 +712,8 @@ func TestTunnelUpgrade(t *testing.T) {
 	}
 	control := socket("c")
 	daemon := bytes.Repeat([]byte{3}, 32)
-	hello := map[string]any{"phase": "challenge", "protocol": 1, "hoopa_version": "fixture", "instance_id": encode(instance), "daemon_nonce": encode(daemon)}
-	res := request(control, "/v1/hello", nil, marshal(hello), 200)
+	hello := map[string]any{"phase": "challenge", "protocol": ipc.Protocol, "hoopa_version": "fixture", "instance_id": encode(instance), "daemon_nonce": encode(daemon)}
+	res := request(control, "/v2/hello", nil, marshal(hello), 200)
 	var challenge struct {
 		Nonce string `json:"plugin_nonce"`
 	}
@@ -725,14 +725,14 @@ func TestTunnelUpgrade(t *testing.T) {
 	for _, cap := range ipc.CapabilitiesList {
 		caps = append(caps, tuple(cap)...)
 	}
-	transcript := tuple(uint32(1), "fixture", ipc.Upstream, instance, pid, uint32(cmd.Process.Pid), daemon, decode(challenge.Nonce), caps)
+	transcript := tuple(uint32(ipc.Protocol), "fixture", ipc.Upstream, instance, pid, uint32(cmd.Process.Pid), daemon, decode(challenge.Nonce), caps)
 	delete(hello, "daemon_nonce")
 	hello["phase"] = "finish"
-	hello["nonce_proof"] = proof(secret, "hoopa-ring/1/hello", "finish", "daemon", transcript)
-	request(control, "/v1/hello", nil, marshal(hello), 200).Body.Close()
+	hello["nonce_proof"] = proof(secret, "hoopa-ring/2/hello", "finish", "daemon", transcript)
+	request(control, "/v2/hello", nil, marshal(hello), 200).Body.Close()
 	salt := sha256.Sum256(transcript)
 	derive := func(use, dir string) []byte {
-		k, err := hkdf.Key(sha256.New, secret, salt[:], string(tuple("hoopa-ring/1/session", use, dir, instance)), 32)
+		k, err := hkdf.Key(sha256.New, secret, salt[:], string(tuple("hoopa-ring/2/session", use, dir, instance)), 32)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -751,7 +751,7 @@ func TestTunnelUpgrade(t *testing.T) {
 		for k, v := range map[string]string{"Instance-ID": encode(instance), "Seq": fmt.Sprint(seq), "Auth-Generation": "1", "Policy-Hash": hash, "Request-ID": id, "Nonce": nonce, "Issued-At": fmt.Sprint(now), "First-Issued-At": fmt.Sprint(now)} {
 			h.Set("Ring-"+k, v)
 		}
-		h.Set("Ring-MAC", proof(controlKey, "hoopa-ring/1/control/request", "POST", path, instance, uint64(1), decode(id), seq, decode(hash), decode(nonce), now, now, sum[:]))
+		h.Set("Ring-MAC", proof(controlKey, "hoopa-ring/2/control/request", "POST", path, instance, uint64(1), decode(id), seq, decode(hash), decode(nonce), now, now, sum[:]))
 		request(control, path, h, b, status).Body.Close()
 	}
 	p := policy()
@@ -759,22 +759,22 @@ func TestTunnelUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	post("/v1/policy/revoke", hash, ipc.Revoke{Generation: 1, Hash: hash, Peers: []string{}, Leases: []string{}}, 200)
-	post("/v1/up", "", ipc.Up{Deadline: p.Deadline}, 202)
-	post("/v1/policy/prepare", hash, ipc.Prepare{Generation: 1, Hash: hash, Policy: p}, 200)
-	post("/v1/policy/commit", hash, ipc.Commit{Generation: 1, Hash: hash, Permit: ipc.Permit{ID: ipc.NewID(), Instance: encode(instance), Generation: 1, Hash: hash, TTL: 3000, End: deadline(3 * time.Second).End}}, 200)
+	post("/v2/policy/revoke", hash, ipc.Revoke{Generation: 1, Hash: hash, Peers: []string{}, Leases: []string{}}, 200)
+	post("/v2/up", "", ipc.Up{Deadline: p.Deadline}, 202)
+	post("/v2/policy/prepare", hash, ipc.Prepare{Generation: 1, Hash: hash, Policy: p}, 200)
+	post("/v2/policy/commit", hash, ipc.Commit{Generation: 1, Hash: hash, Permit: ipc.Permit{ID: ipc.NewID(), Instance: encode(instance), Generation: 1, Hash: hash, TTL: 3000, End: deadline(3 * time.Second).End}}, 200)
 	openKey := derive("tunnel", "daemon-to-plugin")
 	sign := func(o ipc.Open, seq uint64, nonce string) (http.Header, []byte) {
 		body := marshal(o)
 		sum := sha256.Sum256(body)
-		h := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"hoopa-ring-tunnel/1"}}
+		h := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"hoopa-ring-tunnel/2"}}
 		for k, v := range map[string]string{"Instance-ID": encode(instance), "Auth-Generation": "1", "Stream-ID": o.StreamID, "Tunnel-Seq": fmt.Sprint(seq), "Nonce": nonce} {
 			h.Set("Ring-"+k, v)
 		}
-		h.Set("Ring-MAC", proof(openKey, "hoopa-ring/1/tunnel/open", "POST", "/v1/tunnel", instance, uint64(1), decode(o.StreamID), seq, decode(nonce), sum[:]))
+		h.Set("Ring-MAC", proof(openKey, "hoopa-ring/2/tunnel/open", "POST", "/v2/tunnel", instance, uint64(1), decode(o.StreamID), seq, decode(nonce), sum[:]))
 		return h, body
 	}
-	const path = "/v1/tunnel"
+	const path = "/v2/tunnel"
 	tagged := open("db")
 	tagged.Diagnostic = runID
 	h, b := sign(tagged, 1, ipc.NewID())
@@ -793,8 +793,8 @@ func TestTunnelUpgrade(t *testing.T) {
 	request(socket("d"), path, bad, b, 401).Body.Close()
 	data := socket("d")
 	res = request(data, path, h, b, 101)
-	want := proof(derive("tunnel", "plugin-to-daemon"), "hoopa-ring/1/tunnel/accept", uint32(101), instance, uint64(1), decode(o.StreamID), uint64(2), decode(nonce), "100.64.0.7:443")
-	for name, value := range map[string]string{"Connection": "Upgrade", "Upgrade": "hoopa-ring-tunnel/1", "Ring-Stream-ID": o.StreamID, "Ring-Auth-Generation": "1", "Ring-Tunnel-Seq": "2", "Ring-Target-Addr": "100.64.0.7:443", "Ring-Server-MAC": want} {
+	want := proof(derive("tunnel", "plugin-to-daemon"), "hoopa-ring/2/tunnel/accept", uint32(101), instance, uint64(1), decode(o.StreamID), uint64(2), decode(nonce), "100.64.0.7:443")
+	for name, value := range map[string]string{"Connection": "Upgrade", "Upgrade": "hoopa-ring-tunnel/2", "Ring-Stream-ID": o.StreamID, "Ring-Auth-Generation": "1", "Ring-Tunnel-Seq": "2", "Ring-Target-Addr": "100.64.0.7:443", "Ring-Server-MAC": want} {
 		if res.Header.Get(name) != value {
 			t.Fatal(name, res.Header.Get(name))
 		}

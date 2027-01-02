@@ -33,9 +33,20 @@ func decode(s string, size int) []byte {
 
 func randomBytes(n int) []byte { b := make([]byte, n); rand.Read(b); return b }
 func NewID() string            { return encode(randomBytes(16)) }
-func u32(v uint32) []byte      { return binary.BigEndian.AppendUint32(nil, v) }
-func u64(v uint64) []byte      { return binary.BigEndian.AppendUint64(nil, v) }
-func decimal(v uint64) string  { return strconv.FormatUint(v, 10) }
+
+// NewChallenge binds the heartbeat sequence to a fresh 128-bit nonce.
+func NewChallenge(seq uint64) string {
+	return encode(append(u64(seq), randomBytes(16)...))
+}
+
+func validChallenge(seq uint64, challenge string) bool {
+	raw := decode(challenge, 24)
+	return seq != 0 && raw != nil && binary.BigEndian.Uint64(raw) == seq
+}
+
+func u32(v uint32) []byte     { return binary.BigEndian.AppendUint32(nil, v) }
+func u64(v uint64) []byte     { return binary.BigEndian.AppendUint64(nil, v) }
+func decimal(v uint64) string { return strconv.FormatUint(v, 10) }
 
 func tuple(fields ...[]byte) []byte {
 	var out []byte
@@ -64,7 +75,7 @@ func helloTranscript(req HelloChallengeRequest, res HelloChallengeResponse, pare
 			return nil, ErrAuthentication
 		}
 		switch c {
-		case "peer_tcp", "netstack_only", "tcp_gate", "peer_relay", "ipn_watch", "disco_ping", "netcheck":
+		case "bounded_heartbeat", "https_gate", "services", "peer_tcp", "netstack_only", "tcp_gate", "peer_relay", "ipn_watch", "disco_ping", "netcheck":
 		default:
 			return nil, ErrAuthentication
 		}
@@ -79,7 +90,7 @@ func helloTranscript(req HelloChallengeRequest, res HelloChallengeResponse, pare
 }
 
 func helloProof(key [32]byte, phase, role string, transcript []byte) []byte {
-	return mac(key, []byte("hoopa-ring/1/hello"), []byte(phase), []byte(role), transcript)
+	return mac(key, []byte("hoopa-ring/2/hello"), []byte(phase), []byte(role), transcript)
 }
 
 type sessionKeys struct {
@@ -98,7 +109,7 @@ func deriveKeys(secret [32]byte, transcript, instance []byte) (sessionKeys, erro
 		{"tunnel", "daemon-to-plugin", &keys.tunnelOpen},
 		{"tunnel", "plugin-to-daemon", &keys.tunnelAccept},
 	} {
-		info := tuple([]byte("hoopa-ring/1/session"), []byte(label.use), []byte(label.direction), instance)
+		info := tuple([]byte("hoopa-ring/2/session"), []byte(label.use), []byte(label.direction), instance)
 		b, err := hkdf.Key(sha256.New, secret[:], salt[:], string(info), 32)
 		if err != nil {
 			return sessionKeys{}, err
@@ -152,7 +163,7 @@ func (s *session) signAttempt(r *http.Request, body []byte, generation uint64, p
 	h.Set("Ring-Issued-At", decimal(now))
 	h.Set("Ring-First-Issued-At", decimal(first))
 	digest := sha256.Sum256(body)
-	proof := mac(s.keys.controlRequest, []byte("hoopa-ring/1/control/request"), []byte(a.method), []byte(a.path), decode(s.instance, 16), u64(generation), decode(a.id, 16), u64(a.seq), hash, decode(a.nonce, 16), u64(now), u64(first), digest[:])
+	proof := mac(s.keys.controlRequest, []byte("hoopa-ring/2/control/request"), []byte(a.method), []byte(a.path), decode(s.instance, 16), u64(generation), decode(a.id, 16), u64(a.seq), hash, decode(a.nonce, 16), u64(now), u64(first), digest[:])
 	h.Set("Ring-MAC", encode(proof))
 	return a, nil
 }
@@ -179,7 +190,7 @@ func (s *session) verifyResponse(a attempt, res *http.Response, body []byte) err
 		return ErrAuthentication
 	}
 	digest := sha256.Sum256(body)
-	proof := mac(s.keys.controlResponse, []byte("hoopa-ring/1/control/response"), u32(uint32(res.StatusCode)), []byte(a.method), []byte(a.path), decode(s.instance, 16), u64(a.generation), decode(a.id, 16), u64(seq), u64(a.seq), decode(a.nonce, 16), digest[:])
+	proof := mac(s.keys.controlResponse, []byte("hoopa-ring/2/control/response"), u32(uint32(res.StatusCode)), []byte(a.method), []byte(a.path), decode(s.instance, 16), u64(a.generation), decode(a.id, 16), u64(seq), u64(a.seq), decode(a.nonce, 16), digest[:])
 	if !hmac.Equal(decode(single(h, "Ring-Server-MAC"), 32), proof) {
 		return ErrAuthentication
 	}
@@ -192,7 +203,7 @@ func (s *session) verifyResponse(a attempt, res *http.Response, body []byte) err
 	return nil
 }
 
-const tunnelUpgrade = "hoopa-ring-tunnel/1"
+const tunnelUpgrade = "hoopa-ring-tunnel/2"
 
 func (s *session) signTunnel(r *http.Request, body []byte, open TunnelOpenRequest) (attempt, error) {
 	s.mu.Lock()
@@ -211,7 +222,7 @@ func (s *session) signTunnel(r *http.Request, body []byte, open TunnelOpenReques
 	h.Set("Ring-Tunnel-Seq", decimal(a.seq))
 	h.Set("Ring-Nonce", a.nonce)
 	digest := sha256.Sum256(body)
-	proof := mac(s.keys.tunnelOpen, []byte("hoopa-ring/1/tunnel/open"), []byte(a.method), []byte(a.path), decode(s.instance, 16), u64(a.generation), decode(a.id, 16), u64(a.seq), decode(a.nonce, 16), digest[:])
+	proof := mac(s.keys.tunnelOpen, []byte("hoopa-ring/2/tunnel/open"), []byte(a.method), []byte(a.path), decode(s.instance, 16), u64(a.generation), decode(a.id, 16), u64(a.seq), decode(a.nonce, 16), digest[:])
 	h.Set("Ring-MAC", encode(proof))
 	return a, nil
 }
@@ -229,7 +240,7 @@ func (s *session) verifyTunnel(a attempt, res *http.Response, dst Destination) e
 	if ip, err := netip.ParseAddr(dst.Host); err == nil && ip.Unmap() != addr.Addr() {
 		return ErrAuthentication
 	}
-	proof := mac(s.keys.tunnelAccept, []byte("hoopa-ring/1/tunnel/accept"), u32(101), decode(s.instance, 16), u64(a.generation), decode(a.id, 16), u64(a.seq), decode(a.nonce, 16), []byte(target))
+	proof := mac(s.keys.tunnelAccept, []byte("hoopa-ring/2/tunnel/accept"), u32(101), decode(s.instance, 16), u64(a.generation), decode(a.id, 16), u64(a.seq), decode(a.nonce, 16), []byte(target))
 	if !hmac.Equal(decode(single(h, "Ring-Server-MAC"), 32), proof) {
 		return ErrAuthentication
 	}

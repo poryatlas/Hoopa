@@ -62,7 +62,7 @@ func TestGoldenPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			o := cfg.Outbound
-			_, body, err := request("/v1/policy/prepare", Outbound{Enabled: o.Enabled, PolicyMode: o.PolicyMode, AllowedPeers: o.AllowedPeers, Aliases: o.Aliases})
+			_, body, err := request("/v2/policy/prepare", Outbound{Enabled: o.Enabled, PolicyMode: o.PolicyMode, AllowedPeers: o.AllowedPeers, Aliases: o.Aliases})
 			if err != nil || o.AllowedPeers == nil || string(body) != tc.Body {
 				t.Fatal("outbound projection", string(body), err)
 			}
@@ -147,7 +147,7 @@ func checkTransactions(t *testing.T, v policyVectors) {
 		if strict([]byte(body), c) != nil || strict([]byte(v.Acks[i]), ack) != nil {
 			t.Fatal("commit schema")
 		}
-		_, raw, err := request("/v1/policy/commit", c)
+		_, raw, err := request("/v2/policy/commit", c)
 		p := c.CommitPermit
 		if err != nil || string(raw) != body || c.AuthGeneration != uint64(i+1) || p.AuthGeneration != c.AuthGeneration || p.PolicyHash != v.Hash || c.PolicyHash != v.Hash || p.InstanceID != golden[helloVectors](t, "hello").Challenge.InstanceID || decode(p.ID, 16) == nil {
 			t.Fatal("permit binding", err)
@@ -245,7 +245,7 @@ func TestGoldenTunnel(t *testing.T) {
 	k := goldenKeys(t)
 	for i, x := range v.Exchanges {
 		var o TunnelOpenRequest
-		if strict([]byte(x.Body), &o) != nil || x.Path != "/v1/tunnel" || x.Method != "POST" || x.Status != 101 || (i == 1) != diagnosticID.MatchString(o.DiagnosticRunID) {
+		if strict([]byte(x.Body), &o) != nil || x.Path != "/v2/tunnel" || x.Method != "POST" || x.Status != 101 || (i == 1) != diagnosticID.MatchString(o.DiagnosticRunID) {
 			t.Fatal("OPEN schema")
 		}
 		r, body, err := request(x.Path, o)
@@ -267,9 +267,9 @@ func TestGoldenTunnel(t *testing.T) {
 			}
 		}
 		digest := sha256.Sum256(body)
-		req := tuple([]byte("hoopa-ring/1/tunnel/open"), []byte(x.Method), []byte(x.Path), decode(inst, 16), u64(o.Generation), id, u64(seq), nonce, digest[:])
+		req := tuple([]byte("hoopa-ring/2/tunnel/open"), []byte(x.Method), []byte(x.Path), decode(inst, 16), u64(o.Generation), id, u64(seq), nonce, digest[:])
 		accept := func(target string) []byte {
-			return tuple([]byte("hoopa-ring/1/tunnel/accept"), u32(101), decode(inst, 16), u64(o.Generation), id, u64(seq), nonce, []byte(target))
+			return tuple([]byte("hoopa-ring/2/tunnel/accept"), u32(101), decode(inst, 16), u64(o.Generation), id, u64(seq), nonce, []byte(target))
 		}
 		checkHex(t, "tunnel open", req, x.RequestHex)
 		checkHex(t, "tunnel accept", accept(rh.Get("Ring-Target-Addr")), x.ResponseHex)
@@ -393,7 +393,7 @@ func checkDialReplies(t *testing.T, v tunnelVectors, o TunnelOpenRequest, k sess
 					return
 				}
 				rh := goldenHeaders(x.ResponseHeaders)
-				proof := mac(k.tunnelAccept, []byte("hoopa-ring/1/tunnel/accept"), u32(101), decode(c.auth.instance, 16), u64(o.Generation), decode(o.StreamID, 16), u64(seq), decode(r.Header.Get("Ring-Nonce"), 16), []byte(rh.Get("Ring-Target-Addr")))
+				proof := mac(k.tunnelAccept, []byte("hoopa-ring/2/tunnel/accept"), u32(101), decode(c.auth.instance, 16), u64(o.Generation), decode(o.StreamID, 16), u64(seq), decode(r.Header.Get("Ring-Nonce"), 16), []byte(rh.Get("Ring-Target-Addr")))
 				rh.Set("Ring-Server-MAC", encode(proof))
 				reply(conn, 101, rh, nil)
 				if _, err := br.ReadByte(); err != io.EOF {

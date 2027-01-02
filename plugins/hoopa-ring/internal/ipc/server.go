@@ -34,9 +34,9 @@ func requestTimeout(method, path string) time.Duration {
 		return ordinaryTimeout
 	}
 	switch path {
-	case "/v1/probe/tcp":
+	case "/v2/probe/tcp":
 		return probeTCPTimeout
-	case "/v1/ping", "/v1/netcheck":
+	case "/v2/ping", "/v2/netcheck":
 		return diagnosticTimeout
 	default:
 		return ordinaryTimeout
@@ -182,7 +182,7 @@ func readRequest(br *bufio.Reader) (*http.Request, []byte, error) {
 		return nil, nil, badJSON
 	}
 	limit := int64(64 << 10)
-	if r.RequestURI == "/v1/policy/prepare" {
+	if r.RequestURI == "/v2/policy/prepare" {
 		limit = prepareLimit
 	}
 	if r.ContentLength > limit {
@@ -234,7 +234,7 @@ func (s *Server) connection(c net.Conn, id uint64, data bool, timer *time.Timer)
 			return
 		}
 		if !s.confirmed {
-			if r.RequestURI != "/v1/hello" || r.Method != "POST" {
+			if r.RequestURI != "/v2/hello" || r.Method != "POST" {
 				s.mu.Unlock()
 				return
 			}
@@ -295,7 +295,7 @@ func (s *Server) connection(c net.Conn, id uint64, data bool, timer *time.Timer)
 				}
 			}
 			if h == nil || !writeHTTP(c, status, h, body, response.stream != nil) {
-				if response.exit || r.URL.Path == "/v1/policy/commit" {
+				if response.exit || r.URL.Path == "/v2/policy/commit" {
 					s.stop()
 				}
 				return
@@ -399,15 +399,15 @@ func route(r *http.Request) (url.Values, bool) {
 		value := vals[0]
 		n, ok := number(value)
 		switch r.URL.Path {
-		case "/v1/status":
+		case "/v2/status":
 			if key != "view" || value != "summary" {
 				return nil, false
 			}
-		case "/v1/watch":
+		case "/v2/watch":
 			if !(key == "after_seq" && ok || key == "watch_instance_id" && binaryField(value, 16) != nil) {
 				return nil, false
 			}
-		case "/v1/inbound/list", "/v1/relay/sessions":
+		case "/v2/inbound/list", "/v2/relay/sessions":
 			if !(key == "cursor" && value != "" || key == "limit" && ok && n >= 1 && n <= 1000) {
 				return nil, false
 			}
@@ -442,20 +442,22 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 	if code == "" && (!ok || r.Method == "POST" && !ValidObject(raw)) {
 		code = "invalid_request"
 	}
-	if code == "" && a.gen != s.gen && r.URL.Path != "/v1/policy/revoke" && r.URL.Path != "/v1/up" {
+	if code == "" && a.gen != s.gen && r.URL.Path != "/v2/policy/revoke" && r.URL.Path != "/v2/up" {
 		code = "generation_mismatch"
 	}
 	if code == "" {
 		code = "invalid_request"
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/status":
+		case "POST /v2/inbound/inspect", "POST /v2/inbound/certificate":
+			result, code = s.inboundControl(ctx, a.gen, r.URL.Path, q, raw, now)
+		case "GET /v2/status":
 			result, code = s.status(now), ""
-		case "POST /v1/renew":
+		case "POST /v2/renew":
 			var v Renew
 			if decode(raw, &v) {
 				result, code = s.renew(a, v, now)
 			}
-		case "POST /v1/policy/revoke":
+		case "POST /v2/policy/revoke":
 			var v Revoke
 			if decode(raw, &v) {
 				result, code = s.revokeLocked(a, v, true)
@@ -463,17 +465,17 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 					out.exit = true
 				}
 			}
-		case "POST /v1/policy/prepare":
+		case "POST /v2/policy/prepare":
 			var v Prepare
 			if decode(raw, &v) {
 				result, code = s.prepare(ctx, a, v, now)
 			}
-		case "POST /v1/policy/commit":
+		case "POST /v2/policy/commit":
 			var v Commit
 			if decode(raw, &v) {
 				result, code = s.commit(ctx, a, v, now)
 			}
-		case "POST /v1/up":
+		case "POST /v2/up":
 			var v Up
 			if !decode(raw, &v) || s.started || s.starting || s.logout || a.gen < s.gen {
 				break
@@ -486,7 +488,7 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 			s.starting = true
 			s.nodePort = v.Port
 			s.cancel = cancel
-			s.gen = a.gen
+			s.advanceGeneration(a.gen)
 			s.transition = end.earlier(after(now, 5*time.Minute))
 			s.mu.Unlock()
 			result, code = s.backend.Up(ctx, v)
@@ -505,7 +507,7 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 				s.mu.Lock()
 			}
 			out.status = 202
-		case "POST /v1/login":
+		case "POST /v2/login":
 			var v Login
 			if !decode(raw, &v) || !s.started || s.loggingIn || s.logout || s.effective != (Capabilities{}) {
 				break
@@ -544,7 +546,7 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 			if code != "" {
 				out.exit = true
 			}
-		case "POST /v1/logout":
+		case "POST /v2/logout":
 			var v Logout
 			if !decode(raw, &v) || !s.started || s.logout || s.effective != (Capabilities{}) || s.phase != "REVOKED" && s.phase != "TERMINAL" {
 				break
@@ -561,7 +563,7 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 			s.mu.Lock()
 			result, code = object{"operation_id": NewID(), "logout_state": state}, errCode
 			out.exit = true
-		case "POST /v1/shutdown":
+		case "POST /v2/shutdown":
 			var v struct {
 				Reason string `json:"reason_code"`
 			}
@@ -582,7 +584,7 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 				out.status = 202
 			}
 			out.exit = true
-		case "GET /v1/watch":
+		case "GET /v2/watch":
 			code = "capability_disabled"
 			if s.hooks.Watch != nil {
 				base := s.status(now)
@@ -595,7 +597,7 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 				out.stream, code = watchFn(s.ctx, a.gen, q)
 				s.mu.Lock()
 			}
-		case "GET /v1/inbound/list", "GET /v1/relay/sessions", "POST /v1/ping", "POST /v1/probe/tcp", "POST /v1/netcheck":
+		case "GET /v2/inbound/list", "GET /v2/relay/sessions", "POST /v2/ping", "POST /v2/probe/tcp", "POST /v2/netcheck":
 			code = "capability_disabled"
 			if f := s.hooks.Control[r.URL.Path]; f != nil {
 				s.mu.Unlock()
@@ -655,7 +657,7 @@ var runID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 func (s *Server) open(r *http.Request, body []byte) (Open, string) {
 	var o Open
 	h := r.Header
-	if !s.confirmed || r.RequestURI != "/v1/tunnel" || r.Method != "POST" || !strings.EqualFold(h.Get("Connection"), "Upgrade") || h.Get("Upgrade") != "hoopa-ring-tunnel/1" || !decode(body, &o) {
+	if !s.confirmed || r.RequestURI != "/v2/tunnel" || r.Method != "POST" || !strings.EqualFold(h.Get("Connection"), "Upgrade") || h.Get("Upgrade") != "hoopa-ring-tunnel/2" || !decode(body, &o) {
 		return o, "invalid_request"
 	}
 	for name, values := range h {
@@ -676,7 +678,7 @@ func (s *Server) open(r *http.Request, body []byte) (Open, string) {
 		return o, "authentication_failed"
 	}
 	sum := sha256.Sum256(body)
-	proof := mac(s.keys.open, "hoopa-ring/1/tunnel/open", r.Method, r.RequestURI, s.boot.Instance[:], o.Generation, id, seq, nonce, sum[:])
+	proof := mac(s.keys.open, "hoopa-ring/2/tunnel/open", r.Method, r.RequestURI, s.boot.Instance[:], o.Generation, id, seq, nonce, sum[:])
 	if !hmac.Equal(proof, binaryField(h.Get("Ring-MAC"), 32)) || s.streams[o.StreamID] || s.streams[encode(nonce)] {
 		return o, "authentication_failed"
 	}
@@ -717,10 +719,10 @@ func (s *Server) open(r *http.Request, body []byte) (Open, string) {
 		if ip, err := netip.ParseAddr(o.Destination.Host); err == nil && (ip.Zone() != "" || ip.Unmap() != target.Addr()) {
 			return nil, errors.New("peer_denied")
 		}
-		proof := mac(s.keys.accept, "hoopa-ring/1/tunnel/accept", uint32(101), s.boot.Instance[:], o.Generation, id, seq, nonce, target.String())
+		proof := mac(s.keys.accept, "hoopa-ring/2/tunnel/accept", uint32(101), s.boot.Instance[:], o.Generation, id, seq, nonce, target.String())
 		h := http.Header{}
 		h.Set("Connection", "Upgrade")
-		h.Set("Upgrade", "hoopa-ring-tunnel/1")
+		h.Set("Upgrade", "hoopa-ring-tunnel/2")
 		h.Set("Ring-Stream-ID", o.StreamID)
 		h.Set("Ring-Tunnel-Seq", decimal(seq))
 		h.Set("Ring-Auth-Generation", decimal(o.Generation))

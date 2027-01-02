@@ -12,12 +12,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,6 +87,11 @@ type liveVectors struct {
 		Name                                       string
 		ReceivedMS, TTLMS, AbsoluteMS, EffectiveMS uint64
 	}
+	ClockSamples []struct {
+		Name                   string
+		WallMS, MonoMS, BootMS int64
+		Trusted                bool
+	}
 	Events []struct {
 		Name, Error    string
 		WallMS, BootMS int64
@@ -93,7 +100,7 @@ type liveVectors struct {
 
 func golden[T any](t *testing.T, family string) T {
 	t.Helper()
-	raw, err := os.ReadFile("../../../../contracts/ring/v1/" + family + "/vectors.json")
+	raw, err := os.ReadFile("../../../../contracts/ring/v2/" + family + "/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +354,7 @@ func TestGoldenHello(t *testing.T) {
 			switch change {
 			case "valid":
 			case "protocol":
-				req.Protocol++
+				req.Protocol = 1
 			case "release":
 				req.Version += "x"
 			case "upstream":
@@ -397,7 +404,7 @@ func TestGoldenHello(t *testing.T) {
 			// Use the fixed peer transcript in place of the real PID and
 			// server nonce, then exercise the production finish verifier.
 			s.transcript = bytes.Clone(peer)
-			challengeOK := encode(mac(b.Key[:], "hoopa-ring/1/hello", "challenge", "plugin", peer)) == res.Proof
+			challengeOK := encode(mac(b.Key[:], "hoopa-ring/2/hello", "challenge", "plugin", peer)) == res.Proof
 			out, code := s.hello(1, marshal(finish), now)
 			if change == "finish_proof" || !bytes.Equal(tr, peer) {
 				if code != "authentication_failed" || s.confirmed {
@@ -409,7 +416,7 @@ func TestGoldenHello(t *testing.T) {
 				t.Fatal(code)
 			}
 			ackOK := out.(envelope).Result.(object)["nonce_proof"] == ack.Proof &&
-				encode(mac(k.response, "hoopa-ring/1/hello", "ack", "plugin", peer)) == ack.Proof
+				encode(mac(k.response, "hoopa-ring/2/hello", "ack", "plugin", peer)) == ack.Proof
 			if (challengeOK && ackOK) != (change == "valid") {
 				t.Fatal("proof binding")
 			}
@@ -451,8 +458,8 @@ func (x exchangeVector) checkTuples(t *testing.T, requestKey, responseKey []byte
 	inst, id, nonce := binaryField(h.Get("Ring-Instance-ID"), 16), binaryField(h.Get("Ring-Request-ID"), 16), binaryField(h.Get("Ring-Nonce"), 16)
 	hash := binaryField(h.Get("Ring-Policy-Hash"), 32)
 	body, reply := sha256.Sum256([]byte(x.Body)), sha256.Sum256([]byte(x.Reply))
-	req := tuple([]byte("hoopa-ring/1/control/request"), []byte(x.Method), []byte(x.Path), inst, gen, id, seq, hash, nonce, issued, first, body[:])
-	res := tuple([]byte("hoopa-ring/1/control/response"), uint32(x.Status), []byte(x.Method), []byte(x.Path), inst, gen, id, resp, seq, nonce, reply[:])
+	req := tuple([]byte("hoopa-ring/2/control/request"), []byte(x.Method), []byte(x.Path), inst, gen, id, seq, hash, nonce, issued, first, body[:])
+	res := tuple([]byte("hoopa-ring/2/control/response"), uint32(x.Status), []byte(x.Method), []byte(x.Path), inst, gen, id, resp, seq, nonce, reply[:])
 	checkHex(t, "request tuple", req, x.RequestHex)
 	checkHex(t, "response tuple", res, x.ResponseHex)
 	for _, p := range []struct {
@@ -525,7 +532,7 @@ func TestGoldenControlAuth(t *testing.T) {
 					case "body":
 						body = append(body, ' ')
 					case "path":
-						bad.RequestURI = "/v1/status"
+						bad.RequestURI = "/v2/status"
 					case "query":
 						bad.RequestURI = bad.URL.Path + "?after_seq=43"
 					case "direction":
@@ -560,7 +567,7 @@ func TestGoldenControlAuth(t *testing.T) {
 					case "body":
 						reply = append(reply, ' ')
 					case "path":
-						path = "/v1/status"
+						path = "/v2/status"
 					case "query":
 						path = r.URL.Path + "?after_seq=43"
 					case "status":
@@ -668,7 +675,7 @@ func TestGoldenLiveness(t *testing.T) {
 			case "retry_sequence":
 				s.heartbeatSeq = r.Seq
 			case "repeat_challenge":
-				s.challenges[r.Challenge] = true
+				r.Seq++
 			case "wrong_generation":
 				r.Generation++
 			}
@@ -693,6 +700,22 @@ func TestGoldenLiveness(t *testing.T) {
 			}
 		})
 	}
+	if len(v.ClockSamples) != 6 {
+		t.Fatal("incomplete clock samples")
+	}
+	for _, tc := range v.ClockSamples {
+		t.Run(tc.Name, func(t *testing.T) {
+			wall := time.Duration(tc.WallMS) * time.Millisecond
+			mono := time.Duration(tc.MonoMS) * time.Millisecond
+			boot := time.Duration(tc.BootMS) * time.Millisecond
+			trusted := TrustedElapsed(wall, mono, boot)
+			if trusted != tc.Trusted {
+				t.Fatal("clock trust", trusted)
+			}
+		})
+	}
+	// The server event fixture uses time.UnixMilli, so monotonic elapsed
+	// time equals wall elapsed time. The table above varies all three.
 	for _, tc := range v.Events {
 		t.Run(tc.Name, func(t *testing.T) {
 			s := ready(t)
@@ -743,6 +766,14 @@ func TestGoldenServerProcess(t *testing.T) {
 		h.Write(c)
 		io.WriteString(c, "\r\nok")
 	}}
+	hooks.Control = map[string]func(context.Context, uint64, url.Values, json.RawMessage) (any, string){
+		"/v2/inbound/inspect": func(context.Context, uint64, url.Values, json.RawMessage) (any, string) {
+			return InspectResponse{TargetProof: strings.Repeat("a", 64)}, ""
+		},
+		"/v2/inbound/certificate": func(context.Context, uint64, url.Values, json.RawMessage) (any, string) {
+			return CertificateResponse{State: "cert_pending"}, ""
+		},
+	}
 	if err := Run(t.Context(), dir, "fixture", node, hooks); err != nil {
 		t.Fatal(err)
 	}

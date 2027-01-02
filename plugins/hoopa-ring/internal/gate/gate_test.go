@@ -141,7 +141,7 @@ func setup(t *testing.T) *harness {
 	return h
 }
 func (h *harness) lease(id string, port uint16, ttl time.Duration) ipc.Lease {
-	return ipc.Lease{ID: id, Name: id, Revision: 1, Listen: port, Target: h.backend.Addr().String(), TTL: uint64(ttl.Milliseconds()), End: uint64(time.Now().Add(ttl).UnixMilli()),
+	return ipc.Lease{Kind: "gate", Protocol: "tcp", ID: id, Name: id, Revision: 1, Listen: port, Target: h.backend.Addr().String(), TTL: uint64(ttl.Milliseconds()), End: uint64(time.Now().Add(ttl).UnixMilli()),
 		Sources: []SourceFilter{{State: "restricted", Tags: []string{"tag:ops"}}, {State: "omitted"}, {State: "restricted", Peers: []string{"n-laptop"}}}}
 }
 func inbound(leases ...ipc.Lease) ipc.Inbound {

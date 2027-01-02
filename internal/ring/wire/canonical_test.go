@@ -11,7 +11,7 @@ import (
 
 func testPolicy() Policy {
 	global := SourceFilter{State: "restricted", Peers: []string{"p2", "p1", "p2"}}
-	lease := Lease{LeaseID: "id2", LeaseRevision: math.MaxUint64, GateName: "web", ListenPort: 5001, Target: "127.0.0.1:80", SourceFilters: [3]SourceFilter{global, {State: "omitted"}, {State: "restricted", Tags: []string{"tag:z", "tag:a", "tag:a"}}}, TTLMS: 9000, NotAfterUnixMS: 10000}
+	lease := Lease{Kind: "gate", Protocol: "tcp", LeaseID: "id2", LeaseRevision: math.MaxUint64, GateName: "web", ListenPort: 5001, Target: "127.0.0.1:80", SourceFilters: [3]SourceFilter{global, {State: "omitted"}, {State: "restricted", Tags: []string{"tag:z", "tag:a", "tag:a"}}}, TTLMS: 9000, NotAfterUnixMS: 10000}
 	other := lease
 	other.ListenPort = 5002
 	other.LeaseID = "id1"
@@ -106,7 +106,7 @@ func TestPolicyStatesAndLimits(t *testing.T) {
 	if _, err := CanonicalPolicyJSON(p); err == nil {
 		t.Fatal("policy cap")
 	}
-	if _, _, err := request("/v1/policy/prepare", PrepareRequest{Policy: p}); err == nil {
+	if _, _, err := request("/v2/policy/prepare", PrepareRequest{Policy: p}); err == nil {
 		t.Fatal("aggregate prepare cap")
 	}
 }

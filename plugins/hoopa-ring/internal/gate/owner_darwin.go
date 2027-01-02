@@ -3,10 +3,13 @@
 package gate
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"syscall"
 	"unsafe"
 
@@ -109,9 +112,8 @@ func darwinAddr(raw []byte, v4 bool) (netip.Addr, bool) {
 	return netip.AddrFrom16(ip).Unmap(), true
 }
 
-// LoopbackOwner verifies the listening process and kernel TCP socket identity
-// for a literal loopback target on Darwin using pure-Go XNU proc_info syscalls.
-func LoopbackOwner(ctx context.Context, target netip.AddrPort, conn net.Conn) (string, error) {
+// Read the listening process and TCP socket identity via XNU proc_info.
+func loopbackOwnerSnapshot(ctx context.Context, target netip.AddrPort, conn net.Conn) (string, error) {
 	if ctx.Err() != nil || !target.IsValid() || target.Port() == 0 {
 		return "", ErrTarget
 	}
@@ -217,7 +219,41 @@ func LoopbackOwner(ctx context.Context, target netip.AddrPort, conn net.Conn) (s
 	}
 
 	if conn != nil && len(acceptedPIDs) == 0 {
-		return "", ErrTarget
+		owner, err := resolveDarwinOwner(exact, wildcard, false, nil)
+		if err != nil {
+			return "", ErrTarget
+		}
+		return owner, errAcceptPending
 	}
 	return resolveDarwinOwner(exact, wildcard, conn != nil, acceptedPIDs)
+}
+
+const processSeparator = ":listeners="
+
+func targetProgram(owner string) (string, string, error) {
+	pid, start, err := processID(owner, "v1:darwin:uid=")
+	if err != nil {
+		return "", "", err
+	}
+	const procPIDPathInfo = 11
+	var buf [4096]byte
+	// PROC_PIDPATHINFO writes a NUL-terminated path. Unlike the fixed
+	// record flavors it can return zero after filling the buffer.
+	if _, err := darwinProcInfo(darwinCallPIDInfo, uintptr(pid), procPIDPathInfo, 0, buf[:]); err != nil {
+		return "", "", ErrTarget
+	}
+	n := bytes.IndexByte(buf[:], 0)
+	if n <= 1 || buf[0] != '/' {
+		return "", "", ErrTarget
+	}
+	path := string(buf[:n])
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kp.Eproc.Ucred.Uid != uint32(os.Geteuid()) || int(kp.Proc.P_pid) != pid || fmt.Sprintf("%d.%d", kp.Proc.P_starttime.Sec, kp.Proc.P_starttime.Usec) != start {
+		return "", "", ErrTarget
+	}
+	boot, err := unix.SysctlTimeval("kern.boottime")
+	if err != nil {
+		return "", "", ErrTarget
+	}
+	return path, fmt.Sprintf("%d.%d", boot.Sec, boot.Usec), nil
 }

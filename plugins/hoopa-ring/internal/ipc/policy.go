@@ -3,11 +3,14 @@ package ipc
 import (
 	"context"
 	"net/netip"
-	"reflect"
 )
+
+// DefaultLeaseIDLimit bounds active, reserved, and closed lease IDs per instance.
+const DefaultLeaseIDLimit = 65536
 
 type leaseDeadline struct {
 	lease      Lease
+	node       nodeBinding
 	end, limit cutoff
 }
 type grant struct {
@@ -23,6 +26,8 @@ type policyState struct {
 	ready, active      *grant
 	leases             map[string]leaseDeadline
 	closed, spent      map[string]bool
+	leaseIDLimit       int
+	leaseIDsSealed     bool
 	cancel             context.CancelFunc
 }
 
@@ -40,18 +45,49 @@ func normalizeCounts(in map[string]uint64) map[string]uint64 {
 	return out
 }
 func bindings() object { return object{"listen_ports": []uint16{}, "relay_udp_port": nil} }
+
+func (s *Server) advanceGeneration(gen uint64) {
+	if gen > s.gen {
+		s.gen = gen
+		clear(s.spent)
+	}
+}
+
+func (s *Server) closeLease(id string) {
+	if _, live := s.leases[id]; live {
+		delete(s.leases, id)
+	} else if !s.closed[id] && len(s.closed)+len(s.leases) >= s.leaseIDLimit {
+		// An explicit revoke can name an unseen ID. If its tombstone
+		// cannot fit, permanently deny new lease IDs in this instance.
+		s.leaseIDsSealed = true
+		return
+	}
+	s.closed[id] = true
+}
+
+func (s *Server) leaseCapacity(g *grant) string {
+	used := len(s.closed) + len(s.leases)
+	for id := range g.leases {
+		if _, live := s.leases[id]; !live {
+			used++
+			if s.leaseIDsSealed || used > s.leaseIDLimit {
+				return "budget_exhausted"
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Server) narrow(keep Capabilities, peers, ids []string) (RevokeOutcome, string) {
 	old := s.effective
 	s.effective = Capabilities{old.Outbound && keep.Outbound, old.Inbound && keep.Inbound, old.Relay && keep.Relay}
 	if !s.effective.Inbound {
 		for id := range s.leases {
-			s.closed[id] = true
+			s.closeLease(id)
 		}
-		clear(s.leases)
 	}
 	for _, id := range ids {
-		s.closed[id] = true
-		delete(s.leases, id)
+		s.closeLease(id)
 	}
 	out := RevokeOutcome{Bindings: bindings(), RevokedCounts: counts(), RelayRevocation: &RelayRevocation{}}
 	if r := s.hooks.Resources; r != nil {
@@ -102,7 +138,18 @@ func (s *Server) revokeLocked(a attempt, v Revoke, deferStop bool) (any, string)
 	if s.cancel != nil {
 		s.cancel()
 	}
-	s.gen, s.hash, s.phase, s.ready = a.gen, a.hash, "REVOKED", nil
+	if s.phase == "ACTIVATING" {
+		// Activate may already have opened these listeners. Retire its
+		// reserved IDs before an explicit revoke can use any remaining slots.
+		for id := range s.ready.leases {
+			if _, live := s.leases[id]; !live && !s.closed[id] {
+				s.closeLease(id)
+				v.Leases = append(v.Leases, id)
+			}
+		}
+	}
+	s.advanceGeneration(a.gen)
+	s.hash, s.phase, s.ready = a.hash, "REVOKED", nil
 	if v.Terminate {
 		s.phase = "TERMINAL"
 		v.Keep = Capabilities{}
@@ -165,6 +212,9 @@ func (s *Server) validate(p Policy, now sample, issued uint64) (*grant, string) 
 		if err != nil || target.Port() == s.nodePort || p.Relay.Port != nil && target.Port() == *p.Relay.Port {
 			return nil, "target_denied"
 		}
+		if !id.permits(l, now) {
+			return nil, "target_denied"
+		}
 		if s.closed[l.ID] {
 			return nil, "lease_expired"
 		}
@@ -174,23 +224,25 @@ func (s *Server) validate(p Policy, now sample, issued uint64) (*grant, string) 
 		}
 		limit := after(now, maxGrant)
 		if prev, ok := s.leases[l.ID]; ok {
-			limit = prev.limit
-			if prev.end.expired(now) || l.End > limit.utc {
+			if prev.end.expired(now) {
 				return nil, "lease_expired"
 			}
-			sameMeta := l.Name == prev.lease.Name && l.Listen == prev.lease.Listen && l.Target == prev.lease.Target && reflect.DeepEqual(l.Sources, prev.lease.Sources)
-			if l.Revision == prev.lease.Revision {
-				if !sameMeta || l.End > prev.lease.End {
-					return nil, "revision_mismatch"
-				}
-				c = c.earlier(prev.end)
-			} else if l.Revision < prev.lease.Revision || !sameMeta {
+			if !l.Continues(prev.lease) || l.TargetProof != "" && prev.node != id.binding() {
 				return nil, "revision_mismatch"
+			}
+			if l.Kind == "gate" || l.GrantSeq == prev.lease.GrantSeq {
+				limit = prev.limit
+				if l.End > limit.utc {
+					return nil, "lease_expired"
+				}
+			}
+			if l.Revision == prev.lease.Revision {
+				c = c.earlier(prev.end)
 			}
 		} else if l.Revision != 1 {
 			return nil, "revision_mismatch"
 		}
-		g.leases[l.ID] = leaseDeadline{l, c.earlier(g.limits[1]).earlier(limit), limit}
+		g.leases[l.ID] = leaseDeadline{lease: l, node: id.binding(), end: c.earlier(g.limits[1]).earlier(limit), limit: limit}
 	}
 	for id := range s.leases {
 		if _, ok := g.leases[id]; !ok {
@@ -202,6 +254,9 @@ func (s *Server) validate(p Policy, now sample, issued uint64) (*grant, string) 
 	}
 	if len(g.leases) > 0 && s.hooks.Resources == nil {
 		return nil, "target_denied"
+	}
+	if code := s.leaseCapacity(g); code != "" {
+		return nil, code
 	}
 	return g, ""
 }
@@ -259,7 +314,8 @@ func (s *Server) current(g *grant, now sample) string {
 	if g.policy.Relay.Enabled && (s.hooks.RelayGuard == nil || !s.hooks.RelayGuard()) {
 		return "relay_suspend_guard_unavailable"
 	}
-	if !s.backend.Identity().Match {
+	node := s.backend.Identity()
+	if !node.Match {
 		return "needs_login"
 	}
 	for _, c := range g.limits {
@@ -268,11 +324,14 @@ func (s *Server) current(g *grant, now sample) string {
 		}
 	}
 	for id, l := range g.leases {
+		if !node.permits(l.lease, now) || l.lease.TargetProof != "" && l.node != node.binding() {
+			return "target_denied"
+		}
 		if s.closed[id] || l.end.expired(now) {
 			return "lease_expired"
 		}
 	}
-	return ""
+	return s.leaseCapacity(g)
 }
 func (s *Server) commit(ctx context.Context, a attempt, v Commit, now sample) (any, string) {
 	p := v.Permit
@@ -290,6 +349,8 @@ func (s *Server) commit(ctx context.Context, a attempt, v Commit, now sample) (a
 	if code := s.current(g, now); code != "" {
 		return nil, code
 	}
+	// The ACTIVATING grant reserves its new IDs until commit or a higher
+	// fence. While unlocked, expiry only moves live IDs to closed.
 	s.spent[p.ID] = true
 	s.phase = "ACTIVATING"
 	var evidence any = bindings()
@@ -344,8 +405,9 @@ func (s *Server) expire(now sample) bool {
 		g.policy.Diagnostics.Background = false
 	}
 	var ids []string
+	node := s.backend.Identity()
 	for id, l := range s.leases {
-		if l.end.expired(now) {
+		if l.end.expired(now) || !node.permits(l.lease, now) || l.lease.TargetProof != "" && l.node != node.binding() {
 			ids = append(ids, id)
 		}
 	}

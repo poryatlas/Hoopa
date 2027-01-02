@@ -1,4 +1,4 @@
-// Package ipc implements the private daemon-to-plugin Protocol 1 boundary.
+// Package ipc implements the private daemon-to-plugin Protocol 2 boundary.
 package ipc
 
 import (
@@ -11,12 +11,12 @@ import (
 )
 
 const (
-	Protocol     = 1
+	Protocol     = 2
 	Upstream     = "v1.106.8"
 	prepareLimit = 256 << 10
 )
 
-var CapabilitiesList = []string{"disco_ping", "ipn_watch", "netcheck", "netstack_only", "peer_relay", "peer_tcp", "tcp_gate"}
+var CapabilitiesList = []string{"bounded_heartbeat", "disco_ping", "https_gate", "ipn_watch", "netcheck", "netstack_only", "peer_relay", "peer_tcp", "services", "tcp_gate"}
 
 type Deadline struct {
 	TTL    uint64 `json:"ttl_ms"`
@@ -55,14 +55,21 @@ type SourceFilter struct {
 	Tags  []string `json:"tags"`
 }
 type Lease struct {
-	ID       string         `json:"lease_id"`
-	Revision uint64         `json:"lease_revision"`
-	Name     string         `json:"gate_name"`
-	Listen   uint16         `json:"listen_port"`
-	Target   string         `json:"target"`
-	Sources  []SourceFilter `json:"source_filters"`
-	TTL      uint64         `json:"ttl_ms"`
-	End      uint64         `json:"not_after_unix_ms"`
+	Kind            string         `json:"kind"`
+	Protocol        string         `json:"protocol"`
+	ServiceID       string         `json:"service_id,omitempty"`
+	ServiceRevision uint64         `json:"service_revision,omitzero"`
+	GrantSeq        uint64         `json:"grant_seq,omitzero"`
+	FQDN            string         `json:"fqdn,omitempty"`
+	TargetProof     string         `json:"target_proof,omitempty"`
+	ID              string         `json:"lease_id"`
+	Revision        uint64         `json:"lease_revision"`
+	Name            string         `json:"gate_name"`
+	Listen          uint16         `json:"listen_port"`
+	Target          string         `json:"target"`
+	Sources         []SourceFilter `json:"source_filters"`
+	TTL             uint64         `json:"ttl_ms"`
+	End             uint64         `json:"not_after_unix_ms"`
 }
 type Relay struct {
 	Enabled   bool      `json:"enabled"`
@@ -137,6 +144,9 @@ type Operation struct {
 	AuthURL string `json:"auth_url,omitempty"`
 }
 type Identity struct {
+	DNSName                                              string
+	CertDomains                                          []string
+	IdentityObservedAtUnixMS                             uint64
 	SelfStableID, NodeKeyHash, TailnetID, MagicDNSSuffix string
 	State                                                string
 	Match                                                bool
@@ -158,26 +168,54 @@ type Evidence struct {
 	Confidence string  `json:"confidence"`
 	Coverage   string  `json:"coverage"`
 }
+type InspectRequest struct {
+	Target string `json:"target"`
+}
+
+type InspectResponse struct {
+	TargetProof string `json:"target_proof"`
+}
+
+type CertificateRequest struct {
+	OperationID     string `json:"operation_id,omitempty"`
+	FQDN            string `json:"fqdn,omitempty"`
+	LeaseID         string `json:"lease_id,omitempty"`
+	ServiceRevision uint64 `json:"service_revision,omitzero"`
+	Target          string `json:"target,omitempty"`
+	TargetProof     string `json:"target_proof,omitempty"`
+	NotAfterUnixMS  uint64 `json:"not_after_unix_ms,omitzero"`
+	Action          string `json:"action"`
+}
+
+type CertificateResponse struct {
+	State           string `json:"state"`
+	ExpiresAtUnixMS uint64 `json:"expires_at_unix_ms"`
+	RetryAtUnixMS   uint64 `json:"retry_at_unix_ms"`
+}
+
 type Status struct {
-	SelfStableID          string            `json:"self_stable_id,omitempty"`
-	NodeKeyHash           string            `json:"node_key_hash,omitempty"`
-	TailnetID             string            `json:"tailnet_id,omitempty"`
-	MagicDNSSuffix        string            `json:"magic_dns_suffix,omitempty"`
-	State                 string            `json:"state"`
-	Desired               Capabilities      `json:"desired"`
-	Effective             Capabilities      `json:"effective"`
-	BackendState          string            `json:"backend_state"`
-	Match                 *bool             `json:"identity_match"`
-	ObservationGeneration uint64            `json:"observation_generation"`
-	Connected             *bool             `json:"control_connected"`
-	Control               Evidence          `json:"control_observation"`
-	HomeDERP              *uint16           `json:"home_derp"`
-	KeyExpiry             *uint64           `json:"key_expiry_at_unix_ms"`
-	Remaining             uint64            `json:"lease_remaining_ms"`
-	LoginRequired         bool              `json:"login_required"`
-	EventSeq              uint64            `json:"event_seq"`
-	Observation           Evidence          `json:"observation"`
-	Counts                map[string]uint64 `json:"active_counts"`
+	DNSName                  string            `json:"dns_name,omitempty"`
+	CertDomains              []string          `json:"cert_domains,omitempty"`
+	IdentityObservedAtUnixMS uint64            `json:"identity_observed_at_unix_ms,omitzero"`
+	SelfStableID             string            `json:"self_stable_id,omitempty"`
+	NodeKeyHash              string            `json:"node_key_hash,omitempty"`
+	TailnetID                string            `json:"tailnet_id,omitempty"`
+	MagicDNSSuffix           string            `json:"magic_dns_suffix,omitempty"`
+	State                    string            `json:"state"`
+	Desired                  Capabilities      `json:"desired"`
+	Effective                Capabilities      `json:"effective"`
+	BackendState             string            `json:"backend_state"`
+	Match                    *bool             `json:"identity_match"`
+	ObservationGeneration    uint64            `json:"observation_generation"`
+	Connected                *bool             `json:"control_connected"`
+	Control                  Evidence          `json:"control_observation"`
+	HomeDERP                 *uint16           `json:"home_derp"`
+	KeyExpiry                *uint64           `json:"key_expiry_at_unix_ms"`
+	Remaining                uint64            `json:"lease_remaining_ms"`
+	LoginRequired            bool              `json:"login_required"`
+	EventSeq                 uint64            `json:"event_seq"`
+	Observation              Evidence          `json:"observation"`
+	Counts                   map[string]uint64 `json:"active_counts"`
 }
 type envelope struct {
 	Protocol   uint32   `json:"protocol"`
@@ -219,7 +257,7 @@ type RevokeOutcome struct {
 }
 
 // StatusOverlay projects live observation metadata and active resource counts
-// onto GET /v1/status responses.
+// onto GET /v2/status responses.
 type StatusOverlay struct {
 	BackendState          string
 	ObservationGeneration uint64

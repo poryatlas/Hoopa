@@ -72,7 +72,7 @@ func (k *keys) derive(secret, transcript, instance []byte) error {
 		{"control", "daemon-to-plugin", &k.request}, {"control", "plugin-to-daemon", &k.response},
 		{"tunnel", "daemon-to-plugin", &k.open}, {"tunnel", "plugin-to-daemon", &k.accept},
 	} {
-		info := tuple("hoopa-ring/1/session", label.use, label.dir, instance)
+		info := tuple("hoopa-ring/2/session", label.use, label.dir, instance)
 		v, err := hkdf.Key(sha256.New, secret, salt[:], string(info), 32)
 		if err != nil {
 			return err
@@ -125,18 +125,18 @@ func (s *Server) hello(conn uint64, body []byte, now sample) (any, string) {
 		s.transcript = helloTranscript(b, s.version, uint32(os.Getpid()), daemon, plugin)
 		s.challengeConn = conn
 		s.challengeEnd = now.Add(3 * time.Second)
-		proof := mac(b.Key[:], "hoopa-ring/1/hello", "challenge", "plugin", s.transcript)
+		proof := mac(b.Key[:], "hoopa-ring/2/hello", "challenge", "plugin", s.transcript)
 		return object{"protocol": Protocol, "hoopa_version": s.version, "tailscale_version": Upstream, "instance_id": s.instance, "capabilities": CapabilitiesList, "plugin_nonce": encode(plugin), "nonce_proof": encode(proof)}, ""
 	case "finish":
 		defer s.erase()
 		if h.Nonce != "" || s.transcript == nil || s.challengeConn != conn || !now.Before(s.challengeEnd) {
 			return nil, "authentication_failed"
 		}
-		want := mac(b.Key[:], "hoopa-ring/1/hello", "finish", "daemon", s.transcript)
+		want := mac(b.Key[:], "hoopa-ring/2/hello", "finish", "daemon", s.transcript)
 		if !hmac.Equal(binaryField(h.Proof, 32), want) || s.keys.derive(b.Key[:], s.transcript, b.Instance[:]) != nil {
 			return nil, "authentication_failed"
 		}
-		ack := mac(s.keys.response, "hoopa-ring/1/hello", "ack", "plugin", s.transcript)
+		ack := mac(s.keys.response, "hoopa-ring/2/hello", "ack", "plugin", s.transcript)
 		s.confirmed = true
 		s.arm(after(now, lifetime), now)
 		return envelope{Protocol: Protocol, ID: NewID(), Instance: s.instance, OK: true, Result: object{"nonce_proof": encode(ack)}}, ""
@@ -191,7 +191,7 @@ func (s *Server) verify(r *http.Request, body []byte, now time.Time) (attempt, *
 		return a, nil, "instance_mismatch"
 	}
 	sum := sha256.Sum256(body)
-	proof := mac(s.keys.request, "hoopa-ring/1/control/request", a.method, a.path, s.boot.Instance[:], gen, id, seq, hash, nonce, issued, first, sum[:])
+	proof := mac(s.keys.request, "hoopa-ring/2/control/request", a.method, a.path, s.boot.Instance[:], gen, id, seq, hash, nonce, issued, first, sum[:])
 	if !hmac.Equal(proof, binaryField(h.Get("Ring-MAC"), 32)) || seq <= s.requestSeq {
 		return a, nil, "authentication_failed"
 	}
@@ -204,7 +204,7 @@ func (s *Server) verify(r *http.Request, body []byte, now time.Time) (attempt, *
 	}
 	reserve := 0
 	switch a.path {
-	case "/v1/renew", "/v1/policy/revoke", "/v1/shutdown":
+	case "/v2/renew", "/v2/policy/revoke", "/v2/shutdown":
 		reserve = extraSlots
 	}
 	if len(s.nonces) >= maxNonces+reserve || len(s.writes) >= maxWrites+reserve {
@@ -213,7 +213,7 @@ func (s *Server) verify(r *http.Request, body []byte, now time.Time) (attempt, *
 	}
 	s.requestSeq = seq
 	s.nonces[a.nonce] = now.Add(12 * time.Second)
-	if strings.HasPrefix(a.path, "/v1/policy/") != (hash != nil) {
+	if strings.HasPrefix(a.path, "/v2/policy/") != (hash != nil) {
 		return a, nil, "policy_hash_mismatch"
 	}
 	binding := sha256.Sum256(tuple(a.method, a.path, gen, hash, first, sum[:]))
@@ -238,7 +238,7 @@ func (s *Server) sign(a attempt, status int, body []byte) http.Header {
 		return nil
 	}
 	sum := sha256.Sum256(body)
-	proof := mac(s.keys.response, "hoopa-ring/1/control/response", uint32(status), a.method, a.path, s.boot.Instance[:], a.gen, binaryField(a.id, 16), s.responseSeq, a.seq, binaryField(a.nonce, 16), sum[:])
+	proof := mac(s.keys.response, "hoopa-ring/2/control/response", uint32(status), a.method, a.path, s.boot.Instance[:], a.gen, binaryField(a.id, 16), s.responseSeq, a.seq, binaryField(a.nonce, 16), sum[:])
 	h := http.Header{}
 	h.Set("Ring-Instance-ID", s.instance)
 	h.Set("Ring-Request-ID", a.id)

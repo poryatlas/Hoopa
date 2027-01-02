@@ -2,6 +2,7 @@ package ipc
 
 import (
 	"context"
+	"encoding/binary"
 	"sync"
 	"time"
 )
@@ -25,7 +26,6 @@ type Server struct {
 	live, transition cutoff
 	nodePort         uint16
 	heartbeatSeq     uint64
-	challenges       map[string]bool
 	policyState
 	starting, started, loggingIn, logout, closing bool
 	liveTimer                                     *time.Timer
@@ -38,9 +38,9 @@ func newServer(ctx context.Context, version string, b *bootstrap, node Backend, 
 		h.OnBootstrap(inst)
 	}
 	return &Server{ctx: ctx, stop: cancel, backend: node, hooks: h, spawn: time.Now(), sample: readClocks,
-		boot: b, instance: inst, version: version, challenges: map[string]bool{},
+		boot: b, instance: inst, version: version,
 		authState:   authState{nonces: map[string]time.Time{}, writes: map[string]*receipt{}, streams: map[string]bool{}},
-		policyState: policyState{spent: map[string]bool{}, closed: map[string]bool{}, leases: map[string]leaseDeadline{}}}
+		policyState: policyState{spent: map[string]bool{}, closed: map[string]bool{}, leases: map[string]leaseDeadline{}, leaseIDLimit: DefaultLeaseIDLimit}}
 }
 
 // check is called under mu before every admission and when asynchronous
@@ -79,6 +79,19 @@ func (s *Server) check() (sample, string) {
 	return now, ""
 }
 
+func (s *Server) sweepReceipts(now time.Time) {
+	for nonce, end := range s.nonces {
+		if !now.Before(end) {
+			delete(s.nonces, nonce)
+		}
+	}
+	for id, r := range s.writes {
+		if !now.Before(r.end) {
+			delete(s.writes, id)
+		}
+	}
+}
+
 func (s *Server) monitor() {
 	t := time.NewTicker(25 * time.Millisecond)
 	defer t.Stop()
@@ -94,16 +107,7 @@ func (s *Server) monitor() {
 			s.mu.Lock()
 			now, _ := s.check()
 			if !now.Before(sweep) {
-				for nonce, end := range s.nonces {
-					if !now.Before(end) {
-						delete(s.nonces, nonce)
-					}
-				}
-				for id, r := range s.writes {
-					if !now.Before(r.end) {
-						delete(s.writes, id)
-					}
-				}
+				s.sweepReceipts(now.Time)
 				sweep = now.Add(time.Second)
 			}
 			s.mu.Unlock()
@@ -131,18 +135,15 @@ func (s *Server) renew(a attempt, v Renew, now sample) (any, string) {
 	if v.Generation != a.gen || v.Generation != s.gen {
 		return nil, "generation_mismatch"
 	}
-	if v.Seq <= s.heartbeatSeq || binaryField(v.Challenge, 16) == nil || s.challenges[v.Challenge] {
+	// The sequence is scoped to the instance. Policy rotation never resets it.
+	challenge := binaryField(v.Challenge, 24)
+	if v.Seq <= s.heartbeatSeq || challenge == nil || binary.BigEndian.Uint64(challenge) != v.Seq {
 		return nil, "request_expired"
 	}
 	end, ok := (Deadline{v.TTL, v.End, a.first}).bound(now, lifetime)
 	if !ok {
 		return nil, "request_expired"
 	}
-	if len(s.challenges) >= 65536 {
-		s.stop()
-		return nil, "budget_exhausted"
-	}
-	s.challenges[v.Challenge] = true
 	s.heartbeatSeq = v.Seq
 	if !s.arm(end, now) {
 		return nil, "request_expired"
@@ -185,7 +186,8 @@ func (s *Server) status(now sample) Status {
 	if s.effective != (Capabilities{}) {
 		state = "running"
 	}
-	st := Status{SelfStableID: id.SelfStableID, NodeKeyHash: id.NodeKeyHash, TailnetID: id.TailnetID, MagicDNSSuffix: id.MagicDNSSuffix,
+	st := Status{DNSName: id.DNSName, CertDomains: id.CertDomains, IdentityObservedAtUnixMS: id.IdentityObservedAtUnixMS,
+		SelfStableID: id.SelfStableID, NodeKeyHash: id.NodeKeyHash, TailnetID: id.TailnetID, MagicDNSSuffix: id.MagicDNSSuffix,
 		State: state, Desired: s.desired, Effective: s.effective, BackendState: id.State, Match: match,
 		Control: unknown, Observation: unknown, KeyExpiry: id.KeyExpiry, Remaining: s.live.remaining(now), LoginRequired: id.State == "needs_login", Counts: counts()}
 	if s.hooks.Status != nil {

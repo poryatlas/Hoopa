@@ -9,6 +9,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"net/netip"
 	"slices"
+	"sort"
 	"strings"
 )
 
@@ -70,10 +71,10 @@ func CanonicalPolicyJSON(p Policy) ([]byte, error) {
 	}
 	p.Relay.StaticEndpoints = sortedSet(endpoints)
 	i.ActiveLeases = append([]Lease{}, i.ActiveLeases...)
-	slices.SortFunc(i.ActiveLeases, func(a, b Lease) int { return strings.Compare(a.LeaseID, b.LeaseID) })
+	sort.Slice(i.ActiveLeases, func(a, b int) bool { return i.ActiveLeases[a].LeaseID < i.ActiveLeases[b].LeaseID })
 	for n := range i.ActiveLeases {
 		l := &i.ActiveLeases[n]
-		if l.LeaseID == "" || n > 0 && l.LeaseID == i.ActiveLeases[n-1].LeaseID {
+		if !l.ValidMetadata() || l.LeaseID == "" || n > 0 && l.LeaseID == i.ActiveLeases[n-1].LeaseID {
 			return nil, ErrInvalidRequest
 		}
 		for k := range l.SourceFilters {
