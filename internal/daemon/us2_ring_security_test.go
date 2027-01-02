@@ -112,7 +112,7 @@ func TestUS2RingSecurity(t *testing.T) {
 	l.stopControl()
 	l.startWithOptions(s.opts)
 	l.cliJSON(0, "apply")
-	_, pub = l.publication()
+	s, pub = l.publication()
 	m = pub.manager.Load()
 	if st := m.Snapshot(); !st.Lockdown.Active || !st.PerCapabilityStops.Inbound.Active || st.PluginPID != 0 {
 		t.Fatal("restart lost durable records")
@@ -129,7 +129,7 @@ func TestUS2RingSecurity(t *testing.T) {
 	opts, err := s.ringOptions()
 	us1Must(t, err)
 	us1Must(t, m.Shutdown(t.Context()))
-	l.rotation(pub, opts)
+	l.rotation(s.daemonLock, pub, opts)
 	l.preempt(pub, opts)
 	l.stopControl()
 	l.parentExit(opts, syscall.SIGKILL, 2*time.Second)
@@ -411,11 +411,16 @@ func (l *ringLab) preempt(pub *ringPublication, opts ring.Options) {
 	}
 }
 
-func (l *ringLab) rotation(pub *ringPublication, opts ring.Options) {
+func (l *ringLab) rotation(daemonLock *store.DaemonLock, pub *ringPublication, opts ring.Options) {
 	t := l.t
 	t.Helper()
-	l.config("[n-db]", "mode: outbound-only\n")
-	defer l.config("[n-db]", "")
+	configure := func(extra string) {
+		t.Helper()
+		l.config("[n-db]", extra)
+		l.commitRingFixture(daemonLock)
+	}
+	configure("mode: outbound-only\n")
+	defer configure("")
 	opts.LabSliceEnd = time.Now().Add(ring.RotateEarly + 6*time.Second)
 	m, err := ring.NewManager(l.paths, l.state, opts)
 	us1Must(t, err)

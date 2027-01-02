@@ -6,7 +6,7 @@ import (
 	"runtime/debug"
 )
 
-const Version = "0.2.2"
+const Version = "0.2.3"
 
 // Revision is set by the archive build, which runs outside the Git checkout.
 var Revision string

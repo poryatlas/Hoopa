@@ -17,6 +17,7 @@ import (
 	"github.com/poryatlas/hoopa/internal/compiler"
 	"github.com/poryatlas/hoopa/internal/core"
 	"github.com/poryatlas/hoopa/internal/platform"
+	"github.com/poryatlas/hoopa/internal/ring"
 	"github.com/poryatlas/hoopa/internal/store"
 )
 
@@ -345,6 +346,7 @@ func (s *Server) finishTransaction(tx store.ApplyTransaction, next store.Runtime
 	if err := s.updateTransaction(tx); err != nil {
 		return applyResult{}, err
 	}
+	s.invalidateCoreEvidence()
 	var stored store.RuntimeState
 	err := s.stateFileIO(store.RuntimeStateFile, stateWrite, func() error {
 		var err error
@@ -361,13 +363,15 @@ func (s *Server) finishTransaction(tx store.ApplyTransaction, next store.Runtime
 		s.w2DirSyncPendingTxID.Store(&tx.TxID)
 		return applyResult{}, txWriteError(err)
 	}
-	if err := s.finalizeCommittedTx(tx); err != nil {
+	ctx, cancel := s.settlement(context.Background())
+	defer cancel()
+	if err := s.finalizeCommittedTx(ctx, tx); err != nil {
 		return applyResult{}, err
 	}
 	return work.result(record, stored), nil
 }
 
-func (s *Server) finalizeCommittedTx(tx store.ApplyTransaction) error {
+func (s *Server) finalizeCommittedTx(ctx context.Context, tx store.ApplyTransaction) error {
 	if tx.PendingLastRecord == nil {
 		return txDiskError(errors.New("committed transaction has no pending receipt"), "tx_finalization_failed")
 	}
@@ -382,6 +386,9 @@ func (s *Server) finalizeCommittedTx(tx store.ApplyTransaction) error {
 			s.noteUnsynced(err)
 			return txDiskError(err, "tx_finalization_failed")
 		}
+	}
+	if err := s.settleCommittedRing(ctx, tx); err != nil {
+		return txDiskError(err, "ring_config_finalization_failed")
 	}
 	prior, err := store.ReadApplyLastRecord(s.state)
 	if err != nil {
@@ -450,6 +457,92 @@ func (s *Server) finalizeCommittedTx(tx store.ApplyTransaction) error {
 		}
 		return txDiskError(err, "tx_finalization_failed")
 	}
+	// The Ring handoff is needed until W3 is durable. A leftover handoff
+	// has no authority without its matching transaction.
+	_ = removeFile(s.state, ringApplyFile)
+	s.refreshServiceCoreReadyLocked(ctx)
+	return nil
+}
+
+const (
+	ringApplyFile   = "ring-config-apply.json"
+	ringCommitStage = "ring/config_commit.pending.json"
+	ringCommitFile  = "ring/config_commit.json"
+)
+
+// Retain the validated declaration until W3 so recovery can install exactly
+// what W2 authorized even if ring.yaml was edited after the CAS.
+type ringApplySettlement struct {
+	Receipt  ring.ConfigCommitReceipt `json:"receipt"`
+	Config   store.RingConfiguration  `json:"config"`
+	Reserved []uint16                 `json:"reserved"`
+}
+
+// A WAL without W2 may restore an LKG, including a core_start that reports
+// success for the restored core. Its abandoned Ring stage must stay ineligible.
+func (s *Server) discardStagedRing() error {
+	dir, err := s.state.OpenDir("ring")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return removeFile(dir, filepath.Base(ringCommitStage))
+}
+
+func (s *Server) releasePendingRingApply() {
+	if release := s.pendingRingApplyRelease; release != nil {
+		s.pendingRingApplyRelease = nil
+		release()
+	}
+}
+
+func (s *Server) promoteRingCommit(tx store.ApplyTransaction) (*ringApplySettlement, error) {
+	if tx.State != "committing" || tx.PendingLastRecord == nil || tx.PendingLastRecord.Outcome != "applied" ||
+		tx.PendingLastRecord.Error != nil || (tx.Operation != "apply" && tx.Operation != "core_start") {
+		return nil, nil
+	}
+	var pending ringApplySettlement
+	if err := s.state.ReadJSON(ringApplyFile, &pending); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	matching := pending.Receipt.TxID == tx.TxID
+	if matching && (pending.Receipt.Revision == 0 || pending.Receipt.Digest != store.RingConfigDigest(pending.Config)) {
+		return nil, store.ErrRingStateUnsafe
+	}
+	if err := s.stateFileIO(ringCommitFile, stateWrite, func() error {
+		return store.FinalizeRingCommit(s.state, tx)
+	}); err != nil {
+		return nil, err
+	}
+	if !matching {
+		return nil, nil
+	}
+	return &pending, nil
+}
+
+func (s *Server) settleCommittedRing(ctx context.Context, tx store.ApplyTransaction) error {
+	pending, err := s.promoteRingCommit(tx)
+	if err != nil || pending == nil {
+		return err
+	}
+	if s.ring == nil {
+		return store.ErrRingStateUnsafe
+	}
+	err = s.installRingConfig(ctx, pending.Config, pending.Reserved, pending.Receipt)
+	if errors.Is(err, ring.ErrGeneration) && s.pendingRingApplyRelease != nil {
+		// A concurrent stop may have changed the projection since tightening.
+		err = s.tightenRingConfig(ctx, ringConfigPublication{config: pending.Config, ports: pending.Reserved})
+		if err == nil {
+			err = s.installRingConfig(ctx, pending.Config, pending.Reserved, pending.Receipt)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	s.releasePendingRingApply()
 	return nil
 }
 
@@ -524,7 +617,9 @@ func (s *Server) reconcileOrBlockPendingTx(ctx context.Context, explicitRecovery
 		return nil
 	}
 	if s.current.CommittedTxID == tx.TxID {
-		err = s.finalizeCommittedTx(*tx)
+		settlement, cancel := s.settlement(ctx)
+		defer cancel()
+		err = s.finalizeCommittedTx(settlement, *tx)
 	} else if s.unconfirmedW1TxID == tx.TxID {
 		err = s.removeTx()
 		s.noteUnsynced(err)

@@ -261,6 +261,21 @@ func (l *ringLab) configWithNode(peers string, nodeUDPPort uint16, extra string)
 	us1Must(l.t, lock.Root().WriteFileAtomic(store.RingConfigFile, []byte(raw), 0600))
 }
 
+// commitRingFixture publishes a test declaration for scenarios that exercise
+// Ring grants independently of the daemon's apply reconciliation.
+func (l *ringLab) commitRingFixture(daemonLock *store.DaemonLock) {
+	l.t.Helper()
+	lock, err := l.paths.LockConfig(true)
+	us1Must(l.t, err)
+	defer lock.Close()
+	cfg, _, err := store.LoadRingConfig(lock.Root())
+	us1Must(l.t, err)
+	prior, err := store.LoadRingCommit(l.state)
+	us1Must(l.t, err)
+	_, err = lock.CommitRingConfig(daemonLock, store.NewRingCommit(cfg, prior.CoreInputsDigest, prior.BindingDigest), prior.Revision, "")
+	us1Must(l.t, err)
+}
+
 func (l *ringLab) restartControlWith(sleepMonitor platform.SleepMonitor) {
 	l.t.Helper()
 	l.stopControl()

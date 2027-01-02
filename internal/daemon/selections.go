@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -205,8 +206,8 @@ func selectionSummary(selections ManualSelections, routes []store.SnapshotRoute,
 			}
 		}
 	}
-	slices.SortFunc(results, func(a, b selectionResult) int { return strings.Compare(a.Route, b.Route) })
-	slices.SortFunc(notices, func(a, b store.FallbackNotice) int { return strings.Compare(a.Route, b.Route) })
+	sort.Slice(results, func(i, j int) bool { return results[i].Route < results[j].Route })
+	sort.Slice(notices, func(i, j int) bool { return notices[i].Route < notices[j].Route })
 	return results, notices
 }
 

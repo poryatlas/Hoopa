@@ -322,14 +322,14 @@ func ringImage(src io.ReaderAt, r binselect.RingRelease) bool {
 		return false
 	}
 	bi, err := buildinfo.Read(src)
-	if err != nil || bi.Path != "github.com/poryatlas/hoopa/plugins/hoopa-ring/cmd/hoopa-ring" {
+	if err != nil || bi.GoVersion != "go1.27.4" || bi.Path != "github.com/poryatlas/hoopa/plugins/hoopa-ring/cmd/hoopa-ring" {
 		return false
 	}
 	settings := make(map[string]string)
 	for _, s := range bi.Settings {
 		settings[s.Key] = s.Value
 	}
-	if settings["GOOS"] != r.OS || settings["GOARCH"] != r.Arch || settings["-tags"] != r.BuildTags ||
+	if settings["CGO_ENABLED"] != "0" || settings["GOOS"] != r.OS || settings["GOARCH"] != r.Arch || settings["-tags"] != r.BuildTags ||
 		settings["vcs.modified"] == "true" || settings["vcs.revision"] != "" && settings["vcs.revision"] != r.Revision {
 		return false
 	}
@@ -386,8 +386,17 @@ func ringInstalled(root *store.Root, r binselect.RingRelease) (*RingDisk, error)
 }
 
 func verifyRingDir(dir *store.Root, r binselect.RingRelease) (*RingDisk, error) {
+	if !r.Pinned() {
+		return nil, binselect.ErrInvalid
+	}
+	return verifyRingFiles(dir, r)
+}
+
+// The caller supplies an independently authenticated release. Legacy releases
+// are confined to offline migration and never enter the live catalog.
+func verifyRingFiles(dir *store.Root, r binselect.RingRelease) (*RingDisk, error) {
 	var receipt ringReceipt
-	if !r.Pinned() || !privateRingDir(dir) || readRingJSON(dir, "installed.json", &receipt) != nil ||
+	if !privateRingDir(dir) || readRingJSON(dir, "installed.json", &receipt) != nil ||
 		receipt.Release != r || (receipt.Source != "file" && receipt.Source != "catalog") {
 		return nil, binselect.ErrInvalid
 	}

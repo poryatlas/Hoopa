@@ -235,13 +235,15 @@ func (a App) CallV2LiveOnly(
 	return client.callV2(ctx, method, path, input)
 }
 
-// Ring has an independent v2 envelope and accepts 201 for Gate open and 202 for pending login.
+// Ring has an independent v2 envelope. A pending login or ingress operation
+// returns 202. A synchronously created TCP Gate returns 201.
 // Preserve daemon-provided exit codes and uint64 generation values.
 func (c *controlClient) callRing(ctx context.Context, op string, input any) (json.RawMessage, error) {
 	baseOp, _, _ := strings.Cut(op, "?")
 	method := http.MethodPost
 	switch baseOp {
-	case "status", "inbound/list", "audit", "relay/status", "peers", "history", "logs":
+	case "status", "inbound/list", "audit", "relay/status", "peers", "history", "logs",
+		"config/plan", "services/plan", "services/status", "services/list", "operations/status":
 		method = http.MethodGet
 	case "mode", "capabilities":
 		method = http.MethodPut
@@ -278,11 +280,21 @@ func (c *controlClient) callRing(ctx context.Context, op string, input any) (jso
 	if !e.OK && e.Error != nil && e.Error.Code != "" && e.Error.ExitCode > 0 && res.StatusCode >= 400 {
 		return nil, e.Error
 	}
+	async := baseOp == "login" || baseOp == "inbound/open" || baseOp == "services/enable" || baseOp == "services/resume"
 	okStatus := res.StatusCode == http.StatusOK ||
-		(baseOp == "login" && res.StatusCode == http.StatusAccepted) ||
+		(async && res.StatusCode == http.StatusAccepted) ||
 		(baseOp == "inbound/open" && res.StatusCode == http.StatusCreated)
 	if !e.OK || e.Error != nil || len(e.Data) == 0 || e.Data[0] != '{' || !okStatus {
 		return nil, invalid
+	}
+	if res.StatusCode == http.StatusAccepted && baseOp != "login" {
+		var op struct {
+			ID    string `json:"operation_id"`
+			State string `json:"state"`
+		}
+		if json.Unmarshal(e.Data, &op) != nil || !validRingOperationID.MatchString(op.ID) || op.State != "pending" && op.State != "provisioning" {
+			return nil, invalid
+		}
 	}
 	return e.Data, nil
 }

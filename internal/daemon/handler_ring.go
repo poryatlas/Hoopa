@@ -46,9 +46,11 @@ func ringErrorStatus(code string, retired bool) (int, int) {
 		return 403, 6
 	case "lease_not_found":
 		return 404, 3
-	case "needs_login", "lease_conflict", "lease_revision_mismatch", "auth_generation_conflict", "identity_in_use", "request_id_conflict", "clock_untrusted", "route_unavailable":
+	case "needs_login", "lease_conflict", "lease_revision_mismatch", "auth_generation_conflict", "identity_in_use", "request_id_conflict", "clock_untrusted", "route_unavailable", "approval_required", "config_revision_conflict":
 		return 409, 6
-	case "lease_expired":
+	case "config_uncommitted":
+		return http.StatusConflict, 6
+	case "lease_expired", "plan_expired":
 		return 410, 6
 	case "invalid_ring_config", "unsupported_schema", "capability_conflict", "invalid_reference", "validation_failed", "reserved_port", "ring_suffix_required", "plugin_missing", "plugin_incompatible", "plugin_unverified", "uds_path_too_long", "identity_mismatch", "migration_required", "legacy_serve_present", "legacy_serve_unverified", "legacy_cleanup_pending", "coexistence_choice_required", "incompatible_legacy_option":
 		return 422, 3
@@ -78,7 +80,7 @@ func ringFailure(code string) jsonResponse {
 func ringFailureDetails(code, message string, details map[string]any) jsonResponse {
 	status, exit := ringErrorStatus(code, false)
 	switch code {
-	case "internal_error", "lockdown_not_durable", "revocation_unconfirmed", "socket_path_unusable", "logout_unconfirmed":
+	case "internal_error", "lockdown_not_durable", "revocation_unconfirmed", "socket_path_unusable", "logout_unconfirmed", "service_stop_not_durable":
 	default:
 		if status == 500 {
 			code = "internal_error"
@@ -121,6 +123,10 @@ type ringReceipt struct {
 // Reserve before checking the generation. A retry of a completed grant must
 // return the original result even though that grant advanced the generation.
 func (c *ringRequestCache) do(ctx context.Context, id string, digest [32]byte, login bool, run func() jsonResponse) jsonResponse {
+	return c.doFor(ctx, id, digest, login, time.Minute, run)
+}
+
+func (c *ringRequestCache) doFor(ctx context.Context, id string, digest [32]byte, login bool, retain time.Duration, run func() jsonResponse) jsonResponse {
 	c.mu.Lock()
 	if c.entries == nil {
 		c.entries = make(map[string]*ringReceipt)
@@ -162,7 +168,7 @@ func (c *ringRequestCache) do(ctx context.Context, id string, digest [32]byte, l
 			e.reply = ringFailure("internal_error")
 		}
 	}
-	e.until = time.Now().Add(time.Minute)
+	e.until = time.Now().Add(retain)
 	close(e.done)
 	c.mu.Unlock()
 	return result
@@ -171,11 +177,19 @@ func (c *ringRequestCache) do(ctx context.Context, id string, digest [32]byte, l
 // Entries declare the only acceptable query or body fields. Extend the
 // dispatch below as individual lifecycle and diagnostic operations land.
 var ringRoutes = map[string]string{
+	"GET config/plan": "", "POST config/apply": "desired_digest expected_revision",
+	"GET services/plan": "name", "GET services/list": "", "GET services/status": "name",
+	"POST services/enable": "name plan_digest expires_at expected_service_revision confirm_long_lived confirmed_fqdn",
+	"POST services/resume": "name plan_digest expires_at expected_service_revision",
+	"POST services/pause":  "name", "POST services/disable": "name",
+	"GET operations/status": "id", "POST operations/cancel": "operation_id",
 	"GET status": "", "GET peers": "cursor limit", "GET history": "peer since limit cursor", "GET watch": "peer since", "GET logs": "lines",
 	"GET inbound/list": "", "GET audit": "", "GET relay/status": "",
 	"POST up": "mode capabilities for", "POST down": "", "PUT mode": "mode capabilities for", "PUT capabilities": "capability enabled for",
 	"POST relay/on": "for", "POST relay/off": "", "POST lockdown": "", "POST unlock": "", "POST login": "auth_key confirm_tailnet cancel operation_id", "POST logout": "",
-	"POST inbound/open": "name target port ttl allow_peers allow_tags", "POST inbound/extend": "name lease_id expected_lease_revision ttl", "POST inbound/close": "name lease_id expected_lease_revision all",
+	"POST inbound/plan":   "name protocol target port ttl allow_peers allow_tags",
+	"POST inbound/open":   "name protocol target port ttl allow_peers allow_tags plan_digest expires_at confirmed_fqdn",
+	"POST inbound/extend": "name lease_id expected_lease_revision ttl", "POST inbound/close": "name lease_id expected_lease_revision all",
 	"POST ping": "peer method samples", "POST netcheck": "standalone timeout_ms", "POST diagnose": "peer port route", "POST migrate/check": "coexistence_routes magic_dns_suffix",
 }
 
@@ -236,6 +250,15 @@ type ringCommand struct {
 	Standalone            *bool              `json:"standalone"`
 	TimeoutMS             *uint16            `json:"timeout_ms"`
 	Route                 string             `json:"route"`
+
+	DesiredDigest           string    `json:"desired_digest"`
+	ExpectedRevision        *uint64   `json:"expected_revision"`
+	Protocol                string    `json:"protocol"`
+	PlanDigest              string    `json:"plan_digest"`
+	ExpiresAt               time.Time `json:"expires_at"`
+	ExpectedServiceRevision *uint64   `json:"expected_service_revision"`
+	ConfirmLongLived        bool      `json:"confirm_long_lived"`
+	ConfirmedFQDN           string    `json:"confirmed_fqdn"`
 }
 
 func validRingDuration(raw string) (time.Duration, bool) {
@@ -300,11 +323,11 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 				return cmd, empty, false
 			}
 			continue
-		case "all", "standalone":
+		case "all", "standalone", "confirm_long_lived":
 			dst = new(bool)
 		case "port", "samples", "timeout_ms":
 			dst = new(uint16)
-		case "expected_lease_revision":
+		case "expected_lease_revision", "expected_service_revision", "expected_revision":
 			dst = new(uint64)
 		case "allow_peers", "allow_tags":
 			dst = new([]string)
@@ -329,10 +352,10 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 			return cmd, empty, false
 		}
 	}
-	if route == "POST inbound/open" {
-		if cmd.Name == "" {
-			return cmd, empty, false
-		}
+	if !cmd.validIngressFields(route, f) {
+		return cmd, empty, false
+	}
+	if route == "POST inbound/open" || route == "POST inbound/plan" {
 		_, hasTarget := f["target"]
 		_, hasPort := f["port"]
 		if hasTarget != hasPort || hasTarget && cmd.Target == "" || hasPort && (cmd.Port == nil || *cmd.Port == 0) {
@@ -469,7 +492,7 @@ func (c ringCommand) needsGeneration(route string) bool {
 		return *c.Enabled
 	case "POST login":
 		return !c.Cancel
-	case "POST relay/on", "POST unlock", "POST inbound/open", "POST inbound/extend":
+	case "POST relay/on", "POST unlock", "POST inbound/open", "POST inbound/extend", "POST services/enable", "POST services/resume":
 		return true
 	}
 	return false
@@ -503,8 +526,14 @@ func (s *Server) handleRing(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch route {
+		case "GET config/plan":
+			s.ringConfigPlan(r.Context()).write(w)
+		case "GET services/plan", "GET services/status", "GET services/list", "GET operations/status":
+			s.readRingIngress(r.Context(), route, r.URL.Query()).write(w)
 		case "GET status":
-			ringSuccess(s.ringPublicStatus(r.Context(), time.Now().UTC())).write(w)
+			status := s.ringPublicStatus(r.Context(), time.Now().UTC())
+			status.ConfigUncommitted = ringConfigUncommitted(s.state, s.paths.ConfigDir)
+			ringSuccess(status).write(w)
 		case "GET watch":
 			s.handleRingWatch(w, r)
 		case "GET peers":
@@ -529,12 +558,28 @@ func (s *Server) handleRing(w http.ResponseWriter, r *http.Request) {
 		ringFailure("invalid_request").write(w)
 		return
 	}
-	s.ringRequests.do(r.Context(), cmd.ID, digest, route == "POST login", func() jsonResponse {
+	first := false
+	run := func() jsonResponse {
+		first = true
 		return s.dispatchRing(r.Context(), route, cmd)
-	}).write(w)
+	}
+	if cmd.PlanDigest == "" {
+		s.ringRequests.do(r.Context(), cmd.ID, digest, route == "POST login", run).write(w)
+		return
+	}
+	// Retain the receipt through the maximum validity of an approval.
+	reply := s.ringRequests.doFor(r.Context(), cmd.ID, digest, false, 5*time.Minute, run)
+	if first && route == "POST inbound/open" && reply.status == http.StatusAccepted {
+		s.deliverTemporaryGate(r.Context(), w, reply)
+		return
+	}
+	reply.write(w)
 }
 
 func (cmd ringCommand) generationConflict() jsonResponse {
+	if cmd.PlanDigest != "" {
+		return ringFailureDetails("auth_generation_conflict", "Ring authorization changed. Review a fresh ingress plan.", nil)
+	}
 	return ringFailure("auth_generation_conflict")
 }
 
@@ -543,6 +588,8 @@ func (s *Server) dispatchRing(ctx context.Context, route string, cmd ringCommand
 		return s.dispatchRingMigrateCheck(ctx, cmd)
 	}
 	switch route {
+	case "POST config/apply":
+		return s.ringConfigApply(ctx, cmd.DesiredDigest, *cmd.ExpectedRevision)
 	case "POST ping":
 		return s.dispatchRingPing(ctx, cmd)
 	case "POST netcheck":
@@ -551,11 +598,13 @@ func (s *Server) dispatchRing(ctx context.Context, route string, cmd ringCommand
 		return s.dispatchRingDiagnose(ctx, cmd)
 	}
 	var state ring.RingAuthorizationState
-	if s.ring != nil {
-		state = s.ring.Snapshot()
-	}
-	if cmd.needsGeneration(route) && *cmd.Expected != state.AuthGeneration {
-		return cmd.generationConflict()
+	if cmd.needsGeneration(route) {
+		if s.ring != nil {
+			state = s.ring.Snapshot()
+		}
+		if *cmd.Expected != state.AuthGeneration {
+			return cmd.generationConflict()
+		}
 	}
 	if s.ring == nil {
 		if route == "POST lockdown" {
@@ -569,6 +618,22 @@ func (s *Server) dispatchRing(ctx context.Context, route string, cmd ringCommand
 	var revoked wire.Counts
 	var err error
 	switch route {
+	case "POST services/enable", "POST services/resume", "POST services/pause", "POST services/disable":
+		if cmd.needsGeneration(route) && state.Lockdown.Active {
+			return ringFailure("lockdown")
+		}
+		action := strings.TrimPrefix(route, "POST services/")
+		op, err := s.ring.ChangeService(ctx, action, cmd.Name, cmd.ingressApproval())
+		if action == "enable" || action == "resume" {
+			return s.ringServiceGrantReply(cmd, op, err)
+		}
+		return s.ringOperationReply(cmd, op, err)
+	case "POST operations/cancel":
+		op, err := s.ring.Operation(ctx, cmd.Operation, true)
+		return s.ringOperationReply(cmd, op, err)
+	case "POST inbound/plan":
+		plan, err := s.ring.GatePlan(ctx, cmd.gateRequest())
+		return s.ringPlanReply(cmd, plan, err)
 	case "POST up", "PUT mode", "PUT capabilities", "POST relay/on", "POST relay/off":
 		if cmd.needsGeneration(route) && state.Lockdown.Active {
 			return ringFailure("lockdown")
@@ -578,19 +643,12 @@ func (s *Server) dispatchRing(ctx context.Context, route string, cmd ringCommand
 		if state.Lockdown.Active {
 			return ringFailure("lockdown")
 		}
-		var ttl time.Duration
-		if cmd.TTL != "" {
-			ttl, _ = time.ParseDuration(cmd.TTL)
-		}
-		var port uint16
-		if cmd.Port != nil {
-			port = *cmd.Port
+		if cmd.Protocol == "https" {
+			op, err := s.ring.OpenHTTPS(ctx, cmd.gateRequest(), cmd.ingressApproval())
+			return s.ringOperationReply(cmd, op, err)
 		}
 		var lease ring.RingInboundLease
-		lease, err = s.ring.OpenGate(ctx, cmd.ID, *cmd.Expected, ring.GateOpenRequest{
-			Name: cmd.Name, Target: cmd.Target, ListenPort: port, TTL: ttl,
-			Invocation: store.RingSources{AllowPeers: cmd.AllowPeers, AllowTags: cmd.AllowTags},
-		})
+		lease, err = s.ring.OpenGate(ctx, cmd.ID, *cmd.Expected, cmd.gateRequest())
 		if err == nil {
 			return ringSuccessStatus(http.StatusCreated, map[string]any{"lease": formatGateDTO(lease, time.Now().UTC())})
 		}
@@ -657,54 +715,83 @@ func (s *Server) dispatchRing(ctx context.Context, route string, cmd ringCommand
 }
 
 func (s *Server) ringErrorResponse(cmd ringCommand, err error) jsonResponse {
-	if errors.Is(err, ring.ErrGeneration) {
-		return ringFailure("auth_generation_conflict")
-	}
-	if errors.Is(err, ring.ErrDeadlineExpired) {
-		return ringFailure("operation_timeout")
+	return s.ringErrorResponseDetails(cmd, err, nil)
+}
+
+func (s *Server) ringErrorResponseDetails(cmd ringCommand, err error, details map[string]any) jsonResponse {
+	failure := func(code string) jsonResponse { return ringFailureDetails(code, "", details) }
+	switch {
+	case errors.Is(err, ring.ErrUnconfirmed):
+		return failure("revocation_unconfirmed")
+	case errors.Is(err, ring.ErrServicePersistence):
+		return ringFailureDetails("service_stop_not_durable", "Access is blocked, but durable service state is unconfirmed. Check service status before restarting.", details)
+	case errors.Is(err, ring.ErrApprovalRequired):
+		return ringFailureDetails("approval_required", "Review a fresh ingress plan and confirm the requested access.", details)
+	case errors.Is(err, ring.ErrConfigUncommitted):
+		return ringFailureDetails("config_uncommitted", "Ring configuration has uncommitted changes. Run 'hoopa ring apply' (or 'hoopa apply' if routes or core settings also changed) before starting or changing Ring.", map[string]any{
+			"reason":    "config_uncommitted",
+			"next_step": "Run 'hoopa ring apply --dry-run' to review changes, then 'hoopa ring apply' (or 'hoopa apply' if routes or core settings changed).",
+		})
+	case errors.Is(err, ring.ErrPlanExpired):
+		return ringFailureDetails("plan_expired", "The ingress plan expired or its inputs changed. Review a new plan.", details)
+	case errors.Is(err, ring.ErrGeneration):
+		if cmd.PlanDigest != "" {
+			return ringFailureDetails("auth_generation_conflict", "Ring authorization changed. Review a fresh ingress plan.", details)
+		}
+		return failure("auth_generation_conflict")
+	case errors.Is(err, ring.ErrBudgetExhausted):
+		return failure("budget_exhausted")
+	case errors.Is(err, ring.ErrLeaseConflict):
+		return failure("lease_conflict")
+	case errors.Is(err, ring.ErrReservedPort):
+		return failure("reserved_port")
+	case errors.Is(err, ring.ErrStopped):
+		return failure("capability_disabled")
+	case errors.Is(err, ring.ErrDeadlineExpired):
+		return failure("operation_timeout")
 	}
 	var configErr *store.RingConfigError
 	if errors.As(err, &configErr) {
-		return ringFailure(configErr.Code)
+		return failure(configErr.Code)
 	}
 	if errors.Is(err, context.Canceled) {
-		return ringFailure("request_canceled")
+		return failure("request_canceled")
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return ringFailure("operation_timeout")
+		return failure("operation_timeout")
 	}
 	var stateErr *store.RingStateError
 	if errors.As(err, &stateErr) {
-		return ringFailure(stateErr.Code)
+		return failure(stateErr.Code)
 	}
 	var ipcErr *wire.IPCError
 	if errors.As(err, &ipcErr) {
 		switch ipcErr.Code {
 		case "port_conflict":
-			return ringFailure("reserved_port")
+			return failure("reserved_port")
 		case "revision_mismatch":
-			return ringFailure("lease_revision_mismatch")
+			return failure("lease_revision_mismatch")
 		case "generation_mismatch":
-			return ringFailure("auth_generation_conflict")
+			return failure("auth_generation_conflict")
 		case "plugin_not_ready":
-			return ringFailure("netstack_unavailable")
+			return failure("netstack_unavailable")
 		case "request_expired":
-			return ringFailure("operation_timeout")
+			return failure("operation_timeout")
 		case "peer_not_found":
-			return ringFailure("peer_denied")
+			return failure("peer_denied")
 		default:
-			return ringFailure(ipcErr.Code)
+			return failure(ipcErr.Code)
 		}
 	}
 	switch err.Error() {
 	case "generation_mismatch":
-		return ringFailure("auth_generation_conflict")
+		return failure("auth_generation_conflict")
 	case "plugin_not_ready":
-		return ringFailure("netstack_unavailable")
+		return failure("netstack_unavailable")
 	case "request_expired":
-		return ringFailure("operation_timeout")
+		return failure("operation_timeout")
 	default:
-		return ringFailure(err.Error())
+		return failure(err.Error())
 	}
 }
 
@@ -762,6 +849,23 @@ func validRingPeerInput(s string) bool {
 		}
 	}
 	return true
+}
+
+func ringConfigUncommitted(state *store.Root, configDir string) bool {
+	if state == nil {
+		return false
+	}
+	commit, err := store.LoadRingCommit(state)
+	if err != nil || commit.Revision == 0 {
+		return false
+	}
+	root, err := store.OpenRootReadOnly(configDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	cfg, _, err := store.LoadRingConfig(root)
+	return err == nil && commit.Digest != store.RingConfigDigest(cfg)
 }
 
 func (s *Server) ringPublicStatus(ctx context.Context, now time.Time) ring.PublicStatus {
@@ -1254,6 +1358,9 @@ func doctorWarningToRingDTO(w doctor.DegradationWarning) ring.DegradationWarning
 
 func formatGateDTO(l ring.RingInboundLease, now time.Time) map[string]any {
 	layers := [3]string{"global", "preset", "invocation"}
+	if l.Kind == "service" {
+		layers[1] = "service"
+	}
 	sources := make([]map[string]any, 3)
 	for i, name := range layers {
 		f := l.SourceFilters[i]
@@ -1286,6 +1393,8 @@ func formatGateDTO(l ring.RingInboundLease, now time.Time) map[string]any {
 	}
 	return map[string]any{
 		"name":                 l.GateName,
+		"kind":                 l.Kind,
+		"protocol":             l.Protocol,
 		"lease_id":             l.LeaseID,
 		"lease_revision":       l.LeaseRevision,
 		"state":                l.State,
@@ -1501,7 +1610,11 @@ func (s *Server) onRingGateExpiring(l ring.RingInboundLease) {
 		return
 	}
 	remMS := uint64(max(int64(0), time.Until(l.ExpiresAt).Milliseconds()))
+	if !s.beginRingEvent() {
+		return
+	}
 	go func() {
+		defer s.ringEventWG.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = s.ringJournal.Record(ctx, RingEvent{
@@ -1609,5 +1722,7 @@ func OfflineRingStatus(ctx context.Context, paths store.Paths) (ring.PublicStatu
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ring.PublicStatus{}, err
 	}
-	return (&Server{paths: paths}).ringPublicStatus(ctx, time.Now().UTC()), nil
+	status := (&Server{paths: paths}).ringPublicStatus(ctx, time.Now().UTC())
+	status.ConfigUncommitted = ringConfigUncommitted(state, paths.ConfigDir)
+	return status, nil
 }

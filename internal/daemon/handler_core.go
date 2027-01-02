@@ -82,6 +82,9 @@ func (s *Server) coreStatus(ctx context.Context) (coreStatusResult, error) {
 	}
 	if work.runtime != nil {
 		result.ExePath = nullable(work.runtime.ExePath)
+		if health != "healthy" && ctx.Err() == nil {
+			s.invalidateCoreEvidence()
+		}
 	}
 	result.coreIdentityView = work.identityView(health)
 	return result, nil
@@ -162,6 +165,7 @@ func (s *Server) startManagedCore(ctx context.Context) (any, error) {
 			listeners := s.liveCoreListeners(ctx, work.runtime)
 			taints, err := s.taintedGroups(work.runtime)
 			if err == nil && len(taints) == 0 && len(listeners) == len(s.current.Routes) {
+				s.refreshServiceCoreReadyLocked(ctx)
 				return lifecycleResult("noop", applyResult{
 					Generation: s.current.Generation, SnapshotID: s.current.ActiveSnapshotID,
 					VerifiedListeners: listeners, FallbackNotices: []store.FallbackNotice{},
@@ -172,6 +176,7 @@ func (s *Server) startManagedCore(ctx context.Context) (any, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		s.invalidateCoreEvidence()
 		return nil, store.ControlError("core_already_running", "The managed core is running and needs recovery", nil)
 	}
 	if s.current.LKGSnapshotID == "" {

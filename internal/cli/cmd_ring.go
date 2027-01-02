@@ -30,8 +30,14 @@ func ringSynopsis(op string) string {
 		return "hoopa ring " + op + " enable [--for DUR] | disable"
 	case "relay":
 		return "hoopa ring relay enable [--for DUR] | disable | on [--for DUR] | off | status"
+	case "apply":
+		return "hoopa ring apply [--dry-run [--offline] | --desired-digest SHA256 --expected-revision N] [--request-id ID]"
+	case "service":
+		return ringServiceUsage
+	case "operation":
+		return "hoopa ring operation status ID | cancel ID [--request-id ID]"
 	case "open":
-		return "hoopa ring open (NAME | --preset NAME | --name NAME) [--target ADDR:PORT --port PORT] [--ttl DUR | --for DUR] [--allow-peer ID]... [--allow-tag TAG]..."
+		return "hoopa ring open (NAME | --preset NAME | --name NAME) [--protocol tcp|https] [--target ADDR:PORT --port PORT] [--ttl DUR | --for DUR] [--allow-peer ID]... [--allow-tag TAG]... [--dry-run [--offline] | " + ringPlanUsage + " --confirm-fqdn FQDN] [--request-id ID]"
 	case "list":
 		return "hoopa ring list"
 	case "extend":
@@ -61,7 +67,7 @@ func ringSynopsis(op string) string {
 	case "down", "logout", "lockdown", "unlock":
 		return "hoopa ring " + op
 	}
-	return "hoopa ring <up|down|mode|outbound|inbound|relay|lockdown|unlock|open|list|extend|close|audit|status|watch|peers|ping|netcheck|doctor|history|logs|login|logout|migrate> [flags]"
+	return "hoopa ring <apply|service|operation|up|down|mode|outbound|inbound|relay|lockdown|unlock|open|list|extend|close|audit|status|watch|peers|ping|netcheck|doctor|history|logs|login|logout|migrate> [flags]"
 }
 
 func duplicateRingFlags(args []string, names ...string) bool {
@@ -110,6 +116,10 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 	body := map[string]any{}
 	var enable bool
 	switch op {
+	case "apply":
+		return a.ringApplyCommand(inv, args)
+	case "service", "operation":
+		return a.ringIngressCommand(inv, op, args)
 	case "migrate":
 		return a.ringMigrate(inv, args)
 	case "open", "list", "extend", "close", "audit":
@@ -386,6 +396,12 @@ func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
 			posName, args = args[0], args[1:]
 		}
 		flags := commandFlags("ring open")
+		protocol := flags.String("protocol", "tcp", "tcp or https")
+		dry := flags.Bool("dry-run", false, "preview without opening a Gate")
+		offline := flags.Bool("offline", false, "local declarations only")
+		approval := ringApprovalFlags{}
+		approval.bind(flags, "open")
+		requestID := flags.String("request-id", "", "retry the identical request")
 		var preset, nameFlag, target, portStr, listenPortStr, ttlStr, forStr string
 		var allowPeers, allowTags []string
 		flags.StringVar(&preset, "preset", "", "configured preset name")
@@ -396,7 +412,7 @@ func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
 		flags.StringVar(&ttlStr, "ttl", "", "lease duration")
 		flags.StringVar(&forStr, "for", "", "lease duration")
 		flags.Func("allow-peer", "authorized peer stable ID", func(value string) error {
-			if value == "" {
+			if value == "" || strings.HasPrefix(value, "-") {
 				return invalid
 			}
 			allowPeers = append(allowPeers, value)
@@ -409,7 +425,11 @@ func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
 			allowTags = append(allowTags, value)
 			return nil
 		})
-		if duplicateRingFlags(args, "preset", "name", "target", "port", "listen-port", "ttl", "for") || flags.Parse(args) != nil {
+		if duplicateRingFlags(args, "preset", "name", "target", "port", "listen-port", "ttl", "for", "protocol", "dry-run", "offline", "plan-digest", "expires-at", "expected-auth-generation", "confirm-fqdn", "request-id") || flags.Parse(args) != nil {
+			return invalid
+		}
+		if *protocol != "tcp" && *protocol != "https" || flagPresent(flags, "dry-run") != *dry ||
+			flagPresent(flags, "offline") && (!*offline || !*dry) || !validInvocationSources(allowPeers, allowTags) {
 			return invalid
 		}
 		if flags.NArg() > 1 || (flags.NArg() == 1 && posName != "") {
@@ -439,7 +459,7 @@ func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
 		} else if hasNameFlag {
 			gateName = nameFlag
 		}
-		if gateName == "" || strings.HasPrefix(gateName, "-") {
+		if store.ValidateGatePresetName(gateName) != nil {
 			return invalid
 		}
 		hasTarget := flagPresent(flags, "target")
@@ -460,6 +480,9 @@ func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
 			return invalid
 		}
 		body := map[string]any{"name": gateName}
+		if flagPresent(flags, "protocol") {
+			body["protocol"] = *protocol
+		}
 		if hasTarget {
 			if target == "" || strings.HasPrefix(target, "-") {
 				return invalid
@@ -491,16 +514,30 @@ func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
 		if len(allowTags) > 0 {
 			body["allow_tags"] = allowTags
 		}
+		if *dry || *protocol == "tcp" {
+			if approval.provided(flags) {
+				return invalid
+			}
+		} else if !approval.addTo(flags, "open", body) {
+			return invalid
+		}
+		if !setRingRequestID(flags, *requestID, body) {
+			return invalid
+		}
+		if *dry {
+			return a.ringPreview(ctx, inv, "inbound/plan", gateName, body, *offline)
+		}
 		client, e := a.openControlClientV2(inv.Paths)
 		if e != nil {
 			return e
 		}
-		gen, e := ringCurrentGeneration(ctx, client)
-		if e != nil {
-			return e
+		if *protocol == "tcp" {
+			gen, e := ringCurrentGeneration(ctx, client)
+			if e != nil {
+				return e
+			}
+			body["expected_auth_generation"] = gen
 		}
-		body["request_id"] = newRingRequestID()
-		body["expected_auth_generation"] = gen
 		data, err = client.callRing(ctx, "inbound/open", body)
 
 	case "extend":
@@ -592,7 +629,7 @@ func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
 		var closeAll bool
 		flags.StringVar(&leaseID, "lease-id", "", "immutable lease ID")
 		flags.StringVar(&revStr, "revision", "", "expected lease revision")
-		flags.BoolVar(&closeAll, "all", false, "close all active Gates")
+		flags.BoolVar(&closeAll, "all", false, "close all temporary Gates and persistently pause services")
 		if duplicateRingFlags(args) || flags.Parse(args) != nil {
 			return invalid
 		}
@@ -650,16 +687,5 @@ func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
 	if err != nil {
 		return err
 	}
-	if inv.JSON {
-		return writeJSON(inv.Stdout, envelope{SchemaVersion: "v2", OK: true, Data: data})
-	}
-	if op == "status" {
-		return renderRingStatusHuman(inv.Stdout, data)
-	}
-	var out bytes.Buffer
-	if err := json.Indent(&out, data, "", "  "); err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(inv.Stdout, out.String())
-	return err
+	return renderRingResult(inv, data)
 }

@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -359,7 +360,7 @@ func savePools(config *store.Root, file route.PoolsFile) error {
 
 func listPools(inv Invocation, pools []route.Pool) error {
 	sorted := slices.Clone(pools)
-	slices.SortFunc(sorted, func(a, b route.Pool) int { return strings.Compare(a.Name, b.Name) })
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 	if inv.JSON {
 		return WriteSuccess(inv.Stdout, map[string]any{"pools": sorted})
 	}

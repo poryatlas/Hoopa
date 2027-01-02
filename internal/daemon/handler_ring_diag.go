@@ -1737,7 +1737,9 @@ func (s *Server) recordRingIncidentEvent(ev doctor.IncidentEvent, instanceID str
 			evidence.DurationMillis = &ms
 		}
 	}
-	s.ringEventWG.Add(1)
+	if !s.beginRingEvent() {
+		return
+	}
 	go func() {
 		defer s.ringEventWG.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

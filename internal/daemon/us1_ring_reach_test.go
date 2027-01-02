@@ -135,15 +135,20 @@ func TestUS1RingReach(t *testing.T) {
 		t.Fatal("H changed across restart")
 	}
 	reach()
-	l.deny("allowed_peers=[]", func() { l.config("[]", ""); l.up() })
-	l.config("[n-db]", "")
+	configure := func(peers, extra string) {
+		t.Helper()
+		l.config(peers, extra)
+		l.apply(0, 0)
+	}
+	l.deny("allowed_peers=[]", func() { configure("[]", ""); l.up() })
+	configure("[n-db]", "")
 	l.up()
 	reach()
 	// Per T081 (FR-008 / FR-011): an alias targeting an unknown/offline peer
 	// must NOT block activating other authorized peers; dialing that alias must
 	// still fail closed with zero direct/DNS/proxy leaks.
 	l.resetCanaries()
-	l.config("[n-db,n-admin,n-missing]", "    missing.corp.internal: n-missing\n")
+	configure("[n-db,n-admin,n-missing]", "    missing.corp.internal: n-missing\n")
 	l.up()
 	reach()
 	for _, port := range []uint16{l.daily, l.pinned} {
@@ -159,18 +164,18 @@ func TestUS1RingReach(t *testing.T) {
 			t.Fatalf("unknown alias leaked %s=%d", c.name, c.n)
 		}
 	}
-	l.config("[n-db]", "")
+	configure("[n-db]", "")
 	l.up()
 	reach()
 	// Ambiguous / native .ts.net alias collision still fails closed at policy check.
 	l.deny("ambiguous alias", func() {
-		l.config("[n-db,n-admin,n-missing]", "    db.lab-example.ts.net: n-admin\n")
+		configure("[n-db,n-admin,n-missing]", "    db.lab-example.ts.net: n-admin\n")
 		reply := l.cliJSON(6, "ring", "up")
 		if reply.Error == nil || reply.Error.Code != "peer_denied" {
 			t.Fatalf("ambiguous alias: %v", reply.Error)
 		}
 	})
-	l.config("[n-db]", "")
+	configure("[n-db]", "")
 	l.up()
 	reach()
 	l.deny("warm peer withdrawal", func() {

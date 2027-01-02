@@ -32,7 +32,7 @@ func ringFixtureImage(t *testing.T, r binselect.RingRelease) []byte {
 	meta := debug.BuildInfo{
 		Path:     "github.com/poryatlas/hoopa/plugins/hoopa-ring/cmd/hoopa-ring",
 		Deps:     []*debug.Module{{Path: "tailscale.com", Version: r.Upstream}},
-		Settings: []debug.BuildSetting{{Key: "GOOS", Value: r.OS}, {Key: "GOARCH", Value: r.Arch}, {Key: "-tags", Value: r.BuildTags}, {Key: "vcs.revision", Value: r.Revision}},
+		Settings: []debug.BuildSetting{{Key: "CGO_ENABLED", Value: "0"}, {Key: "GOOS", Value: r.OS}, {Key: "GOARCH", Value: r.Arch}, {Key: "-tags", Value: r.BuildTags}, {Key: "vcs.revision", Value: r.Revision}},
 	}
 	info := make([]byte, 32)
 	copy(info, "\xff Go buildinf:\x08\x02")
@@ -78,7 +78,11 @@ func ringFixtureImage(t *testing.T, r binselect.RingRelease) []byte {
 
 func ringFixture(t *testing.T, version, variant string) (binselect.RingRelease, string) {
 	t.Helper()
-	r := binselect.RingRelease{Version: version, Revision: strings.Repeat("a", 40), Protocol: 1, OS: runtime.GOOS, Arch: runtime.GOARCH, BuildTags: binselect.RingBuildTags, Upstream: "v1.106.8"}
+	r := binselect.RingRelease{Version: version, Revision: strings.Repeat("a", 40), Protocol: binselect.RingProtocol, OS: runtime.GOOS, Arch: runtime.GOARCH, BuildTags: binselect.RingBuildTags, Upstream: "v1.106.8"}
+	if variant == "legacy" {
+		r.Protocol = 1
+		r.BuildTags = strings.Replace(r.BuildTags, "ts_omit_serve,", "ts_omit_serve,ts_omit_acme,", 1)
+	}
 	meta := r
 	switch variant {
 	case "arch":
@@ -153,7 +157,7 @@ func TestDepsRingCatalog(t *testing.T) {
 			continue
 		}
 		key := r.OS + "/" + r.Arch
-		if !want[key] || r.Revision != buildinfo.Current().Revision || r.Protocol != 1 || r.Upstream != "v1.106.8" || r.BuildTags != binselect.RingBuildTags ||
+		if !want[key] || r.Revision != buildinfo.Current().Revision || r.Protocol != 2 || r.Upstream != "v1.106.8" || r.BuildTags != binselect.RingBuildTags ||
 			!strings.HasSuffix(r.URL(), "/v"+r.Version+"/hoopa-ring-"+r.OS+"-"+r.Arch+".tar.gz") {
 			t.Fatal(r)
 		}
@@ -162,6 +166,9 @@ func TestDepsRingCatalog(t *testing.T) {
 			t.Fatalf("image rejected for %s", key)
 		}
 	}
+	if strings.Contains(binselect.RingBuildTags, "ts_omit_acme") || !strings.HasPrefix(binselect.RingBuildTags, "ts_omit_serve,") {
+		t.Fatal("release must include ACME and omit Serve")
+	}
 	if len(want) > 0 {
 		t.Fatal(want)
 	}
@@ -169,6 +176,10 @@ func TestDepsRingCatalog(t *testing.T) {
 	c := ringCatalog{r.Version, []binselect.RingRelease{r}}
 	if got, ok := c.releases.Find(r.Version); !ok || got != r || !got.Pinned() {
 		t.Fatal(got)
+	}
+	legacy, _ := ringFixture(t, legacyRingVersion, "legacy")
+	if legacy.Pinned() {
+		t.Fatal("legacy protocol entered the active catalog")
 	}
 	r.ExecutableSHA256 = ""
 	if r.Pinned() {
@@ -391,18 +402,51 @@ func TestDepsRingObserve(t *testing.T) {
 
 // Exercise the real CLI envelope and exit code, with pins linked into a
 // disposable binary just as they are for release packaging.
-func TestDepsRingCLI(t *testing.T) {
-	p := workspace(t)
-	r, path := ringFixture(t, buildinfo.Version, "")
+func buildFixtureCLI(t *testing.T, r binselect.RingRelease) string {
+	t.Helper()
 	target := map[string]string{"linux/amd64": "LinuxAMD64", "linux/arm64": "LinuxARM64", "darwin/arm64": "DarwinARM64", "darwin/amd64": "DarwinAMD64"}[r.OS+"/"+r.Arch]
 	flags := fmt.Sprintf("-X github.com/poryatlas/hoopa/internal/buildinfo.Revision=%s -X github.com/poryatlas/hoopa/internal/deps/binselect.ring%s=%s:%s", r.Revision, target, r.ArchiveSHA256, r.ExecutableSHA256)
 	bin := filepath.Join(t.TempDir(), "hoopa")
-	build := exec.CommandContext(t.Context(), filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=vendor", "-ldflags", flags, "-o", bin, "./cmd/hoopa")
+	args := []string{"build", "-mod=vendor", "-ldflags", "-s -w " + flags, "-o", bin}
+	if r.Protocol == 1 {
+		// Overlay only the catalog and version of this synthetic historical
+		// verifier. Its strict check uses independent protocol-1 pins.
+		dir := t.TempDir()
+		replacements := map[string]string{}
+		for _, name := range []string{"internal/buildinfo/version.go", "internal/deps/binselect/catalog_ring.go"} {
+			src, err := filepath.Abs(filepath.Join("../..", name))
+			must(t, err)
+			body, err := os.ReadFile(src)
+			must(t, err)
+			s := strings.Replace(string(body), buildinfo.Version, legacyRingVersion, 1)
+			s = strings.Replace(s, "RingProtocol  = 2", "RingProtocol  = 1", 1)
+			s = strings.Replace(s, "ts_omit_serve,", "ts_omit_serve,ts_omit_acme,", 1)
+			dest := filepath.Join(dir, filepath.Base(name))
+			must(t, os.WriteFile(dest, []byte(s), 0600))
+			replacements[src] = dest
+		}
+		overlay, err := json.Marshal(map[string]any{"Replace": replacements})
+		must(t, err)
+		name := filepath.Join(dir, "overlay.json")
+		must(t, os.WriteFile(name, overlay, 0600))
+		args = append(args, "-overlay", name)
+	}
+	build := exec.CommandContext(t.Context(), filepath.Join(runtime.GOROOT(), "bin", "go"), append(args, "./cmd/hoopa")...)
 	build.Dir = "../.."
 	build.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off")
 	if b, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, b)
 	}
+	must(t, os.Chmod(bin, 0700))
+	bin, err := filepath.EvalSymlinks(bin)
+	must(t, err)
+	return bin
+}
+
+func TestDepsRingCLI(t *testing.T) {
+	p := workspace(t)
+	r, path := ringFixture(t, buildinfo.Version, "")
+	bin := buildFixtureCLI(t, r)
 	t.Setenv("HOOPA_HOME", p.Root)
 	t.Setenv("PATH", t.TempDir())
 	run := func(code int, args ...string) RingReport {
