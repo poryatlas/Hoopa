@@ -145,7 +145,8 @@ func relayReport(at time.Time, n uint64) wire.RelaySessionsResponse {
 }
 
 func TestRelaySampleBaseline(t *testing.T) {
-	r := NewRelayCoordinator(relayOptions())
+	var baseline relaySampleBaseline
+	binding := relayOptions().Binding
 	at := time.Now().UTC()
 	next := func(change func(*wire.RelaySessionsResponse)) RingRelayStatus {
 		at = at.Add(RelaySampleInterval)
@@ -153,7 +154,7 @@ func TestRelaySampleBaseline(t *testing.T) {
 		if change != nil {
 			change(&resp)
 		}
-		return r.observe(resp, at)
+		return baseline.observe(binding, resp, at)
 	}
 	unknown := func(s RingRelayStatus) {
 		t.Helper()

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -268,6 +269,7 @@ type PublicCapabilityDeadlines struct {
 // PublicStatus matches the Control API v6 Status DTO.
 type PublicStatus struct {
 	Desired                      wire.Capabilities         `json:"desired"`
+	ConfigUncommitted            bool                      `json:"config_uncommitted,omitempty"`
 	Effective                    *wire.Capabilities        `json:"effective"`
 	Mode                         *string                   `json:"mode"`
 	Phase                        string                    `json:"phase"`
@@ -441,7 +443,7 @@ type privateSnapshotStage struct {
 }
 
 // ObserveHub maintains the daemon's live observation cache from private
-// /v1/watch streams, serves bounded history queries, and streams resumable
+// /v2/watch streams, serves bounded history queries, and streams resumable
 // multi-frame public /v2/ring/watch NDJSON.
 type ObserveHub struct {
 	mu                sync.Mutex
@@ -555,8 +557,8 @@ func (h *ObserveHub) CachedPeers() []wire.PeerSnapshot {
 	for _, p := range h.peers {
 		out = append(out, p)
 	}
-	slices.SortFunc(out, func(a, b wire.PeerSnapshot) int {
-		return cmp.Compare(a.PeerStableID, b.PeerStableID)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].PeerStableID < out[j].PeerStableID
 	})
 	return out
 }
@@ -599,11 +601,11 @@ func (h *ObserveHub) Gates() []wire.GateUpdate {
 		cp.Counts.RejectedByCode = maps.Clone(g.Counts.RejectedByCode)
 		out = append(out, cp)
 	}
-	slices.SortFunc(out, func(a, b wire.GateUpdate) int {
-		if c := cmp.Compare(a.GateName, b.GateName); c != 0 {
-			return c
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].GateName != out[j].GateName {
+			return out[i].GateName < out[j].GateName
 		}
-		return cmp.Compare(a.LeaseID, b.LeaseID)
+		return out[i].LeaseID < out[j].LeaseID
 	})
 	return out
 }
@@ -868,7 +870,7 @@ func (h *ObserveHub) updateMetaLocked(f wire.WatchFrame) {
 	h.cacheStale = false
 }
 
-// RunWatchLoop consumes private /v1/watch frames until ctx is cancelled,
+// RunWatchLoop consumes private /v2/watch frames until ctx is cancelled,
 // marking cached state stale whenever the plugin stream disconnects.
 func (h *ObserveHub) RunWatchLoop(ctx context.Context, client WatchClient, authGen func() uint64) {
 	backoff := 100 * time.Millisecond
@@ -1708,11 +1710,11 @@ func (h *ObserveHub) publicPeersLocked(now time.Time, filter string) []PeerDTO {
 		}
 		out = append(out, convertPeerSnapshot(p, now, stale))
 	}
-	slices.SortFunc(out, func(a, b PeerDTO) int {
-		if c := cmp.Compare(a.Alias, b.Alias); c != 0 {
-			return c
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Alias != out[j].Alias {
+			return out[i].Alias < out[j].Alias
 		}
-		return cmp.Compare(a.ID, b.ID)
+		return out[i].ID < out[j].ID
 	})
 	return out
 }
@@ -1810,11 +1812,11 @@ func (h *ObserveHub) defaultStatusLocked(now time.Time) PublicStatus {
 			live = append(live, g)
 		}
 	}
-	slices.SortFunc(live, func(a, b wire.GateUpdate) int {
-		if c := cmp.Compare(a.GateName, b.GateName); c != 0 {
-			return c
+	sort.Slice(live, func(i, j int) bool {
+		if live[i].GateName != live[j].GateName {
+			return live[i].GateName < live[j].GateName
 		}
-		return cmp.Compare(a.LeaseID, b.LeaseID)
+		return live[i].LeaseID < live[j].LeaseID
 	})
 	gc := uint64(len(live))
 	st.GateCount = &gc
@@ -2282,7 +2284,7 @@ func (c *L6Coordinator) Register(host string, port uint16, diagnosticRunID, rout
 // Arrival implements Bridge.Arrival. While active, EVERY matching arrival
 // receives diagnosticRunID (never single-use consumed). While in
 // cancelled_draining, EVERY matching arrival is rejected for the entire
-// drain_bound_ms interval so zero untagged diagnostic dials reach POST /v1/tunnel.
+// drain_bound_ms interval so zero untagged diagnostic dials reach POST /v2/tunnel.
 func (c *L6Coordinator) Arrival(_ context.Context, host string, port uint16) (BridgeCorrelation, error) {
 	normHost, ok := normalizeL6Host(host)
 	if !ok || port == 0 {

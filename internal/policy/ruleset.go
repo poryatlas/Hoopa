@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/netip"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -152,11 +153,12 @@ func ParseRuleSetTextOrYAML(behavior, format string, data []byte) ([]Rule, int, 
 	if len(rules) == 0 {
 		return nil, skipped, invalidf("ruleset contains no valid supported %s rules (skipped %d)", behavior, skipped)
 	}
-	slices.SortFunc(rules, func(a, b Rule) int {
-		if c := strings.Compare(a.Type, b.Type); c != 0 {
-			return c
+	sort.Slice(rules, func(i, j int) bool {
+		a, b := rules[i], rules[j]
+		if a.Type != b.Type {
+			return a.Type < b.Type
 		}
-		return strings.Compare(a.Value, b.Value)
+		return a.Value < b.Value
 	})
 	return rules, skipped, nil
 }
@@ -384,7 +386,7 @@ func (m Manager) ListRuleSets() ([]RuleSetView, error) {
 	for _, cfg := range routing.RuleSets {
 		views = append(views, ruleSetView(cfg, readRuleSetMeta(cache, cfg)))
 	}
-	slices.SortFunc(views, func(a, b RuleSetView) int { return strings.Compare(a.Config.Name, b.Config.Name) })
+	sort.Slice(views, func(i, j int) bool { return views[i].Config.Name < views[j].Config.Name })
 	return views, nil
 }
 

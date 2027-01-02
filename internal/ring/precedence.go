@@ -24,6 +24,7 @@ type ManualSession struct {
 type PrecedenceInput struct {
 	Now                      time.Time
 	State                    store.RingAuthorizationState
+	Limits                   store.RingLimits // durable ceilings, never grants
 	Schedule                 *ScheduleEvaluator
 	Session                  *ManualSession
 	Outbound, Inbound, Relay *ManualGrant
@@ -150,13 +151,21 @@ func ResolveEffectivePolicy(in PrecedenceInput) EffectiveDecision {
 		}
 		sessionEnd = earlierEnd(sessionEnd, in.IdentityExpiry)
 	}
+	session := in.Limits.Session
+	if !session.Deadline.IsZero() && !session.Deadline.After(now) {
+		d.ManualStop = limitStop(d.ManualStop, session.RingTimeLimit, "session_expired")
+	}
 	d.ManualStop = s.resolveStop(d.ManualStop, now, sessionEnd, "session_expired")
 	stops := &d.PerCapabilityStops
 	grants := [3]*ManualGrant{in.Outbound, in.Inbound, in.Relay}
+	limits := [3]store.RingTimeLimit{in.Limits.Outbound, in.Limits.Inbound, in.Limits.Relay}
 	disable := [3]bool{in.Disable.Outbound, in.Disable.Inbound, in.Disable.Relay}
 	masks := [3]*store.RingStop{&stops.Outbound, &stops.Inbound, &stops.Relay}
 	var ends [3]time.Time
 	for i, g := range grants {
+		if l := limits[i]; !l.Deadline.IsZero() && !l.Deadline.After(now) {
+			*masks[i] = limitStop(*masks[i], l, "capability_expired")
+		}
 		if disable[i] {
 			*masks[i] = s.resolveStop(*masks[i], now, now, "disabled")
 			continue
@@ -209,6 +218,7 @@ func ResolveEffectivePolicy(in PrecedenceInput) EffectiveDecision {
 	baseEnd = earlierEnd(baseEnd, in.IdentityExpiry)
 
 	bits := [3]bool{base.Outbound, base.Inbound, base.Relay}
+	ceiling := [3]bool{session.Outbound, session.Inbound, session.Relay}
 	var deadlines [3]*wire.Deadline
 	var outer wire.Deadline
 	var usedSlice, masked, relayBlocked bool
@@ -217,7 +227,7 @@ func ResolveEffectivePolicy(in PrecedenceInput) EffectiveDecision {
 		if !enabled && !override {
 			continue
 		}
-		if masks[i].Active {
+		if masks[i].Active || session.Deadline.After(now) && !ceiling[i] {
 			masked = true
 			continue
 		}
@@ -228,7 +238,16 @@ func ResolveEffectivePolicy(in PrecedenceInput) EffectiveDecision {
 		end := baseEnd
 		if override {
 			end, manual = ends[i], true
-		} else if rolling && end.Equal(sliceEnd) {
+		}
+		// A restart has no volatile override. Intersect only the rights
+		// independently selected above, including the current window end.
+		if session.Deadline.After(now) {
+			end = earlierEnd(end, session.Deadline)
+		}
+		if limits[i].Deadline.After(now) {
+			end = earlierEnd(end, limits[i].Deadline)
+		}
+		if !override && rolling && end.Equal(sliceEnd) && !end.Equal(session.Deadline) && !end.Equal(limits[i].Deadline) {
 			usedSlice = true
 		}
 		deadlines[i] = policyDeadline(now, end)

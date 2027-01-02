@@ -8,6 +8,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ var (
 	ErrLeaseRevisionMismatch = errors.New("lease_revision_mismatch")
 	ErrLeaseNotFound         = errors.New("lease_not_found")
 	ErrLeaseConflict         = errors.New("lease_conflict")
+	ErrBudgetExhausted       = errors.New("budget_exhausted")
 	ErrLeaseExpired          = errors.New("lease_expired")
 	gateName                 = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,62}$`)
 	gateTag                  = regexp.MustCompile(`^tag:[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -55,6 +57,8 @@ type GateBounds struct {
 
 type GateOpenRequest struct {
 	Name, Target string
+	Protocol     string
+	permit       *ingressWork
 	ListenPort   uint16
 	TTL          time.Duration
 	Invocation   store.RingSources
@@ -67,15 +71,17 @@ type GateRef struct {
 }
 
 type GateOptions struct {
-	Config     store.RingInboundConfig
-	Bounds     GateBounds
-	Ports      PortReservationInput
-	Generation uint64
-	Clock      Clock
+	Config            store.RingInboundConfig
+	Bounds            GateBounds
+	Ports             PortReservationInput
+	Generation        uint64
+	LeaseHistoryLimit int
+	Clock             Clock
 	// Publish must complete the four-phase transaction for generation+1.
-	Publish    func(ctx context.Context, generation uint64, denied []uint16, leases []wire.Lease) error
-	OnExpiring func(RingInboundLease)
-	OnExpired  func(RingInboundLease)
+	Publish      func(ctx context.Context, generation uint64, denied []uint16, leases []wire.Lease) error
+	OnExpiring   func(RingInboundLease)
+	OnExpired    func(RingInboundLease)
+	onClockError func(*GateRegistry)
 }
 
 type gateEntry struct {
@@ -94,7 +100,9 @@ type GateRegistry struct {
 	reserved []uint16
 	live     map[string]gateEntry
 	retired  map[string]bool
-	expired  map[string]bool
+	expired  map[string]uint64
+	seq      uint64
+	owner    *Manager
 }
 
 func NewGateRegistry(o GateOptions) (*GateRegistry, error) {
@@ -105,15 +113,11 @@ func NewGateRegistry(o GateOptions) (*GateRegistry, error) {
 		o.Ports.ControlAPIPort == 0 || o.Ports.MihomoControllerPort == 0 {
 		return nil, ErrValidation
 	}
-	o.Config.Presets = maps.Clone(c.Presets)
-	o.Config.RingSources = cloneSources(c.RingSources)
-	for name, p := range o.Config.Presets {
-		p.RingSources = cloneSources(p.RingSources)
-		o.Config.Presets[name] = p
-	}
+	o.Config = cloneInboundConfig(c)
+	o.Ports = o.Ports.clone()
 	return &GateRegistry{
 		opts: o, clock: NewClockTracker(o.Clock, nil), reserved: ComputeDeniedTargets(o.Ports),
-		live: make(map[string]gateEntry), retired: make(map[string]bool), expired: make(map[string]bool),
+		live: make(map[string]gateEntry), retired: make(map[string]bool), expired: make(map[string]uint64),
 	}, nil
 }
 
@@ -218,6 +222,7 @@ func (r *GateRegistry) find(ref GateRef) (gateEntry, error) {
 
 func (r *GateRegistry) Lookup(ref GateRef) (RingInboundLease, error) {
 	r.mu.Lock()
+	r.catchUpLocked()
 	defer r.mu.Unlock()
 	e, err := r.find(ref)
 	if err != nil {
@@ -230,7 +235,7 @@ func (r *GateRegistry) Lookup(ref GateRef) (RingInboundLease, error) {
 }
 
 // gateSnapshot rechecks the whole proposed set, including existing targets that
-// might now refer to the new listener. Relative TTLs are rebased for IPC.
+// might now refer to the new listener. Unchanged grants keep their cutoffs.
 func gateSnapshot(entries map[string]gateEntry, reserved []uint16, now ClockSample) ([]uint16, []wire.Lease, error) {
 	in := PortReservationInput{Reserved: reserved}
 	for _, e := range entries {
@@ -249,12 +254,13 @@ func gateSnapshot(entries map[string]gateEntry, reserved []uint16, now ClockSamp
 		l := e.clone().Lease
 		leases = append(leases, l)
 	}
-	slices.SortFunc(leases, func(a, b wire.Lease) int { return strings.Compare(a.LeaseID, b.LeaseID) })
+	sort.Slice(leases, func(i, j int) bool { return leases[i].LeaseID < leases[j].LeaseID })
 	return denied, leases, nil
 }
 
 func (r *GateRegistry) ActiveLeases() ([]wire.Lease, error) {
 	r.mu.Lock()
+	r.catchUpLocked()
 	defer r.mu.Unlock()
 	now, err := r.clock.check(false)
 	if err != nil {
@@ -266,34 +272,87 @@ func (r *GateRegistry) ActiveLeases() ([]wire.Lease, error) {
 
 // publish holds the registry lock until the manager confirms publication.
 // The caller delivers immediate warnings only after releasing that lock.
-func (r *GateRegistry) publish(ctx context.Context, next map[string]gateEntry, reserved []uint16) ([]RingInboundLease, error) {
+func (r *GateRegistry) publish(ctx context.Context, next map[string]gateEntry, reserved []uint16, settings *gateProjectionChange) ([]RingInboundLease, error) {
 	if r.opts.Generation == 0 || r.opts.Generation == ^uint64(0) {
 		return nil, ErrGeneration
 	}
+	meta, _ := ctx.Value(gatePublishMetaKey{}).(gatePublishMeta)
+	var denied []uint16
+	var leases []wire.Lease
+	if r.owner == nil || !meta.noGenCAS || settings != nil {
+		now, err := r.clock.check(false)
+		if err != nil {
+			return nil, err
+		}
+		denied, leases, err = gateSnapshot(next, reserved, now)
+		if err != nil {
+			return nil, err
+		}
+	}
+	meta.registry, meta.baseSeq = r, r.seq
+	var committed *gateProjection
+	if r.owner != nil {
+		meta.committed = &committed
+		if !meta.noGenCAS && settings == nil {
+			settings = &gateProjectionChange{bounds: r.opts.Bounds, ports: r.opts.Ports, maxTTL: r.opts.Config.MaxTTL}
+		}
+		if settings != nil {
+			settings.seeds = gateSeeds(next)
+			meta.settings = settings
+		}
+	}
+	if meta.noGenCAS && meta.closeBase == nil {
+		if meta.remove == nil {
+			meta.remove = make(map[string]uint64)
+		}
+		for id, rev := range r.expired {
+			meta.remove[id] = rev
+		}
+		for id := range r.live {
+			if _, retained := next[id]; !retained {
+				if _, pinned := meta.remove[id]; !pinned {
+					meta.remove[id] = 0
+				}
+			}
+		}
+	}
+	if err := r.opts.Publish(withGatePublishMeta(ctx, meta), r.opts.Generation, slices.Clone(denied), leases); err != nil {
+		return nil, err
+	}
+	if r.owner != nil {
+		r.catchUpLocked()
+		if committed == nil {
+			if r.opts.Generation == 0 {
+				return nil, ErrStopped
+			}
+			return nil, ErrGeneration
+		}
+		if _, err := r.clock.check(false); err != nil {
+			if r.opts.onClockError != nil {
+				r.opts.onClockError(r)
+			}
+			return nil, err
+		}
+		return nil, nil
+	}
+
+	// A standalone registry uses its own publisher's acknowledgement.
 	now, err := r.clock.check(false)
 	if err != nil {
-		return nil, err
-	}
-	denied, leases, err := gateSnapshot(next, reserved, now)
-	if err != nil {
-		return nil, err
-	}
-	if err = r.opts.Publish(ctx, r.opts.Generation, slices.Clone(denied), leases); err != nil {
-		if errors.Is(err, ErrUnconfirmed) || errors.Is(err, ErrStopped) || errors.Is(err, ErrLockdown) {
-			r.resetLocked()
+		if r.opts.onClockError != nil {
+			r.opts.onClockError(r)
 		}
 		return nil, err
 	}
 	r.opts.Generation++
 	for _, old := range r.live {
 		old.timer.Stop()
+		if _, kept := next[old.LeaseID]; !kept {
+			r.retired[old.LeaseID] = true
+		}
 	}
 	r.live, r.reserved = next, reserved
-	now, err = r.clock.check(false)
-	if err != nil {
-		clear(r.live)
-		return nil, err
-	}
+	clear(r.expired)
 	var warnings []RingInboundLease
 	for _, e := range next {
 		e.LeaseGeneration = r.opts.Generation
@@ -305,12 +364,18 @@ func (r *GateRegistry) publish(ctx context.Context, next map[string]gateEntry, r
 	return warnings, nil
 }
 
+func (r *GateRegistry) queueWithdrawal(id string, revision uint64) {
+	if r.owner != nil {
+		go r.owner.withdrawExpiredGate(r, id, revision)
+	}
+}
+
 // arm runs under mu. A timer that was already running when stopped must
 // still pass the ID/revision check and the current deadline check.
 func (r *GateRegistry) arm(e gateEntry, now ClockSample) *RingInboundLease {
 	left := e.end.remainingAt(now)
 	var warning *RingInboundLease
-	if lead := r.opts.Config.WarnBefore; lead > 0 && !e.warned && left > 0 && r.opts.OnExpiring != nil {
+	if lead := r.opts.Config.WarnBefore; e.Kind != "service" && lead > 0 && !e.warned && left > 0 && r.opts.OnExpiring != nil {
 		if left <= lead {
 			e.warned = true
 			warning = new(e.clone())
@@ -326,6 +391,7 @@ func (r *GateRegistry) arm(e gateEntry, now ClockSample) *RingInboundLease {
 
 func (r *GateRegistry) tick(id string, rev uint64) {
 	r.mu.Lock()
+	r.catchUpLocked()
 	e, ok := r.live[id]
 	if !ok || e.LeaseRevision != rev {
 		r.mu.Unlock()
@@ -336,7 +402,8 @@ func (r *GateRegistry) tick(id string, rev uint64) {
 	if err != nil || e.end.remainingAt(now) <= 0 {
 		delete(r.live, id)
 		r.retired[id] = true
-		r.expired[id] = true
+		r.expired[id] = rev
+		r.queueWithdrawal(id, rev)
 		e.State = "expired"
 		r.mu.Unlock()
 		if r.opts.OnExpired != nil {
@@ -362,15 +429,28 @@ func (r *GateRegistry) Open(ctx context.Context, req GateOpenRequest) (RingInbou
 	var zero RingInboundLease
 	var warnings []RingInboundLease
 	r.mu.Lock()
+	r.catchUpLocked()
 	defer r.finish(&warnings)
+	if !r.matchesExpectedGeneration(ctx) {
+		return zero, ErrGeneration
+	}
 	if !gateName.MatchString(req.Name) {
 		return zero, ErrValidation
 	}
 	if len(r.live) >= 64 {
 		return zero, ErrLeaseConflict
 	}
+	if r.owner == nil && len(r.live)+len(r.retired) >= leaseHistoryLimit(r.opts.LeaseHistoryLimit) {
+		return zero, ErrBudgetExhausted
+	}
 	c := r.opts.Config
 	e := gateEntry{}
+	if req.Protocol == "" {
+		req.Protocol = "tcp"
+	}
+	if req.Protocol != "tcp" && req.Protocol != "https" || req.Protocol == "https" && req.permit == nil {
+		return zero, ErrApprovalRequired
+	}
 	if p, ok := c.Presets[req.Name]; ok {
 		if req.ListenPort != 0 || req.Target != "" {
 			return zero, ErrValidation
@@ -387,7 +467,24 @@ func (r *GateRegistry) Open(ctx context.Context, req GateOpenRequest) (RingInbou
 	if req.TTL < time.Minute || req.TTL%time.Second != 0 || req.ListenPort == 0 || req.Target == "" {
 		return zero, ErrValidation
 	}
-	if slices.Contains(r.reserved, req.ListenPort) {
+	if (req.permit == nil || req.permit.gate != nil) && conflictsDeclaration(c, req.Name, req.ListenPort, req.Target) {
+		return zero, ErrLeaseConflict
+	}
+	reserved := r.reserved
+	var settings *gateProjectionChange
+	if m := r.owner; m != nil {
+		m.mu.Lock()
+		cfg := store.DefaultRingConfig()
+		if m.active != nil {
+			cfg = m.active.config
+		}
+		ports := m.gatePortsLocked(cfg)
+		m.mu.Unlock()
+		ports.Reserved = append(ports.Reserved, r.reserved...)
+		reserved = ComputeDeniedTargets(ports)
+		settings = &gateProjectionChange{bounds: r.opts.Bounds, ports: ports, maxTTL: c.MaxTTL}
+	}
+	if slices.Contains(reserved, req.ListenPort) {
 		return zero, ErrReservedPort
 	}
 	for _, old := range r.live {
@@ -395,7 +492,11 @@ func (r *GateRegistry) Open(ctx context.Context, req GateOpenRequest) (RingInbou
 			return zero, ErrLeaseConflict
 		}
 	}
-	filters, err := gateFilters(c.RingSources, c.Presets[req.Name].RingSources, req.Invocation)
+	local := c.Presets[req.Name].RingSources
+	if w := req.permit; w != nil && w.gate == nil && w.plan.Sources[1].State != "omitted" {
+		local = store.RingSources{AllowPeers: w.plan.Sources[1].Peers, AllowTags: w.plan.Sources[1].Tags}
+	}
+	filters, err := gateFilters(c.RingSources, local, req.Invocation)
 	if err != nil {
 		return zero, err
 	}
@@ -405,37 +506,63 @@ func (r *GateRegistry) Open(ctx context.Context, req GateOpenRequest) (RingInbou
 	}
 	var id [16]byte
 	rand.Read(id[:])
-	e.Lease = wire.Lease{LeaseID: hex.EncodeToString(id[:]), LeaseRevision: 1, GateName: req.Name, ListenPort: req.ListenPort, Target: req.Target, SourceFilters: filters}
+	e.Lease = wire.Lease{Kind: "gate", Protocol: req.Protocol, LeaseID: hex.EncodeToString(id[:]), LeaseRevision: 1, GateName: req.Name, ListenPort: req.ListenPort, Target: req.Target, SourceFilters: filters}
 	e.State = "open"
 	e.OpenedAt = now.UTC
-	e.RequestedExpiresAt = now.UTC.Add(req.TTL)
+	if w := req.permit; w != nil {
+		p := w.plan
+		if p.Name != req.Name || req.Protocol != p.Protocol || p.Port != req.ListenPort || req.Target != p.Target || p.ExpectedAuthGeneration != r.opts.Generation || ctx.Err() != nil {
+			return zero, ErrPlanExpired
+		}
+		e.LeaseID, e.FQDN, e.TargetProof = w.leaseID, p.FQDN, p.TargetProof
+		if w.gate == nil {
+			e.Kind, e.ServiceID, e.ServiceRevision, e.GrantSeq = "service", w.approval.ID, w.approval.Revision, 1
+			e.SourceFilters = p.Sources
+		} else {
+			if !sourceFiltersEqual(filters, p.Sources) {
+				return zero, ErrPlanExpired
+			}
+			e.OpenedAt = w.start
+		}
+	}
+	e.RequestedExpiresAt = e.OpenedAt.Add(req.TTL)
 	e.Statistics.RejectedByCode = map[string]uint64{}
 	if err = e.bound(r.clock, now, c.MaxTTL, r.opts.Bounds); err != nil {
 		return zero, err
 	}
 	next := maps.Clone(r.live)
 	next[e.LeaseID] = e
-	warnings, err = r.publish(ctx, next, r.reserved)
+	warnings, err = r.publish(ctx, next, reserved, settings)
 	if err != nil {
 		return zero, err
 	}
-	return r.live[e.LeaseID].clone(), nil
+	if installed, ok := r.live[e.LeaseID]; ok {
+		return installed.clone(), nil
+	}
+	return zero, ErrGeneration
 }
 
 func (r *GateRegistry) Extend(ctx context.Context, ref GateRef, ttl time.Duration) (RingInboundLease, error) {
 	var zero RingInboundLease
 	var warnings []RingInboundLease
 	r.mu.Lock()
+	r.catchUpLocked()
 	defer r.finish(&warnings)
+	if !r.matchesExpectedGeneration(ctx) {
+		return zero, ErrGeneration
+	}
 	if ref.ExpectedLeaseRevision == nil {
 		return zero, ErrLeaseRevisionMismatch
 	}
 	e, err := r.find(ref)
 	if err != nil {
-		if errors.Is(err, ErrLeaseNotFound) && ref.LeaseID != "" && r.expired[ref.LeaseID] {
+		if errors.Is(err, ErrLeaseNotFound) && ref.LeaseID != "" && r.expired[ref.LeaseID] != 0 {
 			return zero, ErrLeaseExpired
 		}
 		return zero, err
+	}
+	if e.Kind == "service" {
+		return zero, ErrValidation
 	}
 	if ttl < time.Minute || ttl%time.Second != 0 {
 		return zero, ErrValidation
@@ -459,33 +586,77 @@ func (r *GateRegistry) Extend(ctx context.Context, ref GateRef, ttl time.Duratio
 	e.warned = false
 	next := maps.Clone(r.live)
 	next[e.LeaseID] = e
-	warnings, err = r.publish(ctx, next, r.reserved)
+	warnings, err = r.publish(ctx, next, r.reserved, nil)
 	if err != nil {
 		return zero, err
 	}
-	return r.live[e.LeaseID].clone(), nil
+	if installed, ok := r.live[e.LeaseID]; ok {
+		return installed.clone(), nil
+	}
+	return zero, ErrGeneration
 }
 
 func (r *GateRegistry) Close(ctx context.Context, ref GateRef) (RingInboundLease, error) {
 	var warnings []RingInboundLease
+	meta, _ := ctx.Value(gatePublishMetaKey{}).(gatePublishMeta)
 	r.mu.Lock()
 	defer r.finish(&warnings)
+	if meta.closeBase != nil && ctx.Err() != nil {
+		return RingInboundLease{}, ctx.Err()
+	}
+	r.catchUpLocked()
 	e, err := r.find(ref)
 	if err == ErrLeaseNotFound && ref.LeaseID != "" {
-		if _, live := r.live[ref.LeaseID]; !live && (r.retired[ref.LeaseID] || r.expired[ref.LeaseID]) {
-			return RingInboundLease{Lease: wire.Lease{LeaseID: ref.LeaseID}, State: "closed"}, nil
+		id := ref.LeaseID
+		if rev := r.expired[id]; rev != 0 && r.owner != nil {
+			if ref.ExpectedLeaseRevision != nil && *ref.ExpectedLeaseRevision != rev {
+				return RingInboundLease{}, ErrLeaseRevisionMismatch
+			}
+			meta.noGenCAS = true
+			if meta.closeBase != nil {
+				meta.remove = map[string]uint64{id: 0}
+				if ref.ExpectedLeaseRevision != nil {
+					meta.remove[id] = rev
+				}
+			}
+			warnings, err = r.publish(withGatePublishMeta(ctx, meta), r.live, r.reserved, nil)
+			if err != nil {
+				return RingInboundLease{}, err
+			}
+			if _, kept := r.live[id]; kept {
+				return RingInboundLease{}, ErrLeaseRevisionMismatch
+			}
+			return RingInboundLease{Lease: wire.Lease{LeaseID: id}, State: "closed"}, nil
+		}
+		if r.retired[id] && (ref.ExpectedLeaseRevision == nil || r.owner == nil) {
+			return RingInboundLease{Lease: wire.Lease{LeaseID: id}, State: "closed"}, nil
 		}
 	}
 	if err != nil {
 		return RingInboundLease{}, err
 	}
+	if e.Kind == "service" {
+		return RingInboundLease{}, ErrValidation
+	}
 	next := maps.Clone(r.live)
 	delete(next, e.LeaseID)
-	warnings, err = r.publish(ctx, next, r.reserved)
+	if r.owner != nil {
+		meta.noGenCAS = true
+	}
+	if meta.closeBase != nil {
+		meta.remove = map[string]uint64{e.LeaseID: 0}
+	}
+	if ref.ExpectedLeaseRevision != nil {
+		meta.remove = map[string]uint64{e.LeaseID: *ref.ExpectedLeaseRevision}
+	}
+	ctx = withGatePublishMeta(ctx, meta)
+	warnings, err = r.publish(ctx, next, r.reserved, nil)
 	if err != nil {
 		return RingInboundLease{}, err
 	}
-	r.retired[e.LeaseID] = true
+	if _, kept := r.live[e.LeaseID]; kept {
+		return RingInboundLease{}, ErrLeaseRevisionMismatch
+	}
 	e.State = "closed"
 	return e.clone(), nil
 }
@@ -494,8 +665,9 @@ func (r *GateRegistry) Close(ctx context.Context, ref GateRef) (RingInboundLease
 func (r *GateRegistry) CloseAll(ctx context.Context) ([]RingInboundLease, error) {
 	var warnings []RingInboundLease
 	r.mu.Lock()
+	r.catchUpLocked()
 	defer r.finish(&warnings)
-	if len(r.live) == 0 {
+	if len(r.live) == 0 && (r.owner == nil || len(r.expired) == 0) {
 		return []RingInboundLease{}, nil
 	}
 	closing := make([]RingInboundLease, 0, len(r.live))
@@ -505,21 +677,24 @@ func (r *GateRegistry) CloseAll(ctx context.Context) ([]RingInboundLease, error)
 		closing = append(closing, c)
 	}
 	next := make(map[string]gateEntry)
+	if r.owner != nil {
+		meta, _ := ctx.Value(gatePublishMetaKey{}).(gatePublishMeta)
+		meta.noGenCAS = true
+		ctx = withGatePublishMeta(ctx, meta)
+	}
 	var err error
-	warnings, err = r.publish(ctx, next, r.reserved)
+	warnings, err = r.publish(ctx, next, r.reserved, nil)
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range closing {
-		r.retired[c.LeaseID] = true
-	}
-	slices.SortFunc(closing, func(a, b RingInboundLease) int { return strings.Compare(a.GateName, b.GateName) })
+	sort.Slice(closing, func(i, j int) bool { return closing[i].GateName < closing[j].GateName })
 	return closing, nil
 }
 
-// List returns cloned live leases sorted by GateName without mutating timers.
+// List returns cloned live leases sorted by GateName.
 func (r *GateRegistry) List() []RingInboundLease {
 	r.mu.Lock()
+	r.catchUpLocked()
 	defer r.mu.Unlock()
 	now, err := r.clock.check(false)
 	out := make([]RingInboundLease, 0, len(r.live))
@@ -529,27 +704,8 @@ func (r *GateRegistry) List() []RingInboundLease {
 		}
 		out = append(out, e.clone())
 	}
-	slices.SortFunc(out, func(a, b RingInboundLease) int { return strings.Compare(a.GateName, b.GateName) })
+	sort.Slice(out, func(i, j int) bool { return out[i].GateName < out[j].GateName })
 	return out
-}
-
-// Sync aligns the registry with an already-committed generation and updated
-// bounds or reserved ports after a non-Gate policy transaction.
-func (r *GateRegistry) Sync(generation uint64, bounds GateBounds, reserved []uint16) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.opts.Generation == 0 {
-		return
-	}
-	if generation > r.opts.Generation {
-		r.opts.Generation = generation
-	}
-	if !bounds.InboundDeadline.IsZero() && (!bounds.SessionDeadline.IsZero() || !bounds.WindowEnd.IsZero()) {
-		r.opts.Bounds = bounds
-	}
-	if len(reserved) > 0 {
-		r.reserved = slices.Clone(reserved)
-	}
 }
 
 // Tighten applies a new ceiling and reservation snapshot before binding any
@@ -557,6 +713,7 @@ func (r *GateRegistry) Sync(generation uint64, bounds GateBounds, reserved []uin
 func (r *GateRegistry) Tighten(ctx context.Context, b GateBounds, maxTTL time.Duration, ports PortReservationInput) error {
 	var warnings []RingInboundLease
 	r.mu.Lock()
+	r.catchUpLocked()
 	defer r.finish(&warnings)
 	if maxTTL < time.Minute || maxTTL > r.opts.Config.MaxTTL || b.InboundDeadline.IsZero() ||
 		b.SessionDeadline.IsZero() && b.WindowEnd.IsZero() || ports.ControlAPIPort == 0 || ports.MihomoControllerPort == 0 {
@@ -580,18 +737,21 @@ func (r *GateRegistry) Tighten(ctx context.Context, b GateBounds, maxTTL time.Du
 			changed = true
 		} else if e.ExpiresAt.Before(r.live[id].ExpiresAt) {
 			e.LeaseRevision++
+			if e.Kind == "service" {
+				e.GrantSeq++
+			}
 			e.warned = false
 			next[id] = e
 			changed = true
 		}
 	}
-	if !changed {
+	if !changed && r.owner == nil {
 		r.opts.Bounds = b
 		r.opts.Config.MaxTTL = maxTTL
 		return nil
 	}
-	warnings, err = r.publish(ctx, next, reserved)
-	if err == nil {
+	warnings, err = r.publish(ctx, next, reserved, &gateProjectionChange{bounds: b, ports: ports, maxTTL: maxTTL})
+	if err == nil && r.owner == nil {
 		r.opts.Bounds = b
 		r.opts.Config.MaxTTL = maxTTL
 	}
@@ -602,6 +762,7 @@ func (r *GateRegistry) Tighten(ctx context.Context, b GateBounds, maxTTL time.Du
 // The plugin can independently expire a listener before the local timer runs.
 func (r *GateRegistry) ObserveGate(generation uint64, update wire.GateUpdate) error {
 	r.mu.Lock()
+	r.catchUpLocked()
 	e, ok := r.live[update.LeaseID]
 	if !ok || e.LeaseGeneration != generation || e.LeaseRevision != update.LeaseRevision ||
 		e.ListenPort != update.ListenPort || e.Target != update.Target || e.GateName != update.GateName {
@@ -618,8 +779,9 @@ func (r *GateRegistry) ObserveGate(generation uint64, update wire.GateUpdate) er
 		e.State = update.State
 		delete(r.live, update.LeaseID)
 		r.retired[update.LeaseID] = true
-		if update.State == "expired" {
-			r.expired[update.LeaseID] = true
+		if update.State == "expired" || r.owner != nil {
+			r.expired[update.LeaseID] = e.LeaseRevision
+			r.queueWithdrawal(update.LeaseID, e.LeaseRevision)
 		}
 	default:
 		r.mu.Unlock()
@@ -632,25 +794,32 @@ func (r *GateRegistry) ObserveGate(generation uint64, update wire.GateUpdate) er
 	return nil
 }
 
-// Reset cancels local work after instance loss. The old generation can no
-// longer be used to publish leases on a replacement child.
+// Reset cancels local work on a detached registry. Its old generation can no
+// longer be used to publish leases.
 func (r *GateRegistry) Reset() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.resetLocked()
-}
-
-func (r *GateRegistry) resetLocked() {
 	for _, e := range r.live {
 		e.timer.Stop()
 	}
 	clear(r.live)
+	clear(r.expired)
+	clear(r.retired)
 	r.opts.Generation = 0
 }
 
+var errGatePublishBusy = errors.New("gate publication in progress")
+
 type gatePublishMeta struct {
+	closeBase *gateProjection
+	registry  *GateRegistry
+	remove    map[string]uint64 // zero removes the ID regardless of revision
 	requestID string
+	expected  uint64
 	noGenCAS  bool
+	baseSeq   uint64
+	settings  *gateProjectionChange
+	committed **gateProjection
 }
 type gatePublishMetaKey struct{}
 
@@ -658,32 +827,139 @@ func withGatePublishMeta(ctx context.Context, meta gatePublishMeta) context.Cont
 	return context.WithValue(ctx, gatePublishMetaKey{}, meta)
 }
 
+// Both the caller's CAS and the registry's publication use the same lock.
+func (r *GateRegistry) matchesExpectedGeneration(ctx context.Context) bool {
+	meta, _ := ctx.Value(gatePublishMetaKey{}).(gatePublishMeta)
+	return meta.expected == 0 || meta.expected == r.opts.Generation
+}
+
+// Called from a registry whose clock failed after a successful commit.
+func (m *Manager) abortGateRegistry(g *GateRegistry) {
+	m.serial.Lock()
+	defer m.serial.Unlock()
+	m.mu.Lock()
+	c := m.child
+	current := m.gates == g
+	m.mu.Unlock()
+	if current && c != nil {
+		_ = m.abort(c)
+	}
+}
+
 // PublishGates is the GateOptions.Publish adapter for a running manager.
 // Preserve the current schedule and all unrelated policy and deadline fields.
 func (m *Manager) PublishGates(ctx context.Context, generation uint64, denied []uint16, leases []wire.Lease) error {
 	meta, _ := ctx.Value(gatePublishMetaKey{}).(gatePublishMeta)
+	replayClose := meta.closeBase != nil && meta.noGenCAS && meta.settings == nil && len(meta.remove) == 1
+	for _, rev := range meta.remove {
+		replayClose = replayClose && rev == 0
+	}
+	watch, _ := ctx.Value(stopWatchdogKey{}).(*stopWatchdog)
+	outerDeadline, _ := ctx.Value(stopDeadlineKey{}).(time.Time)
+	if meta.noGenCAS && watch == nil && outerDeadline.IsZero() {
+		watch := m.armStop()
+		ctx = context.WithValue(ctx, stopWatchdogKey{}, watch)
+		defer func() {
+			if !watch.admitted.Load() {
+				watch.confirm()
+			}
+		}()
+	}
 	reqID := meta.requestID
 	if reqID == "" {
 		reqID = wire.NewID()
 	}
 	for {
-		m.mu.Lock()
-		state, plan := m.state.clone(), m.active
-		m.mu.Unlock()
-		gen := generation
-		if meta.noGenCAS {
-			gen = state.AuthGeneration
-		} else if state.AuthGeneration != generation {
-			return ErrGeneration
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if state.Phase != "ready" || !state.Effective.Inbound {
+		m.mu.Lock()
+		base := m.gateProjection.Load()
+		if meta.closeBase != nil && (watch == nil || m.child != watch.proof.Original) {
+			m.mu.Unlock()
 			return ErrStopped
 		}
+		if meta.closeBase != nil && !replayClose && base != nil &&
+			(base.ConfigRevision != meta.closeBase.ConfigRevision || base.ConfigDigest != meta.closeBase.ConfigDigest) {
+			m.mu.Unlock()
+			return ErrGeneration
+		}
+		busy := meta.noGenCAS && meta.closeBase != nil && !m.closed && m.stopping == 0 &&
+			m.pending != nil && (m.state.Phase == "starting" || m.state.Phase == "revoking")
+		if busy {
+			m.mu.Unlock()
+			return errGatePublishBusy
+		}
+		if meta.registry == nil || m.gates != meta.registry || base == nil || base.Registry != meta.registry || base.AuthGeneration == 0 {
+			m.mu.Unlock()
+			return ErrStopped
+		}
+		state, plan := m.state.clone(), m.active
+		ready := state.Phase == "ready" && state.Effective.Inbound && state.AuthGeneration == base.AuthGeneration
+		m.mu.Unlock()
+		if !ready {
+			return ErrGeneration
+		}
 		p := state.Policy
-		p.Inbound.ActiveLeases = leases
-		p.Inbound.DeniedTargets = denied
-		err := m.apply(ctx, reqID, gen, p, policyChange{policy: plan, reduction: meta.noGenCAS, fromGate: true})
-		if meta.noGenCAS && errors.Is(err, ErrGeneration) {
+		settings := meta.settings
+		stale := base.Sequence != meta.baseSeq || state.AuthGeneration != generation
+		if stale && !meta.noGenCAS {
+			return ErrGeneration
+		}
+		if meta.noGenCAS && (stale || settings == nil) {
+			// Only removal intent crosses a projection boundary. In
+			// particular an expiry of revision N cannot remove N+1.
+			if stale && settings != nil {
+				return ErrGeneration
+			}
+			p.Inbound.ActiveLeases = slices.DeleteFunc(p.Inbound.ActiveLeases, func(l wire.Lease) bool {
+				rev, remove := meta.remove[l.LeaseID]
+				return remove && (rev == 0 || rev == l.LeaseRevision)
+			})
+			if len(p.Inbound.ActiveLeases) == len(base.Leases) {
+				if meta.committed != nil {
+					*meta.committed = base
+				}
+				return nil
+			}
+			in := base.Ports
+			for _, l := range p.Inbound.ActiveLeases {
+				in.GateListenPorts = append(in.GateListenPorts, l.ListenPort)
+			}
+			p.Inbound.DeniedTargets = ComputeDeniedTargets(in)
+			settings = &gateProjectionChange{bounds: base.Bounds, ports: base.Ports, maxTTL: base.Config.MaxTTL}
+		} else {
+			p.Inbound.ActiveLeases = leases
+			p.Inbound.DeniedTargets = denied
+			if !meta.noGenCAS && len(leases) > 0 {
+				p.Inbound.GlobalSourceFilter = leases[0].SourceFilters[0]
+			}
+		}
+		if settings != nil && settings.maxTTL != 0 && plan != nil && settings.maxTTL != plan.config.Inbound.MaxTTL {
+			plan = new(*plan)
+			plan.config.Inbound.MaxTTL = settings.maxTTL
+		}
+		err := m.apply(ctx, reqID, state.AuthGeneration, p, policyChange{
+			policy: plan, reduction: meta.noGenCAS, fromGate: true, gates: settings, gateBase: base, gateResult: meta.committed,
+		})
+		if meta.closeBase != nil && errors.Is(err, ErrGeneration) {
+			m.mu.Lock()
+			current := m.gateProjection.Load()
+			sameRun := m.child == watch.proof.Original
+			detached := current == nil || current.Registry != meta.registry
+			busy := sameRun && !m.closed && m.stopping == 0 && m.pending != nil &&
+				(m.state.Phase == "starting" || m.state.Phase == "revoking")
+			advanced := sameRun && current != nil && current != base && current.Confirmed &&
+				(replayClose || current.ConfigRevision == base.ConfigRevision && current.ConfigDigest == base.ConfigDigest)
+			m.mu.Unlock()
+			switch {
+			case busy || advanced:
+				return errGatePublishBusy
+			case !sameRun || detached:
+				return ErrStopped
+			}
+		}
+		if meta.noGenCAS && meta.closeBase == nil && errors.Is(err, ErrGeneration) && m.gateProjection.Load() != base {
 			continue
 		}
 		return err

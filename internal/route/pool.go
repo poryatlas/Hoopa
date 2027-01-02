@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/store"
@@ -225,7 +226,7 @@ func ValidatePoolsWithTailscale(pools []Pool, routes []Route, subscriptions map[
 // with deterministic alphabetical order among peers.
 func TopologicalPools(pools []Pool) ([]Pool, error) {
 	sorted := slices.Clone(pools)
-	slices.SortFunc(sorted, func(a, b Pool) int { return strings.Compare(a.Name, b.Name) })
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 	byName := make(map[string]Pool, len(sorted))
 	for _, p := range sorted {
 		byName[p.Name] = p

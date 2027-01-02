@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -1079,14 +1080,12 @@ func evaluateDERPRegionsSlow(samples []DERPRegionSlowSample, currentGen uint64, 
 	}
 	for _, gen := range sortedKeys(byGen) {
 		list := byGen[gen]
-		slices.SortFunc(list, func(a, b DERPRegionSlowSample) int {
-			if a.ObservedAt.Before(b.ObservedAt) {
-				return -1
+		sort.Slice(list, func(i, j int) bool {
+			a, b := list[i], list[j]
+			if !a.ObservedAt.Equal(b.ObservedAt) {
+				return a.ObservedAt.Before(b.ObservedAt)
 			}
-			if a.ObservedAt.After(b.ObservedAt) {
-				return 1
-			}
-			return cmp.Compare(a.RegionID, b.RegionID)
+			return a.RegionID < b.RegionID
 		})
 		// Sliding 5-minute window across distinct regions in this generation.
 		for start := 0; start < len(list); start++ {
@@ -2061,9 +2060,7 @@ func (t *IncidentTracker) ActivePathDegradations(now time.Time) []PathTransition
 			DurationSec:           dur,
 		})
 	}
-	slices.SortFunc(out, func(a, b PathTransitionEvidence) int {
-		return cmp.Compare(a.PeerAlias, b.PeerAlias)
-	})
+	sort.Slice(out, func(i, j int) bool { return out[i].PeerAlias < out[j].PeerAlias })
 	return out
 }
 
@@ -2097,9 +2094,7 @@ func (t *IncidentTracker) PeerRTTHighEvidence(gen uint64) []PeerRTTHighEvidence 
 			ComparablePeersStable: stableComparable,
 		})
 	}
-	slices.SortFunc(out, func(a, b PeerRTTHighEvidence) int {
-		return cmp.Compare(a.PeerAlias, b.PeerAlias)
-	})
+	sort.Slice(out, func(i, j int) bool { return out[i].PeerAlias < out[j].PeerAlias })
 	return out
 }
 

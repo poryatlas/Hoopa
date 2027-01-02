@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -67,7 +68,18 @@ type RingInboundConfig struct {
 	MaxTTL      time.Duration `yaml:"max_ttl"`
 	WarnBefore  time.Duration `yaml:"warn_before"`
 	RingSources `yaml:",inline"`
-	Presets     map[string]RingPreset `yaml:"presets"`
+	Presets     map[string]RingPreset  `yaml:"presets"`
+	Services    map[string]RingService `yaml:"services"`
+}
+
+// RingService describes an endpoint only. Neither approval nor an active
+// lease can be inferred from a declaration, including when resume is enabled.
+type RingService struct {
+	Protocol    string `yaml:"protocol"`
+	Port        uint16 `yaml:"port"`
+	Target      string `yaml:"target"`
+	Resume      string `yaml:"resume"`
+	RingSources `yaml:",inline"`
 }
 
 type RingPreset struct {
@@ -129,7 +141,7 @@ func DefaultRingConfig() RingConfiguration {
 		SchemaVersion: "v2",
 		Node:          RingNodeConfig{Hostname: "hoopa-ring", IdentityMode: "persistent"},
 		Outbound:      RingOutboundConfig{PolicyMode: "all_visible", AllowedPeers: []string{}, Aliases: map[string]string{}},
-		Inbound:       RingInboundConfig{DefaultTTL: 2 * time.Hour, MaxTTL: 12 * time.Hour, WarnBefore: 15 * time.Minute, Presets: map[string]RingPreset{}},
+		Inbound:       RingInboundConfig{DefaultTTL: 2 * time.Hour, MaxTTL: 12 * time.Hour, WarnBefore: 15 * time.Minute, Presets: map[string]RingPreset{}, Services: map[string]RingService{}},
 		Relay:         RingRelayConfig{StaticEndpoints: []string{}},
 		Schedule:      RingScheduleConfig{Timezone: "UTC", MaxSession: 12 * time.Hour, Windows: []RingWindow{}},
 		Diagnostics:   RingDiagnosticsConfig{Passive: true, Alerts: false},
@@ -223,7 +235,7 @@ func checkRingYAML(n *yaml.Node, path string) error {
 				return ringInvalid(RingConfigFile, "use plain string keys")
 			}
 			part := key.Value
-			if path == "outbound.aliases" || path == "inbound.presets" {
+			if path == "outbound.aliases" || path == "inbound.presets" || path == "inbound.services" {
 				part = "*"
 			}
 			child := part
@@ -252,7 +264,7 @@ func checkRingYAML(n *yaml.Node, path string) error {
 		if tag == "!!null" {
 			return nil
 		}
-	case "node.udp_port", "relay.port", "inbound.presets.*.port":
+	case "node.udp_port", "relay.port", "inbound.presets.*.port", "inbound.services.*.port":
 		port, err := strconv.ParseUint(value, 10, 16)
 		if tag == "!!int" && err == nil && strconv.FormatUint(port, 10) == value {
 			switch path {
@@ -523,6 +535,34 @@ func (in *RingInboundConfig) normalize() error {
 		}
 		in.Presets[name] = p
 	}
+	if len(in.Services) > 64 {
+		return ringInvalid("inbound.services", "use at most 64 services")
+	}
+	const service = "inbound.services.*"
+	for name, s := range in.Services {
+		if _, preset := in.Presets[name]; preset || !ringName.MatchString(name) {
+			return ringInvalid("inbound.services", "use valid lowercase names distinct from presets")
+		}
+		if s.Protocol != "tcp" && s.Protocol != "https" {
+			return ringInvalid(service+".protocol", "specify tcp or https")
+		}
+		if s.Port == 0 {
+			return ringInvalid(service+".port", "choose a nonzero port")
+		}
+		if s.Resume == "" {
+			s.Resume = "manual"
+		}
+		if s.Resume != "manual" && s.Resume != "when-authorized" {
+			return ringInvalid(service+".resume", "use manual or when-authorized")
+		}
+		if s.State() != "restricted" {
+			return ringInvalid(service, "specify at least one allowed peer or tag")
+		}
+		if err := s.RingSources.validate(service); err != nil {
+			return err
+		}
+		in.Services[name] = s
+	}
 	return nil
 }
 
@@ -542,16 +582,35 @@ func (c RingConfiguration) ValidateRingTargets(reserved ...uint16) error {
 		denied[port] = true
 	}
 	for _, p := range c.Inbound.Presets {
+		if denied[p.Port] {
+			return ringReserved("inbound.presets.*.port")
+		}
 		denied[p.Port] = true
 	}
-	const path = "inbound.presets.*.target"
-	for _, p := range c.Inbound.Presets {
-		ap, err := netip.ParseAddrPort(p.Target)
-		if err != nil || ap.Port() == 0 || (ap.Addr().String() != "127.0.0.1" && ap.Addr().String() != "::1") || ap.String() != p.Target {
+	for _, s := range c.Inbound.Services {
+		if denied[s.Port] {
+			return ringReserved("inbound.services.*.port")
+		}
+		denied[s.Port] = true
+	}
+	check := func(path, target string) error {
+		ap, err := netip.ParseAddrPort(target)
+		if err != nil || ap.Port() == 0 || (ap.Addr().String() != "127.0.0.1" && ap.Addr().String() != "::1") || ap.String() != target {
 			return ringInvalid(path, "use 127.0.0.1:port or [::1]:port")
 		}
 		if denied[ap.Port()] {
 			return ringReserved(path)
+		}
+		return nil
+	}
+	for _, p := range c.Inbound.Presets {
+		if err := check("inbound.presets.*.target", p.Target); err != nil {
+			return err
+		}
+	}
+	for _, s := range c.Inbound.Services {
+		if err := check("inbound.services.*.target", s.Target); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -630,7 +689,7 @@ func (s *RingScheduleConfig) normalize(root ringBits, nodes *yaml.Node) (bool, e
 		if len(w.Days) == 0 || len(w.Days) > 7 {
 			return false, ringInvalid(path+"[].days", "choose distinct weekdays")
 		}
-		slices.SortFunc(w.Days, func(a, b string) int { return slices.Index(days, a) - slices.Index(days, b) })
+		sort.Slice(w.Days, func(i, j int) bool { return slices.Index(days, w.Days[i]) < slices.Index(days, w.Days[j]) })
 		for j, d := range w.Days {
 			day := slices.Index(days, d)
 			if day < 0 || (j > 0 && d == w.Days[j-1]) {

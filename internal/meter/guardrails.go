@@ -1,11 +1,9 @@
 package meter
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
-	"slices"
-	"strings"
+	"sort"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/store"
@@ -112,11 +110,12 @@ func QueryGuardrailWindow(ctx context.Context, db *sql.DB, now time.Time, window
 	}
 
 	sortTop := func(items []store.BreakerEvidence, limit int) []store.BreakerEvidence {
-		slices.SortFunc(items, func(a, b store.BreakerEvidence) int {
+		sort.Slice(items, func(i, j int) bool {
+			a, b := items[i], items[j]
 			if a.TotalBytes != b.TotalBytes {
-				return cmp.Compare(b.TotalBytes, a.TotalBytes)
+				return b.TotalBytes < a.TotalBytes
 			}
-			return strings.Compare(a.Key, b.Key)
+			return a.Key < b.Key
 		})
 		if len(items) > limit {
 			items = items[:limit]

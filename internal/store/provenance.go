@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 )
@@ -67,11 +68,12 @@ func (p PublicationProvenance) Canonical() (PublicationProvenance, []byte, strin
 			AllNodes:       slices.Clone(nonNilSlice(s.AllNodes)),
 		}
 	}
-	slices.SortFunc(norm.Subscriptions, func(a, b ProvenanceSubscription) int {
-		if c := strings.Compare(a.Name, b.Name); c != 0 {
-			return c
+	sort.Slice(norm.Subscriptions, func(i, j int) bool {
+		a, b := norm.Subscriptions[i], norm.Subscriptions[j]
+		if a.Name != b.Name {
+			return a.Name < b.Name
 		}
-		return strings.Compare(a.RegistrationID, b.RegistrationID)
+		return a.RegistrationID < b.RegistrationID
 	})
 	for i, r := range p.Routes {
 		norm.Routes[i] = ProvenanceRoute{
@@ -81,9 +83,7 @@ func (p PublicationProvenance) Canonical() (PublicationProvenance, []byte, strin
 			EligibleCandidates: slices.Clone(nonNilSlice(r.EligibleCandidates)),
 		}
 	}
-	slices.SortFunc(norm.Routes, func(a, b ProvenanceRoute) int {
-		return strings.Compare(a.Name, b.Name)
-	})
+	sort.Slice(norm.Routes, func(i, j int) bool { return norm.Routes[i].Name < norm.Routes[j].Name })
 	if len(p.Pools) > 0 {
 		norm.Pools = make([]ProvenancePool, len(p.Pools))
 		for i, pool := range p.Pools {
@@ -94,9 +94,7 @@ func (p PublicationProvenance) Canonical() (PublicationProvenance, []byte, strin
 				EligibleCandidates: slices.Clone(nonNilSlice(pool.EligibleCandidates)),
 			}
 		}
-		slices.SortFunc(norm.Pools, func(a, b ProvenancePool) int {
-			return strings.Compare(a.Name, b.Name)
-		})
+		sort.Slice(norm.Pools, func(i, j int) bool { return norm.Pools[i].Name < norm.Pools[j].Name })
 	}
 	raw, err := CanonicalJSON(norm)
 	if err != nil {

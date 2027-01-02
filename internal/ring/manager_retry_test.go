@@ -2,6 +2,7 @@ package ring
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,12 +17,15 @@ import (
 )
 
 type retryTestPluginStateful struct {
-	mu        sync.Mutex
-	c         *child
-	prepared  wire.Policy
-	effective wire.Capabilities
-	once      sync.Once
-	killed    atomic.Bool
+	mu         sync.Mutex
+	c          *child
+	prepared   wire.Policy
+	pending    wire.PrepareRequest
+	listeners  []wire.Lease
+	generation uint64
+	effective  wire.Capabilities
+	once       sync.Once
+	killed     atomic.Bool
 }
 
 func (f *retryTestPluginStateful) Up(context.Context, uint64, wire.UpRequest) (wire.UpResponse, error) {
@@ -30,14 +34,24 @@ func (f *retryTestPluginStateful) Up(context.Context, uint64, wire.UpRequest) (w
 
 func (f *retryTestPluginStateful) PolicyRevoke(_ context.Context, r wire.RevokeRequest) (wire.RevokeResponse, error) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pending = wire.PrepareRequest{}
 	f.effective = r.Keep
-	f.mu.Unlock()
-	return wire.RevokeResponse{Effective: r.Keep, PolicyHash: r.PolicyHash}, nil
+	f.generation = r.AuthGeneration
+	f.listeners = slices.DeleteFunc(f.listeners, func(l wire.Lease) bool {
+		return r.Terminate || !r.Keep.Inbound || slices.Contains(r.RemoveLeaseIDs, l.LeaseID)
+	})
+	ack := wire.RevokeResponse{Effective: r.Keep, PolicyHash: r.PolicyHash}
+	for _, l := range f.listeners {
+		ack.Bindings.ListenPorts = append(ack.Bindings.ListenPorts, l.ListenPort)
+	}
+	return ack, nil
 }
 
 func (f *retryTestPluginStateful) PolicyPrepare(_ context.Context, r wire.PrepareRequest) (wire.PrepareResponse, error) {
 	f.mu.Lock()
 	f.prepared = r.Policy
+	f.pending = r
 	f.mu.Unlock()
 	return wire.PrepareResponse{
 		InstanceID:     f.c.id,
@@ -51,9 +65,15 @@ func (f *retryTestPluginStateful) PolicyPrepare(_ context.Context, r wire.Prepar
 
 func (f *retryTestPluginStateful) PolicyCommit(_ context.Context, r wire.CommitRequest) (wire.CommitResponse, error) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.c.exited() || f.pending.AuthGeneration != r.AuthGeneration || f.pending.PolicyHash != r.PolicyHash {
+		return wire.CommitResponse{}, errors.New("no matching prepared policy")
+	}
 	p := f.prepared
+	f.pending = wire.PrepareRequest{}
 	f.effective = vector(p)
-	f.mu.Unlock()
+	f.generation = r.AuthGeneration
+	f.listeners = slices.Clone(p.Inbound.ActiveLeases)
 	return wire.CommitResponse{
 		InstanceID:          f.c.id,
 		AuthGeneration:      r.AuthGeneration,
@@ -62,6 +82,25 @@ func (f *retryTestPluginStateful) PolicyCommit(_ context.Context, r wire.CommitR
 		Deadline:            p.Deadline,
 		CapabilityDeadlines: wire.CapabilityDeadlines{Outbound: p.Outbound.Deadline, Inbound: p.Inbound.Deadline, Relay: p.Relay.Deadline},
 	}, nil
+}
+
+func (f *retryTestPluginStateful) InboundList(_ context.Context, generation uint64, _ wire.Page) (wire.InboundListResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.c.exited() {
+		return wire.InboundListResponse{}, nil
+	}
+	if generation != 0 && generation != f.generation {
+		return wire.InboundListResponse{}, ErrGeneration
+	}
+	var page wire.InboundListResponse
+	for _, l := range f.listeners {
+		page.Items = append(page.Items, wire.Gate{
+			LeaseID: l.LeaseID, LeaseRevision: l.LeaseRevision, GateName: l.GateName, State: "open",
+			Target: l.Target, ListenPort: l.ListenPort, ExpiresAtUnixMS: l.NotAfterUnixMS,
+		})
+	}
+	return page, nil
 }
 
 func (f *retryTestPluginStateful) Status(context.Context, uint64, bool) (wire.StatusResponse, error) {

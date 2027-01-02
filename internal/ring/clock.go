@@ -40,11 +40,26 @@ type SystemClock struct{}
 var origin = time.Now()
 
 func (SystemClock) Sample() (ClockSample, error) {
-	// CLOCK_BOOTTIME on Linux and CLOCK_MONOTONIC_RAW on Darwin.
-	boot, err := platform.BoottimeNow()
-	now := time.Now()
-	return ClockSample{now.UTC(), now.Sub(origin), boot}, err
+	// Retry a torn sample, including suspend between the two clock reads.
+	// A descheduled reader must not manufacture a short sleep on its next read.
+	for range 3 {
+		before, err := platform.BoottimeNow()
+		if err != nil {
+			return ClockSample{}, err
+		}
+		now := time.Now()
+		boot, err := platform.BoottimeNow()
+		if err != nil || boot < before {
+			return ClockSample{}, ErrClockUntrusted
+		}
+		if boot-before <= time.Millisecond {
+			return ClockSample{now.UTC(), now.Sub(origin), boot}, nil
+		}
+	}
+	return ClockSample{}, ErrClockUntrusted
 }
+
+func (SystemClock) WakeSequence() (uint64, error) { return platform.WakeSequence() }
 
 // ClockTracker is terminal on distrust or wake. Construct a new tracker
 // only after reconciliation and generation replacement. Revoke is invoked
@@ -53,6 +68,8 @@ type ClockTracker struct {
 	mu          sync.Mutex
 	clock       Clock
 	first, last ClockSample
+	watchWake   bool
+	interrupted ClockSample
 	blocked     error
 	revoke      func(error)
 }
@@ -74,19 +91,30 @@ func trusted(base, now ClockSample) bool {
 func (t *ClockTracker) check(wake bool) (ClockSample, error) {
 	t.mu.Lock()
 	if t.blocked != nil {
+		if t.watchWake && t.blocked == ErrReconcileRequired {
+			t.checkQuarantineLocked()
+		}
 		err := t.blocked
 		t.mu.Unlock()
 		return ClockSample{}, err
 	}
 	var now ClockSample
 	var err error
-	if wake {
+	if wake && !t.watchWake {
 		err = ErrReconcileRequired
 	} else {
 		now, err = t.clock.Sample()
 		now.UTC = now.UTC.UTC()
-		if err != nil || now.UTC.UnixMilli() <= 0 || now.Monotonic < 0 || now.Boot < 0 ||
-			!t.last.UTC.IsZero() && (!trusted(t.last, now) || !trusted(t.first, now)) {
+		switch {
+		case err != nil || now.UTC.UnixMilli() <= 0 || now.Monotonic < 0 || now.Boot < 0:
+			err = ErrClockUntrusted
+		case t.watchWake && !t.last.UTC.IsZero() && (wake || sleepGap(t.first, now).Abs() >= wakeThreshold):
+			err = ErrClockUntrusted
+			if sleepGap(t.first, now) > time.Millisecond && consistentWake(t.last, now) && consistentWake(t.first, now) {
+				t.interrupted = now
+				err = ErrReconcileRequired
+			}
+		case wake || !t.last.UTC.IsZero() && (!trusted(t.last, now) || !trusted(t.first, now)):
 			err = ErrClockUntrusted
 		}
 	}
@@ -108,6 +136,10 @@ func (t *ClockTracker) check(wake bool) (ClockSample, error) {
 
 func (t *ClockTracker) Wake()        { t.check(true) }
 func (t *ClockTracker) Check() error { _, err := t.check(false); return err }
+
+// Sample lets a Gate registry inherit the manager's original clock fence.
+// A stale timer cannot follow a replacement child onto its fresh tracker.
+func (t *ClockTracker) Sample() (ClockSample, error) { return t.check(false) }
 
 // EffectiveDeadline captures UTC, monotonic and suspend-aware ends. Always
 // retain the original bound; recomputing it after a correction could extend it.
@@ -199,7 +231,7 @@ func (t *ClockTracker) Heartbeat(generation, seq uint64) (wire.RenewRequest, Eff
 	if err != nil {
 		return wire.RenewRequest{}, EffectiveDeadline{}, err
 	}
-	return wire.RenewRequest{AuthGeneration: generation, HeartbeatSeq: seq, Challenge: wire.NewID(), TTLMS: d.TTLMS, NotAfterUnixMS: d.NotAfterUnixMS}, bound, nil
+	return wire.RenewRequest{AuthGeneration: generation, HeartbeatSeq: seq, Challenge: wire.NewChallenge(seq), TTLMS: d.TTLMS, NotAfterUnixMS: d.NotAfterUnixMS}, bound, nil
 }
 
 // Liveness is owned by the supervisor's serialized renewal loop. Its first

@@ -263,3 +263,62 @@ func TestNormalizeRingDomain(t *testing.T) {
 		}
 	}
 }
+
+func TestRingSchemaServices(t *testing.T) {
+	const service = `protocol: https, port: 443, target: "127.0.0.1:3773", allow_peers: [phone]`
+	const body = "mode: inbound-only\ninbound:\n  services:\n    web: {" + service + "}\n"
+	c := mustRingConfig(t, body)
+	s := c.Inbound.Services["web"]
+	if s.Protocol != "https" || s.Port != 443 || s.Resume != "manual" || s.State() != "restricted" || len(c.Inbound.Presets) != 0 {
+		t.Fatalf("unexpected service: %+v", s)
+	}
+	tcp := mustRingConfig(t, strings.Replace(body, service, `protocol: tcp, port: 443, target: "[::1]:3773", allow_tags: [tag:ops], resume: when-authorized`, 1))
+	if tcp.Inbound.Services["web"].Protocol != "tcp" || tcp.Inbound.Services["web"].Resume != "when-authorized" {
+		t.Fatal("port changed the explicit protocol or resume policy")
+	}
+	if RingConfigDigest(c) == RingConfigDigest(tcp) {
+		t.Fatal("service change did not alter desired digest")
+	}
+	for _, invalid := range []string{
+		"protocol: http", "protocol: HTTPS", "protocol: true", "protocol: ''", "protocol: null",
+		"port: 0", "port: 0443", "port: '443'", "port: 8443.0", "port: 65536",
+		"target: localhost:3773", "target: '127.0.0.2:3773'", "target: 'http://127.0.0.1:3773'",
+		"allow_peers: []", "allow_peers: null", "allow_peers: ['*']", "allow_peers: [phone, phone]",
+		"allow_tags: [ops]", "allow_tags: []", "allow_peers: [12]",
+	} {
+		field, _, _ := strings.Cut(invalid, ":")
+		start := strings.Index(service, "allow_peers:")
+		if i := strings.Index(service, field+":"); i >= 0 {
+			start = i
+		}
+		old, _, _ := strings.Cut(service[start:], ", ")
+		expectRingError(t, ringHeader+strings.Replace(body, old, invalid, 1), "invalid_ring_config")
+	}
+	for _, extra := range []string{"resume: automatic", "resume: null", "resume: ''", "ttl: 0", "ttl: 1m", "path: /", "sensitive: value"} {
+		expectRingError(t, ringHeader+strings.Replace(body, service, service+", "+extra, 1), "invalid_ring_config")
+	}
+	for _, drop := range []string{"protocol: https, ", "port: 443, ", `target: "127.0.0.1:3773", `, ", allow_peers: [phone]"} {
+		expectRingError(t, ringHeader+strings.Replace(body, drop, "", 1), "invalid_ring_config")
+	}
+	expectRingError(t, ringHeader+strings.Replace(body, "web:", "Bad:", 1), "invalid_ring_config")
+	expectRingError(t, ringHeader+body+"  presets: {web: {port: 8080, target: '127.0.0.1:22'}}", "invalid_ring_config")
+	for _, tail := range []string{
+		"    other: {" + service + "}",
+		"  presets: {gate: {port: 443, target: '127.0.0.1:22'}}",
+		"  presets: {gate: {port: 22, target: '127.0.0.1:443'}}",
+		"  presets: {gate: {port: 3773, target: '127.0.0.1:22'}}",
+		"relay: {port: 3773}", "node: {udp_port: 3773}",
+	} {
+		expectRingError(t, ringHeader+body+tail, "reserved_port")
+	}
+	for _, port := range []uint16{443, 3773} {
+		if err := c.ValidateRingTargets(port); err == nil {
+			t.Fatalf("reserved port %d accepted", port)
+		}
+	}
+	// Omitting a source layer and explicitly denying everyone are distinct.
+	deny := mustRingConfig(t, strings.Replace(body, "inbound:\n", "inbound:\n  allow_peers: []\n", 1))
+	if RingConfigDigest(deny) == RingConfigDigest(c) || deny.Inbound.State() != "empty_deny_all" {
+		t.Fatal("lost inherited deny-all layer")
+	}
+}
