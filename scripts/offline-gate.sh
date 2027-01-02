@@ -1,30 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Authoritative Tier 1 offline gate for dual-module Hoopa (v1.0 / Feature 006).
+# Authoritative Tier 1 offline gate for dual-module Hoopa (v1.0 / Feature 007).
 # Enforces Go 1.27.4, GOWORK=off, zero Tailscale deps in root module, release
 # omit tags on hoopa-ring, OS-aware Tier 1 evidence checks, and 4-target builds.
 
 ROOT_DIR=$(cd "$(dirname "$0")/.." && pwd)
+tier1_json_out=${HOOPA_TIER1_JSON_OUT:-}
+if [[ -n "$tier1_json_out" && "$tier1_json_out" != /* ]]; then
+  tier1_json_out="$PWD/$tier1_json_out"
+fi
 cd "$ROOT_DIR"
-
-GO_BIN="${GO:-go}"
-HOST_OS=$("$GO_BIN" env GOHOSTOS)
-RING_RELEASE_TAGS="ts_omit_serve,ts_omit_acme,ts_omit_ssh,ts_omit_webclient,ts_omit_drive,ts_omit_taildrop,ts_omit_useexitnode,ts_omit_advertiseexitnode,ts_omit_exitnodehealth,ts_omit_useroutes,ts_omit_advertiseroutes,ts_omit_logtail,ts_omit_netlog,ts_omit_useproxy"
 
 export GOWORK=off
 export GOTOOLCHAIN=local
 export GOPROXY=off
 export GOSUMDB=off
+GO_BIN="${GO:-go}"
+HOST_OS=$("$GO_BIN" env GOHOSTOS)
+HOST_ARCH=$("$GO_BIN" env GOHOSTARCH)
+RING_RELEASE_TAGS=$(python3 "$ROOT_DIR/scripts/package-ring.py" --tags)
 
-if [ -e go.work ] || [ -e go.work.sum ]; then
-  echo "ERROR: forbidden go.work file present at repository root" >&2
+if [[ -n $(find . -name .git -prune -o \( -name go.work -o -name go.work.sum \) -print) ]]; then
+  echo "ERROR: forbidden Go workspace file in repository" >&2
   exit 1
 fi
 
 go_ver=$("$GO_BIN" version)
 case "$go_ver" in
-  *"go1.27.4"*) ;;
+  *" go1.27.4 "*) ;;
   *)
     echo "ERROR: expected go1.27.4, got: $go_ver" >&2
     exit 1
@@ -43,6 +47,28 @@ case "$RING_GOMODCACHE" in
     exit 1
     ;;
 esac
+
+if [[ "$HOST_OS" == darwin ]]; then
+  cores=$(sysctl -n hw.ncpu 2>/dev/null) || cores=2
+else
+  cores=$(nproc 2>/dev/null) || cores=2
+fi
+if [[ "$cores" == 0 ]]; then
+  cores=1
+elif [[ ! "$cores" =~ ^[1-9][0-9]*$ ]]; then
+  cores=2
+fi
+default_parallel=$((cores < 4 ? cores : 4))
+TEST_PARALLEL=${HOOPA_TEST_PARALLEL:-$default_parallel}
+BUILD_PARALLEL=${HOOPA_BUILD_PARALLEL:-$default_parallel}
+if [[ ! "$TEST_PARALLEL" =~ ^[1-9][0-9]*$ || ! "$BUILD_PARALLEL" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: HOOPA_TEST_PARALLEL and HOOPA_BUILD_PARALLEL must be positive integers" >&2
+  exit 1
+fi
+# There are only four build targets.
+if [[ "$BUILD_PARALLEL" != [1-4] ]]; then
+  BUILD_PARALLEL=4
+fi
 
 echo "==> Checking git diff hygiene"
 git diff --check
@@ -68,6 +94,11 @@ if grep -Eq 'tailscale\.com|plugins/hoopa-ring' go.mod vendor/modules.txt; then
   echo "ERROR: forbidden tailscale.com or plugin reference in root go.mod/vendor" >&2
   exit 1
 fi
+imports=$("$GO_BIN" list -mod=vendor -deps -test ./...)
+if grep -Eq '^(tailscale\.com|github\.com/poryatlas/hoopa/plugins/hoopa-ring)(/|$)' <<<"$imports"; then
+  echo "ERROR: root tests or packages import the companion module or Tailscale" >&2
+  exit 1
+fi
 "$GO_BIN" vet -mod=vendor ./...
 
 echo "==> Running root Tier 1 (-race, --os $HOST_OS)"
@@ -87,30 +118,83 @@ fi
 
 tier2_pattern=$(python3 scripts/check-test-evidence.py --tier2-pattern --os "$HOST_OS")
 rc=0
-"$GO_BIN" test -mod=vendor -p=1 -count=1 -race -timeout=20m -json ./... -skip "$tier2_pattern" >"$WORK_DIR/tier1-$HOST_OS.json" || rc=$?
+"$GO_BIN" test -mod=vendor -p="$TEST_PARALLEL" -count=1 -race -timeout=20m -json ./... -skip "$tier2_pattern" >"$WORK_DIR/tier1-$HOST_OS.json" || rc=$?
 python3 scripts/check-test-evidence.py --mode tier1 --os "$HOST_OS" --rc "$rc" "$WORK_DIR/tier1-$HOST_OS.json"
 
-echo "==> Verifying plugin module offline (default & release omit tags)"
+if [[ -n "$tier1_json_out" ]]; then
+  (
+    parent=$(dirname "$tier1_json_out")
+    mkdir -p "$parent"
+    if [[ -d "$tier1_json_out" ]]; then
+      echo "ERROR: HOOPA_TIER1_JSON_OUT must name a file" >&2
+      exit 1
+    fi
+    json_tmp=$(mktemp "$parent/.hoopa-tier1.XXXXXX")
+    trap 'rm -f "$json_tmp"' EXIT
+    cp "$WORK_DIR/tier1-$HOST_OS.json" "$json_tmp"
+    mv -f "$json_tmp" "$tier1_json_out"
+  )
+fi
+
+echo "==> Verifying plugin module offline"
 (
   cd plugins/hoopa-ring
   GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" mod verify
   GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" vet -mod=readonly ./...
-  GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -race -count=1 ./...
-  GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -race -count=1 -tags "$RING_RELEASE_TAGS" ./...
 )
 
-echo "==> Cross-building 4 targets (CGO_ENABLED=0) & checking binary metadata"
-EMPTY_CACHE="$WORK_DIR/empty-modcache"
-mkdir -p "$EMPTY_CACHE"
-for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
-  os="${target%/*}"
-  arch="${target#*/}"
+plugin_pids=()
+(
+  echo "==> Running plugin race tests (default tags)"
+  cd plugins/hoopa-ring
+  GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -race -count=1 ./...
+) >"$WORK_DIR/plugin-default.log" 2>&1 &
+plugin_pids+=("$!")
+(
+  echo "==> Running plugin race tests (release omit tags)"
+  cd plugins/hoopa-ring
+  GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -race -count=1 -tags "$RING_RELEASE_TAGS" ./...
+) >"$WORK_DIR/plugin-release.log" 2>&1 &
+plugin_pids+=("$!")
+(
+  echo "==> Exercising authenticated cross-module UDS and stalled-backend exit"
+  (
+    cd plugins/hoopa-ring
+    GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -race -c -tags "$RING_RELEASE_TAGS" -o "$WORK_DIR/child.test" ./internal/ipc
+  )
+  HOOPA_RING_IPC_TEST_BINARY="$WORK_DIR/child.test" "$GO_BIN" test -mod=vendor -race -count=1 -run '^TestGoldenCrossModuleUDS$' ./internal/ring/wire
+) >"$WORK_DIR/plugin-uds.log" 2>&1 &
+plugin_pids+=("$!")
+
+wait_for_jobs() {
+  local pid status=0
+  for pid in "$@"; do
+    wait "$pid" || status=$?
+  done
+  return "$status"
+}
+
+plugin_status=0
+wait_for_jobs "${plugin_pids[@]}" || plugin_status=$?
+cat "$WORK_DIR/plugin-default.log" "$WORK_DIR/plugin-release.log" "$WORK_DIR/plugin-uds.log"
+if ((plugin_status != 0)); then
+  exit "$plugin_status"
+fi
+
+build_target() {
+  local target=$1
+  local os="${target%/*}" arch="${target#*/}"
+  local root_out ring_out metadata
+  local EMPTY_CACHE="$WORK_DIR/empty-modcache/$target"
+  echo "==> Checking builds for $target"
+  mkdir -p "$EMPTY_CACHE"
   root_out="$WORK_DIR/hoopa-$os-$arch"
   ring_out="$WORK_DIR/hoopa-ring-$os-$arch"
 
   GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 GOMODCACHE="$EMPTY_CACHE" \
     "$GO_BIN" build -mod=vendor -trimpath -buildvcs=false -ldflags="-s -w" -o "$root_out" ./cmd/hoopa
-  if "$GO_BIN" version -m "$root_out" | grep -Eq 'tailscale\.com|plugins/hoopa-ring'; then
+  metadata=$("$GO_BIN" version -m "$root_out")
+  if grep -Eq 'tailscale\.com|plugins/hoopa-ring' <<<"$metadata"; then
     echo "ERROR: root binary for $target linked forbidden Tailscale/plugin dependency" >&2
     exit 1
   fi
@@ -118,12 +202,34 @@ for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
   (
     cd plugins/hoopa-ring
     GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 GOMODCACHE="$RING_GOMODCACHE" \
-      "$GO_BIN" build -mod=readonly -trimpath -buildvcs=false -tags "$RING_RELEASE_TAGS" -ldflags="-s -w" -o "$ring_out" ./cmd/hoopa-ring
+      "$GO_BIN" build -mod=readonly -trimpath -buildvcs=false -tags "$RING_RELEASE_TAGS" -ldflags="-s -w -X main.BuildTags=$RING_RELEASE_TAGS" -o "$ring_out" ./cmd/hoopa-ring
   )
-  if ! "$GO_BIN" version -m "$ring_out" | grep -Eq 'tailscale\.com[[:space:]]+v1\.106\.8'; then
+  metadata=$("$GO_BIN" version -m "$ring_out")
+  if ! grep -Eq "^[[:space:]]*build[[:space:]]+-tags=$RING_RELEASE_TAGS$" <<<"$metadata" || ! grep -Eq 'tailscale\.com[[:space:]]+v1\.106\.8' <<<"$metadata"; then
     echo "ERROR: plugin binary for $target missing tailscale.com v1.106.8 metadata" >&2
     exit 1
   fi
+  if [[ "$target" == "$HOST_OS/$HOST_ARCH" ]]; then
+    python3 scripts/package-ring.py "$ring_out" "$target"
+  fi
+}
+
+echo "==> Cross-building 4 targets (CGO_ENABLED=0) & checking binary metadata"
+targets=(linux/amd64 linux/arm64 darwin/arm64 darwin/amd64)
+build_status=0
+for ((first=0; first<${#targets[@]}; first+=BUILD_PARALLEL)); do
+  build_pids=()
+  for target in "${targets[@]:first:BUILD_PARALLEL}"; do
+    build_target "$target" >"$WORK_DIR/build-${target//\//-}.log" 2>&1 &
+    build_pids+=("$!")
+  done
+  wait_for_jobs "${build_pids[@]}" || build_status=$?
 done
+for target in "${targets[@]}"; do
+  cat "$WORK_DIR/build-${target//\//-}.log"
+done
+if ((build_status != 0)); then
+  exit "$build_status"
+fi
 
 echo "Tier 1 Offline Gate PASSED (host=$HOST_OS, 4 targets compiled; Tiers 2-4 unexecuted here)."

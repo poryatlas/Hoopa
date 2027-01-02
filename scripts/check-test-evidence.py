@@ -23,6 +23,20 @@ DOCTOR_REPORT_CASES = (
 # must match exactly, so a passing parent and its child never stand in for each other.
 TIER1_COMMON = (
     ("internal/ring", "TestRingIsolation"),
+    ("internal/ring", "TestIngressServiceHTTPS"),
+    ("internal/ring", "TestIngressTemporaryHTTPS"),
+    ("internal/ring", "TestIngressPendingService"),
+    ("internal/ring", "TestIngressStopPendingRecovery"),
+    ("internal/ring", "TestIngressRotationAcross36Hours"),
+    ("internal/ring", "TestIngressRotationConcurrentPause"),
+    ("internal/ring", "TestRingLimitsCrashRecovery"),
+    ("internal/ring", "TestWakeServiceResumePolicy"),
+    ("internal/store", "TestRingServiceRecordDamage"),
+    ("internal/daemon", "TestRingConfigFirstCommitWithoutCore"),
+    ("internal/daemon", "TestRingConfigGlobalCommitPoint"),
+    ("internal/daemon", "TestRingIngressStrictRoutesAndApprovals"),
+    ("internal/cli", "TestRingIngressOfflinePreviews"),
+    ("internal/deps", "TestDepsRingOfflineMigration"),
     ("internal/ring", "TestRingPrecedence"),
     ("internal/ring", "TestRingSchedule"),
     ("internal/ring", "TestRingBridge*"),
@@ -230,7 +244,9 @@ TIER2_RING = (
     ("internal/daemon", "TestControlAPIBindAndAuth*"),
     ("internal/daemon", "TestUS1RingReach*"),
     ("internal/daemon", "TestUS2RingSecurity*"),
-    ("internal/daemon", "TestUS3RingGateRelay*"),
+    ("internal/daemon", "TestUS3RingGateRelay"),
+    ("internal/daemon", "TestUS3RingGateRelayTCPService"),
+    ("internal/daemon", "TestUS3RingGateRelayInboundServiceWithoutMihomo"),
     ("internal/daemon", "TestRingDoctorL6RealMihomo*"),
     ("internal/daemon", "TestUS5CrossPlatform*"),
 )
@@ -258,7 +274,9 @@ TIER3_LINUX = (
     ("internal/daemon", "TestControlAPIBindAndAuth*"),
     ("internal/daemon", "TestUS1RingReach*"),
     ("internal/daemon", "TestUS2RingSecurity*"),
-    ("internal/daemon", "TestUS3RingGateRelay*"),
+    ("internal/daemon", "TestUS3RingGateRelay"),
+    ("internal/daemon", "TestUS3RingGateRelayTCPService"),
+    ("internal/daemon", "TestUS3RingGateRelayInboundServiceWithoutMihomo"),
     ("internal/daemon", "TestUS5CrossPlatform*"),
 )
 
@@ -270,7 +288,9 @@ TIER3_DARWIN = (
     ("internal/daemon", "TestControlAPIBindAndAuth*"),
     ("internal/daemon", "TestUS1RingReach*"),
     ("internal/daemon", "TestUS2RingSecurity*"),
-    ("internal/daemon", "TestUS3RingGateRelay*"),
+    ("internal/daemon", "TestUS3RingGateRelay"),
+    ("internal/daemon", "TestUS3RingGateRelayTCPService"),
+    ("internal/daemon", "TestUS3RingGateRelayInboundServiceWithoutMihomo"),
     ("internal/daemon", "TestUS5CrossPlatform*"),
 )
 
@@ -370,8 +390,25 @@ def diagnostic_location(package, output):
     return None
 
 
+def read_events(path, errors):
+    try:
+        with path.open("rb") as evidence:
+            for raw_bytes in evidence:
+                try:
+                    raw = raw_bytes.decode("utf-8").strip()
+                    if raw:
+                        yield json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    yield None
+    except OSError as error:
+        errors.append(str(error))
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="With --mode, provide one or more Go test JSON paths.",
+    )
     operation = parser.add_mutually_exclusive_group(required=True)
     operation.add_argument(
         "--mode",
@@ -383,7 +420,9 @@ def main():
                            help="print the Go test -skip pattern for non-Ring Tier 2 runs without RING_GOMODCACHE")
     parser.add_argument("--os", dest="target_os", choices=("linux", "darwin"), default=default_host_os())
     parser.add_argument("--rc", type=int, default=0)
-    parser.add_argument("json_path", type=Path, nargs="?")
+    # Pattern queries need no evidence paths, while validation requires at least one.
+    operation_args, _ = parser.parse_known_args()
+    parser.add_argument("json_paths", type=Path, nargs="+" if operation_args.mode else "*")
     args = parser.parse_args()
 
     tier2_pattern = tier2_all_pattern()
@@ -393,8 +432,6 @@ def main():
     if args.tier2_non_ring_skip_pattern:
         print(tier2_non_ring_skip_pattern(args.target_os).pattern)
         return 0
-    if args.json_path is None:
-        parser.error("json_path is required with --mode")
 
     required = select_required_groups(args.mode, args.target_os)
     groups = []
@@ -406,35 +443,19 @@ def main():
     skips = Counter()
     package_failures = []
     all_failures = []
-    locations = {}
     all_skips = []
-    unexpected_tier2 = []
+    unexpected_tier2 = set()
     invalid_lines = 0
     failure_status = args.rc if 1 <= args.rc <= 255 else 1
     errors = []
     if args.rc != 0:
         errors.append(f"go test exited with status {args.rc}")
 
-    try:
-        evidence = args.json_path.open("rb")
-    except OSError as error:
-        for message in errors + [str(error)]:
-            report_error(message)
-        return failure_status
-
-    with evidence:
-        for raw_bytes in evidence:
-            try:
-                raw = raw_bytes.decode("utf-8").strip()
-            except UnicodeDecodeError:
-                invalid_lines += 1
-                continue
-            if not raw:
-                continue
-            try:
-                event = json.loads(raw)
-            except json.JSONDecodeError:
-                event = None
+    for path in args.json_paths:
+        locations = {}
+        started_packages = Counter()
+        running_tests = Counter()
+        for event in read_events(path, errors):
             if not isinstance(event, dict):
                 invalid_lines += 1
                 continue
@@ -443,30 +464,70 @@ def main():
             if not isinstance(action, str) or action not in VALID_ACTIONS:
                 invalid_lines += 1
                 continue
-            if action == "build-fail":
-                import_path = event.get("ImportPath") or event.get("Package") or "<build>"
-                package_failures.append(str(import_path))
+            if "Elapsed" in event:
+                elapsed = event["Elapsed"]
+                if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool):
+                    invalid_lines += 1
+                    continue
+            if "Time" in event and not isinstance(event["Time"], str):
+                invalid_lines += 1
                 continue
+            package = event.get("Package", "")
+            test = event.get("Test", "")
+            if not isinstance(package, str) or not isinstance(test, str):
+                invalid_lines += 1
+                continue
+            if action in ("build-output", "build-fail"):
+                import_path = event.get("ImportPath")
+                if test or not isinstance(import_path, str) or not import_path:
+                    invalid_lines += 1
+                elif action == "build-fail":
+                    package_failures.append(import_path)
+                elif not isinstance(event.get("Output"), str):
+                    invalid_lines += 1
+                continue
+            if not package:
+                invalid_lines += 1
+                continue
+            if action == "start":
+                if test:
+                    invalid_lines += 1
+                else:
+                    started_packages[package] += 1
+                continue
+            if action == "output" and not isinstance(event.get("Output"), str):
+                invalid_lines += 1
+                continue
+            if action in ("run", "pause", "cont", "bench") and not test:
+                invalid_lines += 1
+                continue
+            top_level = test.partition("/")[0]
+            if (
+                args.mode == "tier1"
+                and test
+                and tier2_pattern.fullmatch(top_level)
+            ):
+                unexpected_tier2.add(f"{package}:{test}")
             if action == "output":
-                package, test = event.get("Package"), event.get("Test")
-                location = diagnostic_location(package, event.get("Output"))
-                if location and isinstance(test, str) and test:
+                location = diagnostic_location(package, event["Output"])
+                if location and test:
                     recent = locations.setdefault((package, test), [])
                     if location not in recent:
                         recent.append(location)
                         del recent[:-5]
                 continue
+            if action == "run":
+                running_tests[(package, test)] += 1
             if action not in ("pass", "fail", "skip"):
                 continue
-            package = event.get("Package")
-            test = event.get("Test", "")
-            if not isinstance(package, str) or not isinstance(test, str):
-                invalid_lines += 1
-                continue
             if not test:
+                if started_packages[package] > 0:
+                    started_packages[package] -= 1
                 if action == "fail":
                     package_failures.append(package)
                 continue
+            if running_tests[(package, test)] > 0:
+                running_tests[(package, test)] -= 1
             recent = locations.pop((package, test), [])
             if action == "fail":
                 suffix = " (diagnostics at " + ", ".join(recent) + ")" if recent else ""
@@ -475,12 +536,6 @@ def main():
             if action == "skip":
                 all_skips.append(f"{package}:{test}")
 
-            top_level = test.partition("/")[0]
-            if (
-                args.mode == "tier1" and action == "pass"
-                and test == top_level and tier2_pattern.fullmatch(test)
-            ):
-                unexpected_tier2.append(f"{package}:{test}")
             for required_package, label, pattern in groups:
                 if package != required_package:
                     continue
@@ -489,6 +544,14 @@ def main():
                         skips[label] += 1
                 elif pattern.fullmatch(test):
                     passes[label] += 1
+        incomplete_tests = sorted(key for key, count in running_tests.items() if count > 0)
+        if incomplete_tests:
+            incomplete = ", ".join(f"{package}:{test}" for package, test in incomplete_tests[:20])
+            errors.append("incomplete/truncated test runs: " + incomplete)
+        incomplete_packages = sorted(key for key, count in started_packages.items() if count > 0)
+        if incomplete_packages:
+            incomplete = ", ".join(incomplete_packages[:20])
+            errors.append(f"incomplete/truncated package runs: {incomplete} ({path.name})")
 
     if invalid_lines:
         errors.append(f"invalid Go test JSON lines: {invalid_lines}")
@@ -508,7 +571,7 @@ def main():
     if all_skips:
         errors.append("unexpected skipped tests: " + ", ".join(all_skips[:20]))
     if unexpected_tier2:
-        errors.append("unexpected Tier 2 tests in Tier 1 evidence: " + ", ".join(unexpected_tier2[:20]))
+        errors.append("unexpected Tier 2 tests in Tier 1 evidence: " + ", ".join(sorted(unexpected_tier2)[:20]))
     for _, label, _ in groups:
         print(f"{label}: pass={passes[label]} skip={skips[label]}")
         if passes[label] == 0:
