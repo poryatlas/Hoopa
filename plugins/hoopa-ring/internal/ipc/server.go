@@ -94,6 +94,9 @@ func Run(ctx context.Context, dir, version string, node Backend, hooks Hooks) er
 		return err
 	}
 	s.instance = encode(b.Instance[:])
+	s.mu.Lock()
+	s.publishAdmissionLocked(s.clock.last)
+	s.mu.Unlock()
 	if s.hooks.OnBootstrap != nil {
 		s.hooks.OnBootstrap(s.instance)
 	}
@@ -119,6 +122,8 @@ func Run(ctx context.Context, dir, version string, node Backend, hooks Hooks) er
 	if s.liveTimer != nil {
 		s.liveTimer.Stop()
 	}
+	s.closing = true
+	s.publishAdmissionLocked(s.clock.last)
 	s.erase()
 	_, _ = s.narrow(Capabilities{}, nil, nil)
 	s.mu.Unlock()
@@ -268,6 +273,7 @@ func (s *Server) connection(c net.Conn, id uint64, data bool, timer *time.Timer)
 			response := s.process(a, r, raw, rec, code, now)
 			if response.exit {
 				s.closing = true
+				s.publishAdmissionLocked(now)
 				// Leave time to flush the final receipt without allowing a blocked
 				// writer to postpone the independent teardown watchdog.
 				time.AfterFunc(100*time.Millisecond, s.stop)
@@ -490,6 +496,7 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 			s.cancel = cancel
 			s.advanceGeneration(a.gen)
 			s.transition = end.earlier(after(now, 5*time.Minute))
+			s.publishAdmissionLocked(now)
 			s.mu.Unlock()
 			result, code = s.backend.Up(ctx, v)
 			s.mu.Lock()
@@ -498,6 +505,7 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 				code = "operation_timeout"
 			}
 			s.started = code == ""
+			s.publishAdmissionLocked(now)
 			if !s.started {
 				out.exit = true
 			} else if s.hooks.OnUp != nil {
@@ -530,10 +538,12 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 			defer cancelLogin()
 			s.loggingIn = true
 			s.cancel = cancelLogin
+			s.publishAdmissionLocked(now)
 			s.mu.Unlock()
 			op, errCode := s.backend.Login(loginCtx, v)
 			s.mu.Lock()
 			s.loggingIn = false
+			s.publishAdmissionLocked(now)
 			if a.gen != s.gen || loginCtx.Err() != nil {
 				errCode = "operation_timeout"
 			}
@@ -558,6 +568,7 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 			}
 			s.logout = true
 			s.transition = end
+			s.publishAdmissionLocked(now)
 			s.mu.Unlock()
 			state, errCode := s.backend.Logout(ctx, v)
 			s.mu.Lock()
@@ -572,6 +583,7 @@ func (s *Server) process(a attempt, r *http.Request, raw []byte, rec *receipt, c
 			}
 			s.logout = true
 			s.phase = "TERMINAL"
+			s.publishAdmissionLocked(now)
 			if s.cancel != nil {
 				s.cancel()
 			}

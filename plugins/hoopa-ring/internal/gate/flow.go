@@ -93,7 +93,14 @@ func (m *Manager) drain(d *drain) error {
 }
 
 func (m *Manager) currentLocked(g *listener, f *flow) bool {
-	return g.flows[f] && f.ctx.Err() == nil && !m.expiredLocked(g)
+	if !g.flows[f] || f.ctx.Err() != nil {
+		return false
+	}
+	if m.expiredLocked(g) {
+		f.cancel()
+		return false
+	}
+	return true
 }
 func (m *Manager) current(g *listener, f *flow) bool {
 	m.mu.Lock()

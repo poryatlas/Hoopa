@@ -14,6 +14,10 @@ const (
 	MaxWatchLine     = 64 << 10
 	MaxPrepareBytes  = 256 << 10
 	MaxResponseBytes = 256 << 10
+
+	// CapabilityClockPolicyV2 negotiates the 008-C 250ms 3-branch clock policy
+	// and unified lock-free deadline enforcement across daemon and plugin.
+	CapabilityClockPolicyV2 = "clock_policy_v2"
 )
 
 // BootstrapRecord is FD 3's entire binary payload, in network order.

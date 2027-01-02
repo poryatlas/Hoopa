@@ -62,7 +62,7 @@
         "Ring-Nonce": "gIGCg4SFhoeIiYqLjI2Ojw",
         "Ring-Issued-At": "1700000000000",
         "Ring-First-Issued-At": "1700000000000",
-        "Ring-MAC": "fttayOQkSv9ki-wl_VrMGUyDbMHfxQnpPWCav-yDH-A"
+        "Ring-MAC": "ctP6E0bv6PdPyEt8dCL7ipC7p4Sfk1BNP1fOQ3SYucw"
       },
       "requestHex": "0000001c686f6f70612d72696e672f322f636f6e74726f6c2f7265717565737400000004504f5354000000112f76322f706f6c6963792f7265766f6b6500000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010707172737475767778797a7b7c7d7e7f0000000800000001000000050000002094a3e919766c7515eb5f3bd45da91d12ef8f145786acd4d25dd408d19c4b959800000010808182838485868788898a8b8c8d8e8f000000080000018bcfe56800000000080000018bcfe5680000000020dc4ba700d13b195df2624cc24dc1c6caead9967de9361f8a8bd910a8b2dcd21f",
       "status": 409,
@@ -74,7 +74,7 @@
         "Ring-Resp-Seq": "4294967316",
         "Ring-Echo-Seq": "4294967301",
         "Ring-Echo-Nonce": "gIGCg4SFhoeIiYqLjI2Ojw",
-        "Ring-Server-MAC": "5Y2gjxW06jjZnIsyHyqgIGA1xJ3C5R7KRskni-sY28Y"
+        "Ring-Server-MAC": "UmOd0HpVewqPdlgi1CIyJFlQshgb6XCt6-OvaL6ZSDY"
       },
       "responseHex": "0000001d686f6f70612d72696e672f322f636f6e74726f6c2f726573706f6e7365000000040000019900000004504f5354000000112f76322f706f6c6963792f7265766f6b6500000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010707172737475767778797a7b7c7d7e7f00000008000000010000001400000008000000010000000500000010808182838485868788898a8b8c8d8e8f00000020cd1cdf96c5d27ebac466282e678a7db2e1b8a2acf9c76693938835f713bd5658"
     },
@@ -91,7 +91,7 @@
         "Ring-Nonce": "oKGio6SlpqeoqaqrrK2urw",
         "Ring-Issued-At": "1700000000000",
         "Ring-First-Issued-At": "1700000000000",
-        "Ring-MAC": "Va9rREZcEHvHacDGemTw07eOXAiF0y8-hSE911ig3ec"
+        "Ring-MAC": "yHUZQx1JMlDucA8ZS_ln0Fwo_X_poyJe2dd4F3GjAxc"
       },
       "requestHex": "0000001c686f6f70612d72696e672f322f636f6e74726f6c2f72657175657374000000034745540000003f2f76322f77617463683f61667465725f7365713d34322677617463685f696e7374616e63655f69643d41414543417751464267634943516f4c4441304f447700000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010909192939495969798999a9b9c9d9e9f0000000800000001000000060000000000000010a0a1a2a3a4a5a6a7a8a9aaabacadaeaf000000080000018bcfe56800000000080000018bcfe5680000000020e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "status": 200,
@@ -103,7 +103,7 @@
         "Ring-Resp-Seq": "4294967317",
         "Ring-Echo-Seq": "4294967302",
         "Ring-Echo-Nonce": "oKGio6SlpqeoqaqrrK2urw",
-        "Ring-Server-MAC": "6VMhXe9mOrM5HZDjJVpbCHC0Vm13mBtOw7OvmDgZTOc"
+        "Ring-Server-MAC": "IbMbC5IeV0mWOQQo8hFBOYGfWha35bBaLoH3JU5jsGc"
       },
       "responseHex": "0000001d686f6f70612d72696e672f322f636f6e74726f6c2f726573706f6e736500000004000000c8000000034745540000003f2f76322f77617463683f61667465725f7365713d34322677617463685f696e7374616e63655f69643d41414543417751464267634943516f4c4441304f447700000010000102030405060708090a0b0c0d0e0f00000008002000000000000100000010909192939495969798999a9b9c9d9e9f00000008000000010000001500000008000000010000000600000010a0a1a2a3a4a5a6a7a8a9aaabacadaeaf00000020e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     }
@@ -141,7 +141,7 @@
       "requestID": "AQEBAQEBAQEBAQEBAQEBAQ",
       "nonce": "FRUVFRUVFRUVFRUVFRUVFQ",
       "bodySuffix": "",
-      "mac": "Hj_rN15f8oyM4m3fnJA84HPRJA5Tw1nqoCMOGodbWf0"
+      "mac": "2xSr8zuqGqrZmIZNb6c3JebzddNsfnPzzk192R_gsOM"
     },
     {
       "name": "future_skew",
@@ -152,7 +152,7 @@
       "requestID": "AgICAgICAgICAgICAgICAg",
       "nonce": "FhYWFhYWFhYWFhYWFhYWFg",
       "bodySuffix": "",
-      "mac": "JKjBBM-69T0C1X_hypLDSiW_so1a32HYtwqRsH_V750"
+      "mac": "o_mWbVBQ4oxcTJYxAZs3kOCpFqhHon4ORNfWhpKCYpI"
     },
     {
       "name": "last_valid",
@@ -163,7 +163,7 @@
       "requestID": "AwMDAwMDAwMDAwMDAwMDAw",
       "nonce": "FxcXFxcXFxcXFxcXFxcXFw",
       "bodySuffix": "",
-      "mac": "9-pzr9kxfuQhbO4-U_pKYMx0QgzQw-kOGzrPVJ_Eqsw"
+      "mac": "ELf0L_JKu7bL9vTY0VRWBaAxlNQIwGsd4az-j7Xytt4"
     },
     {
       "name": "stale",
@@ -174,7 +174,7 @@
       "requestID": "BAQEBAQEBAQEBAQEBAQEBA",
       "nonce": "GBgYGBgYGBgYGBgYGBgYGA",
       "bodySuffix": "",
-      "mac": "LzF_lJcL25vDXWxwF9VfSjQuo9LflzmbvTe5J8CvAfI"
+      "mac": "LdNgxDNge2UGmt8ot-YrCQimZqx3eD7qBKC3zLg4JPc"
     },
     {
       "name": "first_after_attempt",
@@ -185,7 +185,7 @@
       "requestID": "BQUFBQUFBQUFBQUFBQUFBQ",
       "nonce": "GRkZGRkZGRkZGRkZGRkZGQ",
       "bodySuffix": "",
-      "mac": "ocptlc0ff7rwwLlQroYZfPUUgZkn8Pu8oed7lSwiCis"
+      "mac": "ywsOz--Fl2iOQQt4wLUT3pE6Bb0c-yzBaqCwG6b4jeY"
     },
     {
       "name": "retry",
@@ -196,7 +196,7 @@
       "requestID": "cHFyc3R1dnd4eXp7fH1-fw",
       "nonce": "GhoaGhoaGhoaGhoaGhoaGg",
       "bodySuffix": "",
-      "mac": "MPBj_1TmTE7tzgzVcCHL5TqNMsbvlxsBSRPo7Pk98-Y"
+      "mac": "CAQHGMT0K0Lsj_ZcCEIXT8fkiWq9lDh99EF9VA9uwiA"
     },
     {
       "name": "first_cutoff",
@@ -207,7 +207,7 @@
       "requestID": "cHFyc3R1dnd4eXp7fH1-fw",
       "nonce": "GxsbGxsbGxsbGxsbGxsbGw",
       "bodySuffix": "",
-      "mac": "68dOUtMncdgCzFZ5Y9mAciS85G8uXslAunvVV9w2to4"
+      "mac": "YKT7IddgPT0-o-kLdaYzll2skjy6keOLWfCu-ZICEGQ"
     },
     {
       "name": "id_collision",
@@ -218,7 +218,7 @@
       "requestID": "cHFyc3R1dnd4eXp7fH1-fw",
       "nonce": "HBwcHBwcHBwcHBwcHBwcHA",
       "bodySuffix": " ",
-      "mac": "zHsVXMIS_lQLIA85gF7mnr2DDv4yuWheACmFPSpwpWI"
+      "mac": "G3j6GiNNdRs5_AeuWSqNE30wtBghu0A4Ce-U3xEzlH4"
     }
   ],
   "nonceCapacity": 8192

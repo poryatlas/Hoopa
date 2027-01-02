@@ -33,7 +33,7 @@ exact same JSON fixtures without sharing Go packages or a `go.work` workspace:
 
 Protocol 2 uses FD 3 version 2, `/v2/` private routes, `hoopa-ring/2/` proof
 labels and the `hoopa-ring-tunnel/2` upgrade. The release also requires
-`bounded_heartbeat`, `https_gate` and `services`. A v1 peer must fail at
+`bounded_heartbeat`, `clock_policy_v2`, `https_gate` and `services`. A v1 peer must fail at
 bootstrap or hello. The historical [v1 fixtures](../v1/README.md) remain intact.
 
 The unpadded base64url heartbeat challenge encodes an unsigned big-endian

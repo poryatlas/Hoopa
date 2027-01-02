@@ -192,10 +192,25 @@ func (r *pluginRuntime) Backend() ipc.Backend {
 	return runtimeBackend{rt: r, inner: r.backend}
 }
 
+func (r *pluginRuntime) SetAdmissionCheck(fn func(ipc.ClockReading) error) {
+	r.gate.SetAdmissionCheck(fn)
+	r.certs.SetAdmissionCheck(fn)
+}
+
 func (r *pluginRuntime) Hooks() ipc.Hooks {
 	return ipc.Hooks{
 		RelayGuard: r.relayGuard,
 		Status:     r.statusOverlay,
+		OnServer: func(srv *ipc.Server) {
+			r.SetAdmissionCheck(srv.CheckAdmissionAt)
+			r.certs.SetAdmissionSampleCheck(srv.CheckAdmissionSample)
+			r.certs.SetInboundAdmissionCheck(srv.CheckInboundAdmissionSample)
+			r.certs.SetLeaseAdmissionCheck(srv.CheckAdmissionForLeaseSample)
+			r.certs.SetActivatingLeaseCheck(srv.CheckActivatingLeaseSample, srv.IsActivatingLease)
+			r.gate.SetLeaseAdmissionCheck(srv.CheckAdmissionForLease)
+			r.gate.SetClockFault(srv.FenceClockFault)
+			r.certs.SetClockFault(srv.FenceClockFault)
+		},
 		OnBootstrap: func(instanceID string) {
 			r.mu.Lock()
 			r.instance = instanceID
@@ -260,6 +275,12 @@ func (b runtimeBackend) Logout(ctx context.Context, v ipc.Logout) (string, strin
 	return b.inner.Logout(ctx, v)
 }
 func (b runtimeBackend) Identity() ipc.Identity { return b.inner.Identity() }
+func (b runtimeBackend) IdentitySnapshot() ipc.Identity {
+	if snap, ok := b.inner.(interface{ IdentitySnapshot() ipc.Identity }); ok {
+		return snap.IdentitySnapshot()
+	}
+	return b.inner.Identity()
+}
 func (b runtimeBackend) Close() error {
 	b.rt.Close()
 	return b.inner.Close()

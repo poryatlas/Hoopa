@@ -2,13 +2,11 @@ package wire
 
 import (
 	"bytes"
-	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"net/netip"
-	"slices"
 	"sort"
 	"strings"
 )
@@ -18,15 +16,57 @@ var (
 	ErrPolicyHash     = &IPCError{Code: "policy_hash_mismatch"}
 )
 
-func sortedSet[T cmp.Ordered](in []T) []T {
-	out := append([]T{}, in...)
-	slices.Sort(out)
-	return slices.Compact(out)
+func sortedStrings(in []string) []string {
+	out := append([]string{}, in...)
+	sort.Strings(out)
+	return compactStrings(out)
+}
+
+func compactStrings(s []string) []string {
+	if len(s) < 2 {
+		return s
+	}
+	k := 1
+	for i := 1; i < len(s); i++ {
+		if s[i] != s[i-1] {
+			s[k] = s[i]
+			k++
+		}
+	}
+	return s[:k]
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedUint16s(in []uint16) []uint16 {
+	out := append([]uint16{}, in...)
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	if len(out) < 2 {
+		return out
+	}
+	k := 1
+	for i := 1; i < len(out); i++ {
+		if out[i] != out[i-1] {
+			out[k] = out[i]
+			k++
+		}
+	}
+	return out[:k]
 }
 
 func normalizeFilter(f *SourceFilter) bool {
-	f.Peers = sortedSet(f.Peers)
-	f.Tags = sortedSet(f.Tags)
+	f.Peers = sortedStrings(f.Peers)
+	f.Tags = sortedStrings(f.Tags)
 	empty := len(f.Peers)+len(f.Tags) == 0
 	switch f.State {
 	case "omitted", "empty_deny_all":
@@ -47,7 +87,7 @@ func CanonicalPolicyJSON(p Policy) ([]byte, error) {
 		len(i.ActiveLeases) > 64 || !normalizeFilter(&i.GlobalSourceFilter) {
 		return nil, ErrInvalidRequest
 	}
-	o.AllowedPeers = sortedSet(o.AllowedPeers)
+	o.AllowedPeers = sortedStrings(o.AllowedPeers)
 	if len(o.AllowedPeers) > 256 {
 		return nil, ErrInvalidRequest
 	}
@@ -60,7 +100,7 @@ func CanonicalPolicyJSON(p Policy) ([]byte, error) {
 		aliases[alias] = id
 	}
 	o.Aliases = aliases
-	i.DeniedTargets = sortedSet(i.DeniedTargets)
+	i.DeniedTargets = sortedUint16s(i.DeniedTargets)
 	endpoints := make([]string, len(p.Relay.StaticEndpoints))
 	for n, v := range p.Relay.StaticEndpoints {
 		addr, err := netip.ParseAddrPort(v)
@@ -69,7 +109,7 @@ func CanonicalPolicyJSON(p Policy) ([]byte, error) {
 		}
 		endpoints[n] = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()).String()
 	}
-	p.Relay.StaticEndpoints = sortedSet(endpoints)
+	p.Relay.StaticEndpoints = sortedStrings(endpoints)
 	i.ActiveLeases = append([]Lease{}, i.ActiveLeases...)
 	sort.Slice(i.ActiveLeases, func(a, b int) bool { return i.ActiveLeases[a].LeaseID < i.ActiveLeases[b].LeaseID })
 	for n := range i.ActiveLeases {
@@ -83,7 +123,7 @@ func CanonicalPolicyJSON(p Policy) ([]byte, error) {
 			}
 		}
 		global := l.SourceFilters[0]
-		if global.State != i.GlobalSourceFilter.State || !slices.Equal(global.Peers, i.GlobalSourceFilter.Peers) || !slices.Equal(global.Tags, i.GlobalSourceFilter.Tags) {
+		if global.State != i.GlobalSourceFilter.State || !equalStrings(global.Peers, i.GlobalSourceFilter.Peers) || !equalStrings(global.Tags, i.GlobalSourceFilter.Tags) {
 			return nil, ErrInvalidRequest
 		}
 	}

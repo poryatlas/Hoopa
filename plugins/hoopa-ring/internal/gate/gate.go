@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/poryatlas/hoopa/plugins/hoopa-ring/internal/ipc"
@@ -83,12 +84,15 @@ type listener struct {
 	flows         map[*flow]bool
 }
 type Manager struct {
-	programs    executableCache
-	certificate func(ipc.Lease) *tls.Certificate
-	dial        func(context.Context, string, string) (net.Conn, error)
-	clock       func() (time.Time, time.Duration, error)
-	first, last reading
-	untrusted   bool
+	programs            executableCache
+	certificate         func(ipc.Lease) *tls.Certificate
+	admissionCheck      atomic.Pointer[func(ipc.ClockReading) error]
+	leaseAdmissionCheck atomic.Pointer[func(string, ipc.ClockReading) error]
+	onClockFault        atomic.Pointer[func(error)]
+	dial                func(context.Context, string, string) (net.Conn, error)
+	clock               func() (time.Time, time.Duration, error)
+	first, last         reading
+	untrusted           bool
 
 	mu                   sync.Mutex
 	factory              ListenerFactory
@@ -217,12 +221,89 @@ func (m *Manager) SetCertificate(fn func(ipc.Lease) *tls.Certificate) {
 	m.certificate = fn
 }
 
+// SetAdmissionCheck installs an optional lock-free IPC authorization check
+// evaluated synchronously on staging, admission, write, TLS handshake, HTTP
+// handler, and async dial return. The callback must never acquire any lock
+// that could contend with Manager.mu.
+func (m *Manager) SetAdmissionCheck(fn func(ipc.ClockReading) error) {
+	if fn == nil {
+		m.admissionCheck.Store(nil)
+		return
+	}
+	m.admissionCheck.Store(&fn)
+}
+
+// SetLeaseAdmissionCheck installs an optional lock-free per-lease IPC
+// authorization check evaluated on every accept, flow admission, write, read,
+// TLS handshake, HTTP handler, and async dial return. When set, it enforces
+// committed AllowedLeases membership and original 3-clock cutoffs.
+func (m *Manager) SetLeaseAdmissionCheck(fn func(string, ipc.ClockReading) error) {
+	if fn == nil {
+		m.leaseAdmissionCheck.Store(nil)
+		return
+	}
+	m.leaseAdmissionCheck.Store(&fn)
+}
+
+// SetClockFault installs a lock-free callback invoked immediately whenever the
+// Gate manager locally detects a clock failure, backward jump, or untrusted
+// elapsed sample. The callback must never acquire Manager.mu.
+func (m *Manager) SetClockFault(fn func(error)) {
+	if fn == nil {
+		m.onClockFault.Store(nil)
+		return
+	}
+	m.onClockFault.Store(&fn)
+}
+
+func (m *Manager) reportClockFault(err error) {
+	if err == nil {
+		err = ipc.ErrClockUntrusted
+	}
+	if ptr := m.onClockFault.Load(); ptr != nil && *ptr != nil {
+		(*ptr)(err)
+	}
+}
+
+func (m *Manager) admissionDeniedLocked(stamp reading) bool {
+	if stamp.at.IsZero() {
+		return true
+	}
+	fnPtr := m.admissionCheck.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		return false
+	}
+	return (*fnPtr)(ipc.ClockReading{Time: stamp.at, Boot: stamp.boot}) != nil
+}
+
+func (m *Manager) leaseAdmissionErrLocked(g *listener, stamp reading) error {
+	if stamp.at.IsZero() {
+		return ipc.ErrClockUntrusted
+	}
+	cr := ipc.ClockReading{Time: stamp.at, Boot: stamp.boot}
+	if fnPtr := m.leaseAdmissionCheck.Load(); fnPtr != nil && *fnPtr != nil {
+		return (*fnPtr)(g.record.ID, cr)
+	}
+	if fnPtr := m.admissionCheck.Load(); fnPtr != nil && *fnPtr != nil {
+		return (*fnPtr)(cr)
+	}
+	return nil
+}
+
 func (m *Manager) ready(g *listener) bool {
 	return g.lease.Protocol == "tcp" || m.certificate != nil && m.certificate(g.lease) != nil
 }
 
+func (m *Manager) stagingExpiredLocked(g *listener) bool {
+	stamp := m.readLocked()
+	denied := m.admissionDeniedLocked(stamp)
+	return g.expiredAt(stamp) || denied || !m.ready(g)
+}
+
 func (m *Manager) expiredLocked(g *listener) bool {
-	return g.expiredAt(m.readLocked()) || !m.ready(g)
+	stamp := m.readLocked()
+	leaseErr := m.leaseAdmissionErrLocked(g, stamp)
+	return g.expiredAt(stamp) || leaseErr != nil || !m.ready(g)
 }
 
 func (g *listener) expiredAt(now reading) bool {
@@ -244,6 +325,9 @@ func (m *Manager) candidatesLocked(in ipc.Inbound, reserved []uint16) (map[strin
 	names, used := map[string]bool{}, map[uint16]bool{}
 	leaseIDs := len(m.live) + len(m.retired)
 	stamp := m.readLocked()
+	if m.admissionDeniedLocked(stamp) {
+		return wanted, ErrLease
+	}
 	var failure error
 	for _, l := range in.Leases {
 		g, err := candidate(l, in.Global, ports, stamp)
@@ -379,7 +463,7 @@ func (m *Manager) Reconcile(ctx context.Context, generation uint64, in ipc.Inbou
 			m.notify(closedRec)
 			return ErrTarget
 		}
-		retired := m.retired[id] || m.expiredLocked(g)
+		retired := m.retired[id] || m.stagingExpiredLocked(g)
 		m.mu.Unlock()
 		if retired || ctx.Err() != nil {
 			return ErrLease
@@ -401,7 +485,7 @@ func (m *Manager) Reconcile(ctx context.Context, generation uint64, in ipc.Inbou
 	}
 	for id, g := range wanted {
 		old := m.live[id]
-		if ctx.Err() != nil || m.retired[id] || m.expiredLocked(g) || old != nil && m.expiredLocked(old) {
+		if ctx.Err() != nil || m.retired[id] || m.stagingExpiredLocked(g) || old != nil && m.expiredLocked(old) {
 			m.mu.Unlock()
 			return ErrLease
 		}
@@ -442,14 +526,21 @@ func (m *Manager) armLocked(g *listener) {
 		g.timer.Stop()
 	}
 	id := g.record.ID
+	stamp := m.readLocked()
+	wait := time.Duration(0)
+	if !stamp.at.IsZero() {
+		wait = min(time.Second, max(0, g.cutoff.Sub(stamp.at)))
+	}
 	var timer *time.Timer
-	timer = time.AfterFunc(min(time.Second, g.cutoff.Sub(m.readLocked().at)), func() {
+	timer = time.AfterFunc(wait, func() {
 		m.mu.Lock()
 		if m.live[id] != g || g.timer != timer {
 			m.mu.Unlock()
 			return
 		}
-		if m.expiredLocked(g) {
+		tick := m.readLocked()
+		leaseErr := m.leaseAdmissionErrLocked(g, tick)
+		if g.expiredAt(tick) || !m.ready(g) || (leaseErr != nil && !errors.Is(leaseErr, ipc.ErrLeaseNotAllowed)) {
 			m.endLocked(g, "expired")
 			return
 		}
@@ -602,16 +693,18 @@ func (m *Manager) accept(g *listener) {
 			m.endLocked(g, "closed")
 			return
 		}
-		if m.live[g.record.ID] != g || m.expiredLocked(g) {
+		stamp := m.readLocked()
+		leaseErr := m.leaseAdmissionErrLocked(g, stamp)
+		if m.live[g.record.ID] != g || g.expiredAt(stamp) || !m.ready(g) || (leaseErr != nil && !errors.Is(leaseErr, ipc.ErrLeaseNotAllowed)) {
 			m.endLocked(g, "expired")
 			c.Close()
 			return
 		}
 		g.record.Counts.Accepted++
 		remote, err := netip.ParseAddrPort(c.RemoteAddr().String())
-		if m.fenced || err != nil || m.connections >= maxFlows || m.pending >= maxPending {
+		if errors.Is(leaseErr, ipc.ErrLeaseNotAllowed) || m.fenced || err != nil || m.connections >= maxFlows || m.pending >= maxPending {
 			code := "budget_exhausted"
-			if m.fenced {
+			if errors.Is(leaseErr, ipc.ErrLeaseNotAllowed) || m.fenced {
 				code = "capability_disabled"
 			} else if err != nil {
 				code = "peer_denied"

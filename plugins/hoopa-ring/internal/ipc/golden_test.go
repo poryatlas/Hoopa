@@ -700,7 +700,7 @@ func TestGoldenLiveness(t *testing.T) {
 			}
 		})
 	}
-	if len(v.ClockSamples) != 6 {
+	if len(v.ClockSamples) != 10 {
 		t.Fatal("incomplete clock samples")
 	}
 	for _, tc := range v.ClockSamples {

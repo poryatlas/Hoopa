@@ -46,6 +46,9 @@ func (m *Manager) handshake(g *listener, f *flow) (*tls.Conn, error) {
 	}
 	limit := min(5*time.Second, g.cutoff.Sub(m.readLocked().at))
 	m.mu.Unlock()
+	if limit <= 0 {
+		return nil, ErrLease
+	}
 	raw := &downstream{f.src, m, g, f}
 	conn := tls.Server(raw, &tls.Config{
 		MinVersion: tls.VersionTLS12,

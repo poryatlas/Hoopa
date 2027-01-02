@@ -95,6 +95,7 @@ func localTarget(target string) (uint16, bool) {
 func (s *Server) inboundControl(ctx context.Context, gen uint64, path string, q url.Values, raw []byte, now sample) (any, string) {
 	var prepare *CertificateRequest
 	var approved nodeBinding
+	var prepBound cutoff
 	switch path {
 	case "/v2/inbound/inspect":
 		var req InspectRequest
@@ -144,6 +145,14 @@ func (s *Server) inboundControl(ctx context.Context, gen uint64, path string, q 
 			if req.NotAfterUnixMS <= ms || req.NotAfterUnixMS > ms+uint64((5*time.Minute).Milliseconds()) || req.NotAfterUnixMS > bound.utc || req.NotAfterUnixMS > ms+remaining+1 || id.KeyExpiry != nil && req.NotAfterUnixMS > *id.KeyExpiry {
 				return nil, "lease_expired"
 			}
+			left := time.UnixMilli(int64(req.NotAfterUnixMS)).Sub(now.Time)
+			if left <= 0 {
+				return nil, "lease_expired"
+			}
+			prepBound = cutoff{now.boot + left, now.Add(left), req.NotAfterUnixMS}.earlier(bound)
+			if prepBound.expired(now) {
+				return nil, "lease_expired"
+			}
 			prepare = &req
 			approved = id.binding()
 		default:
@@ -173,7 +182,7 @@ func (s *Server) inboundControl(ctx context.Context, gen uint64, path string, q 
 		id := s.backend.Identity()
 		if !s.effective.Inbound || id.binding() != approved || !id.observed(at) || !id.eligible(prepare.FQDN) {
 			rejectCode = "capability_disabled"
-		} else if uint64(at.UnixMilli()) >= prepare.NotAfterUnixMS {
+		} else if prepBound.expired(at) {
 			rejectCode = "request_expired"
 		}
 	}

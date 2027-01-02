@@ -297,7 +297,10 @@ func Hello(ctx context.Context, cfg ClientConfig, b *BootstrapRecord) (*Client, 
 	if err != nil || strict(raw, &response) != nil || response.TailscaleVersion != cfg.TailscaleVersion || p.reader.Buffered() != 0 {
 		return nil, c.fail()
 	}
-	transcript, err := helloTranscript(challenge, response, b.ParentPID, cfg.PluginPID, cfg.RequiredCapabilities)
+	required := make([]string, 0, len(cfg.RequiredCapabilities)+1)
+	required = append(required, cfg.RequiredCapabilities...)
+	required = append(required, CapabilityClockPolicyV2)
+	transcript, err := helloTranscript(challenge, response, b.ParentPID, cfg.PluginPID, required)
 	defer clear(transcript)
 	if err != nil || !hmac.Equal(decode(response.NonceProof, 32), helloProof(b.Key, "challenge", "plugin", transcript)) {
 		return nil, c.fail()
@@ -392,14 +395,9 @@ func (c *Client) control(ctx context.Context, path string, gen uint64, hash stri
 	return nil, nil, err
 }
 
-func call[T any](ctx context.Context, c *Client, path string, gen uint64, hash string, in any, status int, timeout time.Duration) (T, error) {
-	var out T
-	_, _, err := c.control(ctx, path, gen, hash, in, &out, status, timeout)
-	if err != nil {
-		var zero T
-		return zero, err
-	}
-	return out, nil
+func (c *Client) call(ctx context.Context, path string, gen uint64, hash string, in, out any, status int, timeout time.Duration) error {
+	_, _, err := c.control(ctx, path, gen, hash, in, out, status, timeout)
+	return err
 }
 
 func (c *Client) Up(ctx context.Context, gen uint64, in UpRequest) (UpResponse, error) {
@@ -409,26 +407,33 @@ func (c *Client) Up(ctx context.Context, gen uint64, in UpRequest) (UpResponse, 
 			return UpResponse{}, ErrInvalidRequest
 		}
 	}
-	return call[UpResponse](ctx, c, "/v2/up", gen, "", in, 202, ordinaryTimeout)
+	var out UpResponse
+	err := c.call(ctx, "/v2/up", gen, "", in, &out, 202, ordinaryTimeout)
+	return out, err
 }
 func (c *Client) Login(ctx context.Context, gen uint64, in LoginRequest) (LoginResponse, error) {
 	if len(in.AuthKey) > 16<<10 {
 		return LoginResponse{}, ErrInvalidRequest
 	}
-	return call[LoginResponse](ctx, c, "/v2/login", gen, "", in, 202, ordinaryTimeout)
+	var out LoginResponse
+	err := c.call(ctx, "/v2/login", gen, "", in, &out, 202, ordinaryTimeout)
+	return out, err
 }
 func (c *Client) Status(ctx context.Context, gen uint64, summary bool) (StatusResponse, error) {
 	path := "/v2/status"
 	if summary {
 		path += "?view=summary"
 	}
-	return call[StatusResponse](ctx, c, path, gen, "", nil, 200, ordinaryTimeout)
+	var out StatusResponse
+	err := c.call(ctx, path, gen, "", nil, &out, 200, ordinaryTimeout)
+	return out, err
 }
 func (c *Client) PolicyRevoke(ctx context.Context, in RevokeRequest) (RevokeResponse, error) {
 	if decode(in.PolicyHash, 32) == nil {
 		return RevokeResponse{}, ErrPolicyHash
 	}
-	out, err := call[RevokeResponse](ctx, c, "/v2/policy/revoke", in.AuthGeneration, in.PolicyHash, in, 200, ordinaryTimeout)
+	var out RevokeResponse
+	err := c.call(ctx, "/v2/policy/revoke", in.AuthGeneration, in.PolicyHash, in, &out, 200, ordinaryTimeout)
 	if err == nil && out.PolicyHash != in.PolicyHash {
 		return RevokeResponse{}, c.fail()
 	}
@@ -442,7 +447,8 @@ func (c *Client) PolicyPrepare(ctx context.Context, in PrepareRequest) (PrepareR
 	if digest != in.PolicyHash {
 		return PrepareResponse{}, ErrPolicyHash
 	}
-	out, err := call[PrepareResponse](ctx, c, "/v2/policy/prepare", in.AuthGeneration, in.PolicyHash, in, 200, ordinaryTimeout)
+	var out PrepareResponse
+	err = c.call(ctx, "/v2/policy/prepare", in.AuthGeneration, in.PolicyHash, in, &out, 200, ordinaryTimeout)
 	if err == nil && (out.State != "READY" || out.InstanceID != c.auth.instance || out.AuthGeneration != in.AuthGeneration || out.PolicyHash != digest) {
 		return PrepareResponse{}, c.fail()
 	}
@@ -453,7 +459,8 @@ func (c *Client) PolicyCommit(ctx context.Context, in CommitRequest) (CommitResp
 	if decode(permit.ID, 16) == nil || permit.AuthGeneration != in.AuthGeneration || permit.InstanceID != c.auth.instance || permit.PolicyHash != in.PolicyHash || decode(in.PolicyHash, 32) == nil {
 		return CommitResponse{}, &IPCError{Code: "commit_permit_invalid"}
 	}
-	out, err := call[CommitResponse](ctx, c, "/v2/policy/commit", in.AuthGeneration, in.PolicyHash, in, 200, ordinaryTimeout)
+	var out CommitResponse
+	err := c.call(ctx, "/v2/policy/commit", in.AuthGeneration, in.PolicyHash, in, &out, 200, ordinaryTimeout)
 	if err == nil && (out.InstanceID != c.auth.instance || out.AuthGeneration != in.AuthGeneration || out.PolicyHash != in.PolicyHash) {
 		return CommitResponse{}, c.fail()
 	}
@@ -463,7 +470,8 @@ func (c *Client) Renew(ctx context.Context, in RenewRequest) (RenewResponse, err
 	if !validChallenge(in.HeartbeatSeq, in.Challenge) || in.TTLMS == 0 || in.TTLMS > 13000 {
 		return RenewResponse{}, ErrInvalidRequest
 	}
-	out, err := call[RenewResponse](ctx, c, "/v2/renew", in.AuthGeneration, "", in, 200, ordinaryTimeout)
+	var out RenewResponse
+	err := c.call(ctx, "/v2/renew", in.AuthGeneration, "", in, &out, 200, ordinaryTimeout)
 	if err == nil && (out.AcceptedHeartbeatSeq != in.HeartbeatSeq || out.Challenge != in.Challenge || out.EffectiveNotAfterUnixMS > in.NotAfterUnixMS || out.EffectiveNotAfterUnixMS <= uint64(time.Now().UnixMilli())) {
 		return RenewResponse{}, c.fail()
 	}
@@ -471,11 +479,15 @@ func (c *Client) Renew(ctx context.Context, in RenewRequest) (RenewResponse, err
 }
 
 func (c *Client) Inspect(ctx context.Context, gen uint64, in InspectRequest) (InspectResponse, error) {
-	return call[InspectResponse](ctx, c, "/v2/inbound/inspect", gen, "", in, 200, ordinaryTimeout)
+	var out InspectResponse
+	err := c.call(ctx, "/v2/inbound/inspect", gen, "", in, &out, 200, ordinaryTimeout)
+	return out, err
 }
 
 func (c *Client) Certificate(ctx context.Context, gen uint64, in CertificateRequest) (CertificateResponse, error) {
-	return call[CertificateResponse](ctx, c, "/v2/inbound/certificate", gen, "", in, 200, ordinaryTimeout)
+	var out CertificateResponse
+	err := c.call(ctx, "/v2/inbound/certificate", gen, "", in, &out, 200, ordinaryTimeout)
+	return out, err
 }
 
 type Page struct {
@@ -483,10 +495,9 @@ type Page struct {
 	Limit  uint64
 }
 
-func page[T any](ctx context.Context, c *Client, path string, gen uint64, p Page) (T, error) {
+func (c *Client) page(ctx context.Context, path string, gen uint64, p Page, out any) error {
 	if p.Limit > 1000 {
-		var zero T
-		return zero, ErrInvalidRequest
+		return ErrInvalidRequest
 	}
 	q := url.Values{}
 	if p.Cursor != "" {
@@ -498,13 +509,17 @@ func page[T any](ctx context.Context, c *Client, path string, gen uint64, p Page
 	if len(q) > 0 {
 		path += "?" + q.Encode()
 	}
-	return call[T](ctx, c, path, gen, "", nil, 200, ordinaryTimeout)
+	return c.call(ctx, path, gen, "", nil, out, 200, ordinaryTimeout)
 }
 func (c *Client) InboundList(ctx context.Context, gen uint64, p Page) (InboundListResponse, error) {
-	return page[InboundListResponse](ctx, c, "/v2/inbound/list", gen, p)
+	var out InboundListResponse
+	err := c.page(ctx, "/v2/inbound/list", gen, p, &out)
+	return out, err
 }
 func (c *Client) RelaySessions(ctx context.Context, gen uint64, p Page) (RelaySessionsResponse, error) {
-	return page[RelaySessionsResponse](ctx, c, "/v2/relay/sessions", gen, p)
+	var out RelaySessionsResponse
+	err := c.page(ctx, "/v2/relay/sessions", gen, p, &out)
+	return out, err
 }
 
 var diagnosticID = regexp.MustCompile("^[0-9a-f]{32}$")
@@ -529,7 +544,9 @@ func (c *Client) Ping(ctx context.Context, gen uint64, in PingRequest) (PingResp
 	if !validProbe(in.Trigger, in.DiagnosticRunID) || in.Samples < 1 || in.Samples > 10 || in.Method != "disco" && in.Method != "tsmp" {
 		return PingResponse{}, ErrInvalidRequest
 	}
-	return call[PingResponse](ctx, c, "/v2/ping", gen, "", in, 200, pingTimeout(in.Samples, in.TimeoutMS))
+	var out PingResponse
+	err := c.call(ctx, "/v2/ping", gen, "", in, &out, 200, pingTimeout(in.Samples, in.TimeoutMS))
+	return out, err
 }
 func (c *Client) ProbeTCP(ctx context.Context, gen uint64, in ProbeTCPRequest) (ProbeTCPResponse, error) {
 	if !validProbe(in.Trigger, in.DiagnosticRunID) || in.Port == 0 || in.TimeoutMS > 5000 {
@@ -538,7 +555,9 @@ func (c *Client) ProbeTCP(ctx context.Context, gen uint64, in ProbeTCPRequest) (
 	if in.TimeoutMS == 0 {
 		in.TimeoutMS = 3000
 	}
-	return call[ProbeTCPResponse](ctx, c, "/v2/probe/tcp", gen, "", in, 200, diagnosticTimeout(in.TimeoutMS))
+	var out ProbeTCPResponse
+	err := c.call(ctx, "/v2/probe/tcp", gen, "", in, &out, 200, diagnosticTimeout(in.TimeoutMS))
+	return out, err
 }
 func (c *Client) Netcheck(ctx context.Context, gen uint64, in NetcheckRequest) (NetcheckResponse, error) {
 	if in.Source != "" && in.Source != "node" && in.Source != "standalone" || (in.Trigger != "" || in.Source == "standalone") && !validProbe(in.Trigger, "") {
@@ -548,13 +567,19 @@ func (c *Client) Netcheck(ctx context.Context, gen uint64, in NetcheckRequest) (
 	if in.Source == "standalone" && in.TimeoutMS == 0 {
 		timeout = 9 * time.Second
 	}
-	return call[NetcheckResponse](ctx, c, "/v2/netcheck", gen, "", in, 200, timeout)
+	var out NetcheckResponse
+	err := c.call(ctx, "/v2/netcheck", gen, "", in, &out, 200, timeout)
+	return out, err
 }
 func (c *Client) Logout(ctx context.Context, gen uint64, in LogoutRequest) (LogoutResponse, error) {
-	return call[LogoutResponse](ctx, c, "/v2/logout", gen, "", in, 200, ordinaryTimeout)
+	var out LogoutResponse
+	err := c.call(ctx, "/v2/logout", gen, "", in, &out, 200, ordinaryTimeout)
+	return out, err
 }
 func (c *Client) Shutdown(ctx context.Context, gen uint64, in ShutdownRequest) (ShutdownResponse, error) {
-	return call[ShutdownResponse](ctx, c, "/v2/shutdown", gen, "", in, 202, ordinaryTimeout)
+	var out ShutdownResponse
+	err := c.call(ctx, "/v2/shutdown", gen, "", in, &out, 202, ordinaryTimeout)
+	return out, err
 }
 
 // OpenTunnel hands ownership of one verified raw stream to the caller.

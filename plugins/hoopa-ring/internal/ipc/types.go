@@ -16,7 +16,7 @@ const (
 	prepareLimit = 256 << 10
 )
 
-var CapabilitiesList = []string{"bounded_heartbeat", "disco_ping", "https_gate", "ipn_watch", "netcheck", "netstack_only", "peer_relay", "peer_tcp", "services", "tcp_gate"}
+var CapabilitiesList = []string{"bounded_heartbeat", "clock_policy_v2", "disco_ping", "https_gate", "ipn_watch", "netcheck", "netstack_only", "peer_relay", "peer_tcp", "services", "tcp_gate"}
 
 type Deadline struct {
 	TTL    uint64 `json:"ttl_ms"`
@@ -279,6 +279,7 @@ type Hooks struct {
 	Wake                 <-chan struct{}
 	RelayGuard           func() bool
 	Status               func(time.Time) StatusOverlay
+	OnServer             func(*Server)
 	OnBootstrap          func(instanceID string)
 	OnUp                 func()
 	OnDiagnosticsExpired func(gen uint64)

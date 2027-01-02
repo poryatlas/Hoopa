@@ -24,8 +24,13 @@ func (r reading) trusted(base reading) bool {
 func (m *Manager) readLocked() reading {
 	now, boot, err := m.clock()
 	stamp := reading{now, boot}
-	if m.untrusted || err != nil || now.UnixMilli() <= 0 || boot < 0 || !stamp.trusted(m.last) || !stamp.trusted(m.first) {
+	if m.untrusted || err != nil || now.IsZero() || now.UnixMilli() <= 0 || boot < 0 || !stamp.trusted(m.last) || !stamp.trusted(m.first) {
 		m.untrusted = true
+		fault := err
+		if fault == nil {
+			fault = ipc.ErrClockUntrusted
+		}
+		m.reportClockFault(fault)
 		return reading{}
 	}
 	if m.first.at.IsZero() {

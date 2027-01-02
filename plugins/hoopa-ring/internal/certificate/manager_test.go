@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
@@ -86,10 +87,18 @@ func identity() ipc.Identity {
 		DNSName: name, MagicDNSSuffix: "fixture.ts.net", CertDomains: []string{name}, IdentityObservedAtUnixMS: uint64(time.Now().UnixMilli())}
 }
 
+func synctestClock(origin time.Time) func() (ipc.ClockReading, error) {
+	return func() (ipc.ClockReading, error) {
+		now := time.Now()
+		return ipc.ClockReading{Time: now, Boot: now.Sub(origin)}, nil
+	}
+}
+
 func start(t *testing.T, root string, transport roundTrip) *Manager {
 	t.Helper()
 	lc := &local.Client{OmitAuth: true, Transport: transport}
 	m := New(t.Context(), identity, func() (string, *local.Client) { return root, lc }, func(context.Context, string) (string, error) { return strings.Repeat("b", 64), nil })
+	m.SetClock(synctestClock(time.Now()))
 	m.Revoke(1, false, nil)
 	if !m.Activate(1, ipc.Inbound{Enabled: true}) {
 		t.Fatal("inbound unavailable")
@@ -590,6 +599,7 @@ func TestNodeKeyHashRotationInvalidatesBindingAndCancelAcrossGen(t *testing.T) {
 		}, func() (string, *local.Client) { return root, lc }, func(context.Context, string) (string, error) {
 			return strings.Repeat("b", 64), nil
 		})
+		m.SetClock(synctestClock(time.Now()))
 		defer m.Close()
 		m.Revoke(1, false, nil)
 		if !m.Activate(1, ipc.Inbound{Enabled: true}) {
@@ -645,4 +655,376 @@ func TestNodeKeyHashRotationInvalidatesBindingAndCancelAcrossGen(t *testing.T) {
 			t.Fatalf("unexpected ACME calls: %d", acmeCalls.Load())
 		}
 	})
+}
+
+func TestCertificateUsesSuspendAwareClockAndIPCAdmission(t *testing.T) {
+	t.Run("boot_clock_jump_expires_permit_before_mono_or_utc", func(t *testing.T) {
+		root := testRoot(t)
+		fresh := issue(t, 90*24*time.Hour, 89*24*time.Hour)
+		bakedroots.ResetForTest(t, fresh.chain)
+		seed(t, root, fresh)
+
+		startAt := time.Now()
+		var bootOffsetMS atomic.Int64
+		var monoOffsetMS atomic.Int64
+		curClock := func() (ipc.ClockReading, error) {
+			return ipc.ClockReading{
+				Time: startAt.Add(time.Duration(monoOffsetMS.Load()) * time.Millisecond),
+				Boot: time.Duration(bootOffsetMS.Load()) * time.Millisecond,
+			}, nil
+		}
+		lc := &local.Client{OmitAuth: true, Transport: roundTrip(func(*http.Request) *http.Response {
+			t.Error("unexpected ACME call")
+			return fresh.response()
+		})}
+		m := New(t.Context(), func() ipc.Identity {
+			id := identity()
+			id.IdentityObservedAtUnixMS = uint64(startAt.Add(time.Duration(monoOffsetMS.Load()) * time.Millisecond).UnixMilli())
+			return id
+		}, func() (string, *local.Client) { return root, lc }, func(context.Context, string) (string, error) {
+			return strings.Repeat("b", 64), nil
+		})
+		m.SetClock(curClock)
+		defer m.Close()
+
+		m.Revoke(1, false, nil)
+		if !m.Activate(1, ipc.Inbound{Enabled: true}) {
+			t.Fatal("inbound unavailable")
+		}
+
+		// Issue a 50ms permit.
+		q := ipc.CertificateRequest{
+			Action:          "prepare",
+			FQDN:            name,
+			OperationID:     "op-boot-jump",
+			LeaseID:         "lease-boot-jump",
+			ServiceRevision: 1,
+			Target:          "127.0.0.1:8080",
+			TargetProof:     strings.Repeat("b", 64),
+			NotAfterUnixMS:  uint64(startAt.Add(50 * time.Millisecond).UnixMilli()),
+		}
+		if _, code := m.Control(t.Context(), 1, q); code != "" {
+			t.Fatalf("prepare failed: %s", code)
+		}
+		lease := ipc.Lease{
+			Kind: "service", Protocol: "https", ServiceRevision: 1, ID: q.LeaseID,
+			FQDN: name, Target: q.Target, TargetProof: q.TargetProof,
+			TTL: 50, End: q.NotAfterUnixMS,
+		}
+		// Wait for cached cert to publish while clock is still at t=0.
+		deadline := time.Now().Add(2 * time.Second)
+		for m.Certificate(lease) == nil {
+			if time.Now().After(deadline) {
+				t.Fatal("cached certificate never became ready")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Jump suspend-aware boot clock by 150ms (<250ms wake threshold, so clock stays trusted!)
+		// while Go mono and UTC only advance 10ms (NOT crossing the 50ms permit cutoff!).
+		monoOffsetMS.Store(10)
+		bootOffsetMS.Store(150)
+
+		if cert := m.Certificate(lease); cert != nil {
+			t.Fatal("Certificate() served cached cert after 150ms boot jump crossed 50ms permit")
+		}
+		m.mu.Lock()
+		now, ok := m.readLocked()
+		if !ok {
+			m.mu.Unlock()
+			t.Fatal("150ms boot jump should remain trusted under 250ms policy")
+		}
+		m.prune(now)
+		groupActive := m.group != nil
+		m.mu.Unlock()
+		if groupActive {
+			t.Fatal("prune did not expire permit and stop group on 150ms boot jump")
+		}
+	})
+
+	t.Run("ipc_admission_fenced_and_key_expiry_rejects_prepare_prune_and_serve", func(t *testing.T) {
+		root := testRoot(t)
+		fresh := issue(t, 90*24*time.Hour, 89*24*time.Hour)
+		bakedroots.ResetForTest(t, fresh.chain)
+		seed(t, root, fresh)
+
+		startAt := time.Now()
+		var offsetMS atomic.Int64
+		curClock := func() (ipc.ClockReading, error) {
+			d := time.Duration(offsetMS.Load()) * time.Millisecond
+			return ipc.ClockReading{Time: startAt.Add(d), Boot: d}, nil
+		}
+		var admissionErr atomic.Pointer[error]
+		lc := &local.Client{OmitAuth: true, Transport: roundTrip(func(*http.Request) *http.Response {
+			t.Error("unexpected ACME call")
+			return fresh.response()
+		})}
+		m := New(t.Context(), func() ipc.Identity {
+			id := identity()
+			id.IdentityObservedAtUnixMS = uint64(startAt.Add(time.Duration(offsetMS.Load()) * time.Millisecond).UnixMilli())
+			return id
+		}, func() (string, *local.Client) { return root, lc }, func(context.Context, string) (string, error) {
+			return strings.Repeat("b", 64), nil
+		})
+		m.SetClock(curClock)
+		m.SetAdmissionCheck(func(now ipc.ClockReading) error {
+			if p := admissionErr.Load(); p != nil {
+				return *p
+			}
+			return nil
+		})
+		defer m.Close()
+
+		m.Revoke(1, false, nil)
+		if !m.Activate(1, ipc.Inbound{Enabled: true}) {
+			t.Fatal("inbound unavailable")
+		}
+
+		q := ipc.CertificateRequest{
+			Action:          "prepare",
+			FQDN:            name,
+			OperationID:     "op-ipc-adm",
+			LeaseID:         "lease-ipc-adm",
+			ServiceRevision: 1,
+			Target:          "127.0.0.1:8080",
+			TargetProof:     strings.Repeat("b", 64),
+			NotAfterUnixMS:  uint64(startAt.Add(time.Minute).UnixMilli()),
+		}
+		if _, code := m.Control(t.Context(), 1, q); code != "" {
+			t.Fatalf("prepare failed: %s", code)
+		}
+		lease := ipc.Lease{
+			Kind: "service", Protocol: "https", ServiceRevision: 1, ID: q.LeaseID,
+			FQDN: name, Target: q.Target, TargetProof: q.TargetProof,
+			TTL: 60000, End: q.NotAfterUnixMS,
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for m.Certificate(lease) == nil {
+			if time.Now().After(deadline) {
+				t.Fatal("cached certificate never became ready")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Flip IPC admission to fenced (e.g. KeyExpiry / heartbeat cutoff).
+		errFenced := ipc.ErrAdmissionFenced
+		admissionErr.Store(&errFenced)
+
+		// Lock-free Certificate(l) rejects immediately.
+		if cert := m.Certificate(lease); cert != nil {
+			t.Fatal("Certificate() served cached cert after IPC admission fenced")
+		}
+		// Prepare rejects immediately with IPC error code.
+		q2 := q
+		q2.OperationID = "op-ipc-adm-2"
+		q2.LeaseID = "lease-ipc-adm-2"
+		if _, code := m.Control(t.Context(), 1, q2); code != ipc.ErrAdmissionFenced.Error() {
+			t.Fatalf("Prepare after IPC fence got %q, want %q", code, ipc.ErrAdmissionFenced.Error())
+		}
+		// prune cleared cached snapshot and stopped worker group.
+		m.mu.Lock()
+		stopped := m.group == nil && m.current.Load() == nil
+		m.mu.Unlock()
+		if !stopped {
+			t.Fatal("prune did not clear cached snapshot and stop group on IPC fence")
+		}
+	})
+}
+
+// Regression test for B-P1-6: Activate must verify the preparation permit's
+// original 3-clock cutoff against the second readLocked sample before clearing
+// m.transfer or creating any committed permit.
+func TestActivateRejectsExpiredPreparationPermitOnSecondRead(t *testing.T) {
+	for _, clockAxis := range []string{"boot_expired", "mono_expired", "utc_expired"} {
+		t.Run(clockAxis, func(t *testing.T) {
+			root := testRoot(t)
+			fresh := issue(t, 90*24*time.Hour, 89*24*time.Hour)
+			bakedroots.ResetForTest(t, fresh.chain)
+			seed(t, root, fresh)
+
+			startAt := time.Now()
+			var phase atomic.Int32
+			var activateReads atomic.Int32
+			curClock := func() (ipc.ClockReading, error) {
+				if phase.Load() == 0 {
+					return ipc.ClockReading{Time: startAt, Boot: 0}, nil
+				}
+				n := activateReads.Add(1)
+				if n == 1 {
+					// First readLocked (inside m.prepared): still valid on all 3 clocks (< 50ms).
+					return ipc.ClockReading{Time: startAt.Add(10 * time.Millisecond), Boot: 10 * time.Millisecond}, nil
+				}
+				// Second readLocked (inside Activate after m.prepared): crosses the 50ms
+				// preparation permit cutoff on the target axis while staying trusted (<250ms).
+				switch clockAxis {
+				case "boot_expired":
+					// 130ms masked pause (<250ms wake threshold): boot=150ms crosses 50ms boot cutoff
+					// while mono and UTC are only +20ms.
+					return ipc.ClockReading{Time: startAt.Add(20 * time.Millisecond), Boot: 150 * time.Millisecond}, nil
+				case "mono_expired":
+					// Advance all clocks by +60ms cleanly (trusted): crosses 50ms mono cutoff
+					// while boot and UTC cutoffs are adjusted to +200ms below.
+					return ipc.ClockReading{Time: startAt.Add(60 * time.Millisecond), Boot: 60 * time.Millisecond}, nil
+				default:
+					// Advance all clocks by +60ms cleanly (trusted): crosses 50ms UTC cutoff
+					// while mono and boot cutoffs are adjusted to +200ms below.
+					return ipc.ClockReading{Time: startAt.Add(60 * time.Millisecond), Boot: 60 * time.Millisecond}, nil
+				}
+			}
+
+			lc := &local.Client{OmitAuth: true, Transport: roundTrip(func(*http.Request) *http.Response {
+				t.Error("unexpected ACME call")
+				return fresh.response()
+			})}
+			m := New(t.Context(), func() ipc.Identity {
+				id := identity()
+				id.IdentityObservedAtUnixMS = uint64(startAt.UnixMilli())
+				return id
+			}, func() (string, *local.Client) { return root, lc }, func(context.Context, string) (string, error) {
+				return strings.Repeat("b", 64), nil
+			})
+			m.SetClock(curClock)
+			defer m.Close()
+
+			m.Revoke(1, false, nil)
+			if !m.Activate(1, ipc.Inbound{Enabled: true}) {
+				t.Fatal("initial inbound enable failed")
+			}
+			prepEnd := uint64(startAt.Add(50 * time.Millisecond).UnixMilli())
+			q := ipc.CertificateRequest{
+				Action:          "prepare",
+				FQDN:            name,
+				OperationID:     "op-b-p1-6-" + clockAxis,
+				LeaseID:         "lease-b-p1-6-" + clockAxis,
+				ServiceRevision: 1,
+				Target:          "127.0.0.1:8080",
+				TargetProof:     strings.Repeat("b", 64),
+				NotAfterUnixMS:  prepEnd,
+			}
+			if _, code := m.Control(t.Context(), 1, q); code != "" {
+				t.Fatalf("prepare failed: %s", code)
+			}
+			lease := ipc.Lease{
+				Kind: "service", Protocol: "https", ServiceRevision: 1, ID: q.LeaseID,
+				FQDN: name, Target: q.Target, TargetProof: q.TargetProof,
+				TTL: 60000, End: uint64(startAt.Add(time.Minute).UnixMilli()),
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for m.Certificate(lease) == nil {
+				if time.Now().After(deadline) {
+					t.Fatal("cached certificate never became ready")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			// Move preparation permit into m.transfer at gen=2.
+			m.Revoke(2, true, nil)
+
+			// Isolate the exact clock axis under test so ONLY that single axis crosses on read #2.
+			m.mu.Lock()
+			if p, ok := m.transfer[lease.ID]; ok {
+				switch clockAxis {
+				case "mono_expired":
+					p.cutoff.Boot = 200 * time.Millisecond
+					p.cutoff.UTC = uint64(startAt.Add(200 * time.Millisecond).UnixMilli())
+					m.transfer[lease.ID] = p
+				case "utc_expired":
+					p.cutoff.Boot = 200 * time.Millisecond
+					p.cutoff.Mono = startAt.Add(200 * time.Millisecond)
+					m.transfer[lease.ID] = p
+				}
+			}
+			m.mu.Unlock()
+
+			// Trigger the 2-sample transition inside Activate.
+			phase.Store(1)
+			if m.Activate(2, ipc.Inbound{Enabled: true, Leases: []ipc.Lease{lease}}) {
+				t.Fatalf("Activate consumed an expired preparation permit on %s", clockAxis)
+			}
+			if activateReads.Load() < 2 {
+				t.Fatalf("expected at least 2 clock reads during Activate, got %d", activateReads.Load())
+			}
+			m.mu.Lock()
+			hasGroup := m.group != nil
+			m.mu.Unlock()
+			if hasGroup {
+				t.Fatal("Activate created a committed permit group after preparation permit expired")
+			}
+			if cert := m.Certificate(lease); cert != nil {
+				t.Fatal("Certificate() returned a cert after rejected Activate")
+			}
+		})
+	}
+}
+
+// Regression test for B-P1-7: locally detected clock faults in certificate.Manager
+// must immediately invoke onClockFault (both on lock-free Certificate() and locked paths).
+func TestCertificateClockFaultInvokesCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault int32
+		path  string
+	}{
+		{"cert_lookup_clock_error", 1, "certificate"},
+		{"control_backward_jump", 2, "control"},
+		{"control_masked_250ms_suspend", 3, "control"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := testRoot(t)
+			fresh := issue(t, 90*24*time.Hour, 89*24*time.Hour)
+			bakedroots.ResetForTest(t, fresh.chain)
+			seed(t, root, fresh)
+
+			startAt := time.Now()
+			var mode atomic.Int32
+			lc := &local.Client{OmitAuth: true, Transport: roundTrip(func(*http.Request) *http.Response {
+				return fresh.response()
+			})}
+			m := New(t.Context(), func() ipc.Identity {
+				id := identity()
+				id.IdentityObservedAtUnixMS = uint64(startAt.UnixMilli())
+				return id
+			}, func() (string, *local.Client) { return root, lc }, func(context.Context, string) (string, error) {
+				return strings.Repeat("b", 64), nil
+			})
+			m.SetClock(func() (ipc.ClockReading, error) {
+				switch mode.Load() {
+				case 1:
+					return ipc.ClockReading{}, errors.New("clock_io_error")
+				case 2:
+					return ipc.ClockReading{Time: startAt.Add(-10 * time.Millisecond), Boot: 0}, nil
+				case 3:
+					return ipc.ClockReading{Time: startAt.Add(time.Second), Boot: time.Second + ipc.WakeThreshold}, nil
+				default:
+					return ipc.ClockReading{Time: startAt.Add(50 * time.Millisecond), Boot: 50 * time.Millisecond}, nil
+				}
+			})
+			defer m.Close()
+
+			var faultCalls atomic.Int32
+			m.SetClockFault(func(err error) {
+				if err != nil {
+					faultCalls.Add(1)
+				}
+			})
+
+			m.Revoke(1, false, nil)
+			if !m.Activate(1, ipc.Inbound{Enabled: true}) {
+				t.Fatal("activate failed")
+			}
+
+			mode.Store(tc.fault)
+			if tc.path == "certificate" {
+				if cert := m.Certificate(ipc.Lease{Protocol: "https", FQDN: name, ID: "l1"}); cert != nil {
+					t.Fatal("Certificate() returned non-nil on clock error")
+				}
+			} else {
+				if _, code := m.Control(t.Context(), 1, ipc.CertificateRequest{Action: "status", FQDN: name}); code != "clock_untrusted" {
+					t.Fatalf("Control got %q, want clock_untrusted", code)
+				}
+			}
+			if faultCalls.Load() == 0 {
+				t.Fatalf("onClockFault was not invoked for %s", tc.name)
+			}
+		})
+	}
 }
