@@ -3,9 +3,8 @@ package ring
 import (
 	"context"
 	"errors"
-	"maps"
 	"reflect"
-	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -70,13 +69,13 @@ func (m *Manager) RevokeConflictingGates(ctx context.Context, reservedPorts []ui
 	ports := g.opts.Ports.clone()
 	ports.Reserved = append(ports.Reserved, reservedPorts...)
 	denied := ComputeDeniedTargets(ports)
-	next := maps.Clone(g.live)
+	next := cloneGateEntries(g.live)
 	for id, l := range next {
-		if _, err := ValidateGateTarget(l.Target, denied); err != nil || slices.Contains(denied, l.ListenPort) {
+		if _, err := ValidateGateTarget(l.Target, denied); err != nil || containsUint16(denied, l.ListenPort) {
 			delete(next, id)
 		}
 	}
-	if len(next) == len(g.live) && slices.Equal(denied, g.reserved) {
+	if len(next) == len(g.live) && equalUint16s(denied, g.reserved) {
 		return nil
 	}
 	_, err := g.publish(withGatePublishMeta(ctx, gatePublishMeta{noGenCAS: true}), next, denied,
@@ -109,13 +108,20 @@ func (m *Manager) BeginConfigApply() func() {
 	m.mu.Unlock()
 	return sync.OnceFunc(func() {
 		m.mu.Lock()
-		defer m.mu.Unlock()
+		var tightenChild *child
+		var tightenGen uint64
+		var tightenAt time.Time
 		if m.configFence == f {
 			f.holders--
 			if f.holders == 0 {
 				m.configFence = nil
 				m.configEpoch++
+				tightenChild, tightenGen, tightenAt = m.takeDeferredKeyExpiryTightenLocked()
 			}
+		}
+		m.mu.Unlock()
+		if tightenChild != nil {
+			m.startDeferredKeyExpiryTighten(tightenChild, tightenGen, tightenAt)
 		}
 	})
 }
@@ -136,6 +142,9 @@ type AppliedConfigPlan struct {
 	gates         *gateProjectionChange
 	hash, oldHash string
 	projection    *gateProjection
+	priorLimits   store.RingLimits
+	nextLimits    store.RingLimits
+	stops         map[string]store.RingStop
 }
 
 // ConfigCommitReceipt identifies the durable configuration publication.
@@ -186,19 +195,24 @@ func (m *Manager) planAppliedConfig(ctx context.Context, cfg store.RingConfigura
 		m.mu.Unlock()
 		return nil, ErrServicePersistence
 	}
+	if !readOnly {
+		if err := m.reconcileArmedTemplateLocked(cfg, commit); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		old = m.state.clone()
+	}
 	plan := &AppliedConfigPlan{
 		owner: m, epoch: m.configEpoch, config: cfg, digest: store.RingConfigDigest(cfg),
-		reserved: slices.Clone(newlyReservedPorts), revoke: make(map[string]approvalVersion),
+		reserved: cloneUint16s(newlyReservedPorts), revoke: make(map[string]approvalVersion),
 		base: gateConfigBase{
 			child: c, instance: old.InstanceID, generation: old.AuthGeneration, sequence: m.gateSequence(),
 			effective: old.Effective, phase: old.Phase, commitRevision: commit.Revision, commitDigest: commit.Digest,
 			configEpoch: m.configEpoch,
 		},
 	}
-	for name, a := range m.ingress.disk.Approvals {
-		if a.ID != "" && a.PolicyDigest != store.RingServiceDigest(cfg, name) {
-			plan.revoke[name] = versionOf(a)
-		}
+	for _, name := range store.RingServiceRevocations(m.ingress.disk.Approvals, cfg) {
+		plan.revoke[name] = versionOf(m.ingress.disk.Approvals[name])
 	}
 	var active *lifecyclePolicy
 	oldCfg, oldSchedule := store.DefaultRingConfig(), m.schedule
@@ -228,10 +242,13 @@ func (m *Manager) planAppliedConfig(ctx context.Context, cfg store.RingConfigura
 	if err != nil {
 		return nil, ErrLockdown
 	}
-	nextPlan, _, err := configTightening(active, old, cfg, schedule, prior, now.UTC)
+	nextPlan, nextStops, err := configTightening(active, old, cfg, schedule, prior, now, m.currentBootID())
 	if err != nil {
 		return nil, err
 	}
+	plan.priorLimits = prior
+	plan.nextLimits = nextPlan.input.Limits
+	plan.stops = nextStops
 
 	if c == nil {
 		return plan, nil
@@ -270,7 +287,7 @@ func (m *Manager) planAppliedConfig(ctx context.Context, cfg store.RingConfigura
 	newCurWin := nextPlan.decision.CurrentWindow
 
 	if nextEffective.Relay && (old.Relay.UDPPort == nil || *old.Relay.UDPPort != cfg.Relay.Port ||
-		!slices.Equal(old.Relay.StaticEndpoints, cfg.Relay.StaticEndpoints)) {
+		!equalStrings(old.Relay.StaticEndpoints, cfg.Relay.StaticEndpoints)) {
 		nextEffective.Relay = false
 		nextPlan.input.Relay = nil
 	}
@@ -390,7 +407,7 @@ func (m *Manager) planAppliedConfig(ctx context.Context, cfg store.RingConfigura
 
 	if nextEffective.Relay {
 		p.Relay.Deadline = capWire(p.Relay.Deadline, capabilityBound(deadlines.Relay, nextPlan.input.Relay))
-		if p.Relay.Deadline == nil || cfg.Relay.Port == 0 || slices.Contains(relayDeniedTargets(relayPorts, p.Inbound.ActiveLeases), cfg.Relay.Port) {
+		if p.Relay.Deadline == nil || cfg.Relay.Port == 0 || containsUint16(relayDeniedTargets(relayPorts, p.Inbound.ActiveLeases), cfg.Relay.Port) {
 			nextEffective.Relay = false
 		}
 	}
@@ -460,7 +477,7 @@ func (m *Manager) planAppliedConfig(ctx context.Context, cfg store.RingConfigura
 		return nil, ErrValidation
 	}
 	if plan.gates != nil && plan.hash == plan.oldHash && projection != nil &&
-		projection.Bounds == nextBounds && slices.Equal(projection.Reserved, ComputeDeniedTargets(ports)) {
+		projection.Bounds == nextBounds && equalUint16s(projection.Reserved, ComputeDeniedTargets(ports)) {
 		plan.gates = nil
 	}
 	return plan, nil
@@ -475,15 +492,17 @@ func minConfigEnd(a, b time.Time) time.Time {
 
 // Compute candidate authority and negative records without changing the
 // manager's installed configuration, authorization, or durable limits.
-func configTightening(active *lifecyclePolicy, old RingAuthorizationState, cfg store.RingConfiguration, schedule *ScheduleEvaluator, prior store.RingLimits, now time.Time) (lifecyclePolicy, map[string]store.RingStop, error) {
+func configTightening(active *lifecyclePolicy, old RingAuthorizationState, cfg store.RingConfiguration, schedule *ScheduleEvaluator, prior store.RingLimits, now ClockSample, currentBootID string) (lifecyclePolicy, map[string]store.RingStop, error) {
+	nowUTC := now.UTC.UTC()
 	plan := lifecyclePolicy{config: cfg}
 	if active != nil {
 		plan.input = active.input
 		plan.input.SliceEnd = active.decision.SliceEnd
+		captureTemplateCeilings(active.decision, &plan.input)
 	}
 	in := &plan.input
-	in.Now, in.Schedule, in.State, in.IdentityExpiry = now, schedule, old.RingAuthorizationState, old.IdentityAndDirectory.KeyExpiryAt
-	limits, stops, err := tightenLimits(prior, in.State.ManualStop, in.State.PerCapabilityStops, schedule.maxSession, now)
+	in.Now, in.Schedule, in.State, in.IdentityExpiry = nowUTC, schedule, old.RingAuthorizationState, old.IdentityAndDirectory.KeyExpiryAt
+	limits, stops, err := tightenLimits(prior, in.State.ManualStop, in.State.PerCapabilityStops, schedule.maxSession, now, currentBootID, schedule)
 	if err != nil {
 		return lifecyclePolicy{}, nil, err
 	}
@@ -507,15 +526,19 @@ func configTightening(active *lifecyclePolicy, old RingAuthorizationState, cfg s
 		if g == nil {
 			return nil
 		}
-		end, ok := g.end(now, schedule.maxSession)
-		if !ok || !end.After(now) {
+		end, ok := g.end(nowUTC, schedule.maxSession)
+		if !ok || !end.After(nowUTC) {
 			return nil
 		}
 		return &ManualGrant{IssuedAt: g.IssuedAt, Deadline: end}
 	}
 	if in.Session != nil {
 		if grant := narrow(&in.Session.ManualGrant); grant != nil {
-			in.Session = &ManualSession{ManualGrant: *grant, Capabilities: in.Session.Capabilities}
+			in.Session = &ManualSession{
+				ManualGrant:     *grant,
+				Capabilities:    in.Session.Capabilities,
+				TemplateBounded: in.Session.TemplateBounded,
+			}
 		} else {
 			in.Session = nil
 		}
@@ -529,7 +552,13 @@ func tightenOutbound(out *wire.Outbound, mode string, peers []string, aliases ma
 		out.PolicyMode = "allowlist"
 		out.AllowedPeers = append([]string{}, peers...)
 	} else if out.PolicyMode == "allowlist" && mode == "allowlist" {
-		out.AllowedPeers = slices.DeleteFunc(out.AllowedPeers, func(id string) bool { return !slices.Contains(peers, id) })
+		kept := out.AllowedPeers[:0]
+		for _, id := range out.AllowedPeers {
+			if containsString(peers, id) {
+				kept = append(kept, id)
+			}
+		}
+		out.AllowedPeers = kept
 	}
 	for alias, id := range out.Aliases {
 		if aliases[alias] != id || !allows(*out, id) {
@@ -546,16 +575,22 @@ func tightenSourceFilter(cur, next wire.SourceFilter) wire.SourceFilter {
 	case cur.State == "omitted" && next.State == "omitted":
 		return wire.SourceFilter{State: "omitted"}
 	case cur.State == "omitted" && next.State == "restricted":
-		return wire.SourceFilter{State: "restricted", Peers: slices.Clone(next.Peers), Tags: slices.Clone(next.Tags)}
+		return wire.SourceFilter{State: "restricted", Peers: cloneStrings(next.Peers), Tags: cloneStrings(next.Tags)}
 	case cur.State == "restricted" && next.State == "omitted":
-		return wire.SourceFilter{State: "restricted", Peers: slices.Clone(cur.Peers), Tags: slices.Clone(cur.Tags)}
+		return wire.SourceFilter{State: "restricted", Peers: cloneStrings(cur.Peers), Tags: cloneStrings(cur.Tags)}
 	case cur.State == "restricted" && next.State == "restricted":
-		peers := slices.DeleteFunc(slices.Clone(cur.Peers), func(peer string) bool {
-			return !slices.Contains(next.Peers, peer)
-		})
-		tags := slices.DeleteFunc(slices.Clone(cur.Tags), func(tag string) bool {
-			return !slices.Contains(next.Tags, tag)
-		})
+		var peers []string
+		for _, peer := range cur.Peers {
+			if containsString(next.Peers, peer) {
+				peers = append(peers, peer)
+			}
+		}
+		var tags []string
+		for _, tag := range cur.Tags {
+			if containsString(next.Tags, tag) {
+				tags = append(tags, tag)
+			}
+		}
 		if len(peers)+len(tags) > 0 {
 			return wire.SourceFilter{State: "restricted", Peers: peers, Tags: tags}
 		}
@@ -564,13 +599,17 @@ func tightenSourceFilter(cur, next wire.SourceFilter) wire.SourceFilter {
 }
 
 func cloneRingConfig(cfg store.RingConfiguration) store.RingConfiguration {
-	cfg.Outbound.AllowedPeers = slices.Clone(cfg.Outbound.AllowedPeers)
-	cfg.Outbound.Aliases = maps.Clone(cfg.Outbound.Aliases)
+	cfg.Outbound.AllowedPeers = cloneStrings(cfg.Outbound.AllowedPeers)
+	cfg.Outbound.Aliases = cloneStringMap(cfg.Outbound.Aliases)
 	cfg.Inbound = cloneInboundConfig(cfg.Inbound)
-	cfg.Relay.StaticEndpoints = slices.Clone(cfg.Relay.StaticEndpoints)
-	cfg.Schedule.Windows = slices.Clone(cfg.Schedule.Windows)
+	cfg.Relay.StaticEndpoints = cloneStrings(cfg.Relay.StaticEndpoints)
+	if cfg.Schedule.Windows != nil {
+		ws := make([]store.RingWindow, len(cfg.Schedule.Windows))
+		copy(ws, cfg.Schedule.Windows)
+		cfg.Schedule.Windows = ws
+	}
 	for idx := range cfg.Schedule.Windows {
-		cfg.Schedule.Windows[idx].Days = slices.Clone(cfg.Schedule.Windows[idx].Days)
+		cfg.Schedule.Windows[idx].Days = cloneStrings(cfg.Schedule.Windows[idx].Days)
 	}
 	return cfg
 }
@@ -605,21 +644,128 @@ func (m *Manager) loadRingCommit() (store.RingCommit, error) {
 	return store.LoadRingCommit(m.root)
 }
 
+func ringCommitEqual(a, b store.RingCommit) bool {
+	return a.Version == b.Version &&
+		a.Revision == b.Revision &&
+		a.Digest == b.Digest &&
+		a.BaseDigest == b.BaseDigest &&
+		a.CoreInputsDigest == b.CoreInputsDigest &&
+		a.BindingDigest == b.BindingDigest &&
+		func() bool {
+			if len(a.Services) != len(b.Services) {
+				return false
+			}
+			for k, v := range a.Services {
+				v2, ok := b.Services[k]
+				if !ok || v != v2 {
+					return false
+				}
+			}
+			return true
+		}()
+}
+
 // Configuration-driven grants require a committed declaration. Revision
 // zero retains the legacy bootstrap path before the first Ring publication.
-func (m *Manager) loadGrantConfig(root *store.Root) (store.RingConfiguration, error) {
+func (m *Manager) loadGrantConfigWithCommit(root *store.Root) (store.RingConfiguration, store.RingCommit, error) {
 	cfg, _, err := store.LoadRingConfig(root)
 	if err != nil {
-		return cfg, err
+		return cfg, store.RingCommit{}, err
 	}
 	commit, err := m.loadRingCommit()
 	if err != nil {
-		return cfg, ErrServicePersistence
+		return cfg, store.RingCommit{}, ErrServicePersistence
 	}
 	if commit.Revision != 0 && commit.Digest != store.RingConfigDigest(cfg) {
-		return cfg, ErrConfigUncommitted
+		return cfg, store.RingCommit{}, ErrConfigUncommitted
 	}
-	return cfg, nil
+	return cfg, commit, nil
+}
+
+func (m *Manager) loadGrantConfig(root *store.Root) (store.RingConfiguration, error) {
+	cfg, _, err := m.loadGrantConfigWithCommit(root)
+	return cfg, err
+}
+
+func (m *Manager) loadCommittedGrantConfigWithCommit(root *store.Root) (store.RingConfiguration, store.RingCommit, error) {
+	cfg, commit, err := m.loadGrantConfigWithCommit(root)
+	if err != nil {
+		return cfg, store.RingCommit{}, err
+	}
+	if commit.Revision == 0 || commit.Digest != store.RingConfigDigest(cfg) {
+		return cfg, store.RingCommit{}, ErrConfigUncommitted
+	}
+	return cfg, commit, nil
+}
+
+func (m *Manager) loadCommittedGrantConfig(root *store.Root) (store.RingConfiguration, error) {
+	cfg, _, err := m.loadCommittedGrantConfigWithCommit(root)
+	return cfg, err
+}
+
+func (m *Manager) disarmTemplateLocked() error {
+	if err := m.disk.DisarmTemplate(); err != nil {
+		m.state.Lockdown.Active = true
+		return ErrLockdown
+	}
+	return m.refreshLocked()
+}
+
+func (m *Manager) reconcileArmedTemplateLocked(cfg store.RingConfiguration, commit store.RingCommit) error {
+	if !m.state.Binding.TemplateArmed {
+		return nil
+	}
+	armedRev := m.state.Binding.ArmedCommitRevision
+	if commit.Revision == 0 {
+		if armedRev > 0 {
+			return m.disarmTemplateLocked()
+		}
+		return nil
+	}
+	if commit.Revision < armedRev {
+		return m.disarmTemplateLocked()
+	}
+	cfgMatchesCommit := commit.Digest == store.RingConfigDigest(cfg)
+	if commit.Revision > armedRev {
+		// Fail-closed: if we cannot prove an unbroken reconciliation through
+		// commit.Revision (current config doesn't match commit.Digest or a
+		// commit jumped past an unreconciled intermediate revision), disarm.
+		if !cfgMatchesCommit || (armedRev > 0 && commit.Revision > armedRev+1) {
+			return m.disarmTemplateLocked()
+		}
+		if err := m.disk.ReconcileArmedTemplate(cfg, commit.Revision); err != nil {
+			m.state.Lockdown.Active = true
+			return ErrLockdown
+		}
+		return m.refreshLocked()
+	}
+	if !cfgMatchesCommit {
+		return nil
+	}
+	if err := m.disk.ReconcileArmedTemplate(cfg, commit.Revision); err != nil {
+		m.state.Lockdown.Active = true
+		return ErrLockdown
+	}
+	return m.refreshLocked()
+}
+
+// ReconcileCommittedArmedTemplate shrinks or disarms durable template arming
+// whenever config_commit.json already matches cfg. Safe to invoke after an
+// interrupted CommitRingConfig -> InstallCommittedConfig handoff.
+func (m *Manager) ReconcileCommittedArmedTemplate(cfg store.RingConfiguration) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrStopped
+	}
+	commit, err := store.LoadRingCommit(m.root)
+	if err != nil {
+		return ErrServicePersistence
+	}
+	return m.reconcileArmedTemplateLocked(cfg, commit)
 }
 
 // TightenForApply withdraws approvals and publishes only a reduction of the
@@ -748,13 +894,18 @@ func (m *Manager) InstallCommittedConfig(ctx context.Context, cfg store.RingConf
 	if err != nil {
 		return err
 	}
+	var tightenChild *child
+	var tightenGen uint64
+	var tightenAt time.Time
+	defer func() {
+		if tightenChild != nil {
+			m.startDeferredKeyExpiryTighten(tightenChild, tightenGen, tightenAt)
+		}
+	}()
 	m.serial.Lock()
 	defer m.serial.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if m.closed {
 		return ErrStopped
 	}
@@ -764,6 +915,14 @@ func (m *Manager) InstallCommittedConfig(ctx context.Context, cfg store.RingConf
 	}
 	if commit.Revision != receipt.Revision || commit.Digest != receipt.Digest {
 		return ErrGeneration
+	}
+	// Monotone arming reconciliation MUST run as soon as the durable commit is
+	// observed, even if settlement context expires or the manager is busy.
+	if err := m.reconcileArmedTemplateLocked(cfg, commit); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if receipt.TxID != "" {
 		rt, err := store.ReadRuntimeState(m.root, m.paths.ConfigDir)
@@ -790,7 +949,14 @@ func (m *Manager) InstallCommittedConfig(ctx context.Context, cfg store.RingConf
 	if err != nil {
 		return ErrLockdown
 	}
-	candidate, stops, err := configTightening(m.active, m.state, cfg, schedule, prior, now.UTC)
+	candidate, stops, err := configTightening(m.active, m.state, cfg, schedule, prior, now, m.currentBootID())
+	if err != nil {
+		return err
+	}
+	// Durably persist tightened ceilings and any immediate expiry stops BEFORE
+	// dropping an active grant or aborting the child so a crash or stop can
+	// never fall back to the template.
+	limits, err := m.persistLimitsLocked(prior, candidate.input.Limits, stops)
 	if err != nil {
 		return err
 	}
@@ -815,31 +981,70 @@ func (m *Manager) InstallCommittedConfig(ctx context.Context, cfg store.RingConf
 			}
 		}
 	}
-	limits, err := m.persistLimitsLocked(prior, candidate.input.Limits, stops)
-	if err != nil {
+	if err := m.reconcileArmedTemplateLocked(cfg, commit); err != nil {
 		return err
 	}
-	if m.configReceipt == receipt && limits == prior {
+	if m.configReceipt == receipt && limits.Equal(prior) {
 		if tightened {
-			m.completeConfigFenceLocked()
+			tightenChild, tightenGen, tightenAt = m.completeConfigFenceLocked()
 		}
 		return nil
 	}
 	m.configReceipt, m.committedConfig = receipt, &cfg
 	if m.active != nil {
+		prev := m.active.decision
 		candidate.input.Limits = limits
 		candidate.input.State = m.state.RingAuthorizationState
-		window, idle := candidate.decision.CurrentWindow, candidate.decision.IdleTimeout
-		candidate.decision = m.active.decision
-		candidate.decision.CurrentWindow, candidate.decision.IdleTimeout = window, idle
+		candidate.input.SliceEnd = prev.SliceEnd
+		captureTemplateCeilings(prev, &candidate.input)
+		evalIn := candidate.input
+		if !m.state.Effective.Outbound {
+			evalIn.State.PerCapabilityStops.Outbound = store.RingStop{Active: true}
+		}
+		if !m.state.Effective.Inbound {
+			evalIn.State.PerCapabilityStops.Inbound = store.RingStop{Active: true}
+		}
+		if !m.state.Effective.Relay {
+			evalIn.State.PerCapabilityStops.Relay = store.RingStop{Active: true}
+		}
+		candidate.decision = ResolveEffectivePolicy(evalIn)
+		captureTemplateCeilings(candidate.decision, &candidate.input)
+		livePolicy := m.state.Policy
+		syncPublishedWireRotation(&candidate.decision, prev, livePolicy)
+		candidate.update(&livePolicy)
+		// Preserve live wire authority (including CapabilityDeadlines pointers)
+		// while refreshing schedule metadata and tightened hard_end/Authorization.
+		candidate.decision.Effective = prev.Effective
+		candidate.decision.ShouldRunPlugin = prev.ShouldRunPlugin
+		candidate.decision.Deadline = prev.Deadline
+		candidate.decision.CapabilityDeadlines = prev.CapabilityDeadlines
+		if candidate.decision.Authorization.TicketRotation {
+			if !prev.SliceEnd.IsZero() {
+				candidate.decision.SliceEnd = prev.SliceEnd
+			}
+			if !prev.RotateAt.IsZero() && (candidate.decision.RotateAt.IsZero() || candidate.decision.RotateAt.After(prev.RotateAt)) {
+				candidate.decision.RotateAt = prev.RotateAt
+			}
+			if !prev.Authorization.RotateAt.IsZero() && (candidate.decision.Authorization.RotateAt.IsZero() || candidate.decision.Authorization.RotateAt.After(prev.Authorization.RotateAt)) {
+				candidate.decision.Authorization.RotateAt = prev.Authorization.RotateAt
+			}
+			if candidate.decision.Authorization.RotateAt.IsZero() {
+				candidate.decision.Authorization.RotateAt = candidate.decision.RotateAt
+			}
+		} else {
+			candidate.decision.SliceEnd = time.Time{}
+			candidate.decision.RotateAt = time.Time{}
+			candidate.decision.Authorization.RotateAt = time.Time{}
+		}
 		m.active = &candidate
+		m.state.Authorization = candidate.decision.Authorization.clone()
 	}
 	m.scheduleLocked(schedule, now.UTC)
 	ports := m.gatePortsLocked(cfg)
 	ports.Reserved = append(ports.Reserved, reserved...)
 	m.configEpoch++
 	if tightened {
-		m.completeConfigFenceLocked()
+		tightenChild, tightenGen, tightenAt = m.completeConfigFenceLocked()
 	}
 	projection := m.publishGateProjectionLocked(&gateProjectionChange{ports: ports}, receipt.Revision)
 	if g := projection.Registry; g != nil {
@@ -850,11 +1055,13 @@ func (m *Manager) InstallCommittedConfig(ctx context.Context, cfg store.RingConf
 	return nil
 }
 
-func (m *Manager) completeConfigFenceLocked() {
+func (m *Manager) completeConfigFenceLocked() (*child, uint64, time.Time) {
 	if m.configFence != nil && m.configFence.holders == 1 {
 		m.configFence = nil
 		m.configEpoch++
+		return m.takeDeferredKeyExpiryTightenLocked()
 	}
+	return nil, 0, time.Time{}
 }
 
 // ReconcileAppliedConfig is the compatibility entry point. It can install
@@ -908,7 +1115,7 @@ func reconcileGateEntries(entries map[string]gateEntry, cfg store.RingInboundCon
 	denied := ComputeDeniedTargets(ports)
 	for id, e := range entries {
 		_, err := ValidateGateTarget(e.Target, denied)
-		if err != nil || slices.Contains(denied, e.ListenPort) || e.end.remainingAt(now) < time.Millisecond ||
+		if err != nil || containsUint16(denied, e.ListenPort) || e.end.remainingAt(now) < time.Millisecond ||
 			!sourceFilterEqual(e.SourceFilters[0], tightenedGlobal) || !sourceFilterEqual(e.SourceFilters[0], newGlobal) ||
 			!presetStillMatches(e.RingInboundLease, cfg) {
 			continue
@@ -934,12 +1141,24 @@ func reconcileGateEntries(entries map[string]gateEntry, cfg store.RingInboundCon
 func cloneInboundConfig(c store.RingInboundConfig) store.RingInboundConfig {
 	out := c
 	out.RingSources = cloneSources(c.RingSources)
-	out.Presets = maps.Clone(c.Presets)
+	if c.Presets != nil {
+		p := make(map[string]store.RingPreset, len(c.Presets))
+		for k, v := range c.Presets {
+			p[k] = v
+		}
+		out.Presets = p
+	}
 	for name, p := range c.Presets {
 		p.RingSources = cloneSources(p.RingSources)
 		out.Presets[name] = p
 	}
-	out.Services = maps.Clone(c.Services)
+	if c.Services != nil {
+		s := make(map[string]store.RingService, len(c.Services))
+		for k, v := range c.Services {
+			s[k] = v
+		}
+		out.Services = s
+	}
 	for name, service := range c.Services {
 		service.RingSources = cloneSources(service.RingSources)
 		out.Services[name] = service
@@ -953,7 +1172,7 @@ func (m *Manager) ConfigInventory() ([]uint16, []wire.Lease, error) {
 	var in PortReservationInput
 	if m.portReservations != nil {
 		in = m.portReservations()
-		in.Reserved = slices.Clone(in.Reserved)
+		in.Reserved = cloneUint16s(in.Reserved)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1011,9 +1230,9 @@ func (m *Manager) ConfigGateImpact(cfg store.RingConfiguration, reserved ...uint
 				shorten = append(shorten, prior.GateName)
 			}
 		}
-		slices.Sort(revoke)
-		slices.Sort(shorten)
-		return slices.Compact(revoke), slices.Compact(shorten), nil
+		sort.Strings(revoke)
+		sort.Strings(shorten)
+		return compactStrings(revoke), compactStrings(shorten), nil
 	}
 	global := wire.SourceFilter{State: cfg.Inbound.State(), Peers: cfg.Inbound.AllowPeers, Tags: cfg.Inbound.AllowTags}
 	ports := m.portReservationInput(cfg)
@@ -1027,14 +1246,14 @@ func (m *Manager) ConfigGateImpact(cfg store.RingConfiguration, reserved ...uint
 			continue
 		}
 		_, err := ValidateGateTarget(entry.Target, denied)
-		if err != nil || slices.Contains(denied, entry.ListenPort) ||
+		if err != nil || containsUint16(denied, entry.ListenPort) ||
 			!sourceFilterEqual(entry.SourceFilters[0], global) || !presetStillMatches(entry.RingInboundLease, cfg.Inbound) {
 			revoke = append(revoke, entry.GateName)
 		} else if entry.OpenedAt.Add(cfg.Inbound.MaxTTL).Before(entry.ExpiresAt) {
 			shorten = append(shorten, entry.GateName)
 		}
 	}
-	slices.Sort(revoke)
-	slices.Sort(shorten)
-	return slices.Compact(revoke), slices.Compact(shorten), nil
+	sort.Strings(revoke)
+	sort.Strings(shorten)
+	return compactStrings(revoke), compactStrings(shorten), nil
 }

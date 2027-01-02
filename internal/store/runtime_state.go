@@ -8,9 +8,8 @@ import (
 	"io"
 	"io/fs"
 	"net"
-	"slices"
+	"sort"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -295,13 +294,17 @@ func (t ApplyTransaction) MarshalJSON() ([]byte, error) {
 
 func (r ApplyLastRecord) MarshalJSON() ([]byte, error) {
 	type wire ApplyLastRecord
-	r.ClosedListeners = slices.Clone(nonNilSlice(r.ClosedListeners))
-	r.FallbackNotices = slices.Clone(nonNilSlice(r.FallbackNotices))
-	slices.SortStableFunc(r.ClosedListeners, func(a, b ClosedListener) int {
-		return strings.Compare(a.Route, b.Route)
+	cl := make([]ClosedListener, len(r.ClosedListeners))
+	copy(cl, r.ClosedListeners)
+	r.ClosedListeners = cl
+	fn := make([]FallbackNotice, len(r.FallbackNotices))
+	copy(fn, r.FallbackNotices)
+	r.FallbackNotices = fn
+	sort.SliceStable(r.ClosedListeners, func(i, j int) bool {
+		return r.ClosedListeners[i].Route < r.ClosedListeners[j].Route
 	})
-	slices.SortStableFunc(r.FallbackNotices, func(a, b FallbackNotice) int {
-		return strings.Compare(a.Route, b.Route)
+	sort.SliceStable(r.FallbackNotices, func(i, j int) bool {
+		return r.FallbackNotices[i].Route < r.FallbackNotices[j].Route
 	})
 	if r.Error != nil {
 		info := *r.Error

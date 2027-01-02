@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -829,7 +828,7 @@ func (s *Server) publishMemory(state store.RuntimeState) {
 	}
 	s.current = state
 	published := state
-	published.Routes = maps.Clone(state.Routes)
+	published.Routes = cloneActiveRouteStateMap(state.Routes)
 	s.publishedRuntime.Store(&published)
 	s.probeBudgetMu.Lock()
 	defer s.probeBudgetMu.Unlock()
@@ -838,7 +837,7 @@ func (s *Server) publishMemory(state store.RuntimeState) {
 		s.lastDelays = nil
 	}
 	s.budgetSnapshotID = state.ActiveSnapshotID
-	s.budgetRoutes = maps.Clone(state.Routes)
+	s.budgetRoutes = cloneActiveRouteStateMap(state.Routes)
 	s.budgetCoreHealth = state.CoreHealth
 	s.budgetDirty = false
 	s.unreconciledCoreDrift.Store(false)

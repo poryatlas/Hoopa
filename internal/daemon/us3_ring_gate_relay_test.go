@@ -312,10 +312,7 @@ relay:
 	us1Must(t, json.Unmarshal(upRaw, &upReply))
 	if exit == 6 && upReply.Error != nil && upReply.Error.Code == "needs_login" {
 		l.cliJSON(0, "ring", "login", "--confirm-tailnet", "tn-example")
-		v2MihomoEventually(t, "ring login confirmed", func() bool {
-			_, code := l.command("ring", "status", "--require-ready")
-			return code == 0
-		})
+		l.cliJSON(0, "ring", "up", "--mode", "bidirectional", "--for", "1h")
 	} else if exit != 0 {
 		t.Fatalf("ring up bidirectional exit %d: %s", exit, upRaw)
 	}

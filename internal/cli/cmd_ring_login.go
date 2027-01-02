@@ -18,15 +18,33 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type ringLoginCapabilities struct {
+	Outbound bool `json:"outbound"`
+	Inbound  bool `json:"inbound"`
+	Relay    bool `json:"relay"`
+}
+
 type ringLoginResult struct {
-	State                string    `json:"state"`
-	OperationID          string    `json:"operation_id"`
-	AuthGeneration       *uint64   `json:"auth_generation"`
-	ExpiresAt            time.Time `json:"expires_at"`
-	AuthURL              string    `json:"auth_url"`
-	ConfirmationRequired bool      `json:"confirmation_required"`
-	TailnetID            string    `json:"tailnet_id"`
-	MagicDNSSuffix       string    `json:"magic_dns_suffix"`
+	State                string                 `json:"state"`
+	Phase                string                 `json:"phase,omitempty"`
+	Effective            *ringLoginCapabilities `json:"effective,omitempty"`
+	OperationID          string                 `json:"operation_id"`
+	AuthGeneration       *uint64                `json:"auth_generation"`
+	ExpiresAt            time.Time              `json:"expires_at"`
+	AuthURL              string                 `json:"auth_url"`
+	ConfirmationRequired bool                   `json:"confirmation_required"`
+	TailnetID            string                 `json:"tailnet_id"`
+	MagicDNSSuffix       string                 `json:"magic_dns_suffix"`
+}
+
+const ringLoginConfirmedMessage = "Ring login confirmed. Tailnet identity is bound/refreshed and Ring remains stopped with zero active capabilities.\nRun 'hoopa ring up' to activate the committed config/ring.yaml template, or 'hoopa ring up --mode outbound-only --for 2h' for a bounded override."
+const ringLoginActiveMessage = "Ring login confirmed. Tailnet identity is confirmed and Ring authorization is active (phase=ready).\nRun 'hoopa ring status' to inspect active capabilities and deadlines."
+
+func formatRingLoginConfirmedMessage(res ringLoginResult) string {
+	if res.Phase == "ready" || (res.Effective != nil && (res.Effective.Outbound || res.Effective.Inbound || res.Effective.Relay)) {
+		return ringLoginActiveMessage
+	}
+	return ringLoginConfirmedMessage
 }
 
 func (a App) ringLoginCommand(inv Invocation, args []string) error {
@@ -101,6 +119,13 @@ func (a App) ringLoginCommand(inv Invocation, args []string) error {
 	in, inputFile := inv.Stdin.(*os.File)
 	out, outputFile := inv.Stdout.(*os.File)
 	if inv.JSON || len(args) != 0 || !inputFile || !outputFile || !isTerminal(int(in.Fd())) || !isTerminal(int(out.Fd())) {
+		if !inv.JSON {
+			var res ringLoginResult
+			if json.Unmarshal(data, &res) == nil && res.State == "confirmed" {
+				_, err := fmt.Fprintln(inv.Stdout, formatRingLoginConfirmedMessage(res))
+				return err
+			}
+		}
 		return renderRingResult(inv, data)
 	}
 	var result ringLoginResult
@@ -113,7 +138,7 @@ func (a App) ringLoginCommand(inv Invocation, args []string) error {
 func finishRingLogin(ctx context.Context, client *controlClient, in *os.File, out, stderr io.Writer, initial ringLoginResult) (err error) {
 	switch initial.State {
 	case "confirmed":
-		_, err := fmt.Fprintln(out, "Ring login confirmed.")
+		_, err := fmt.Fprintln(out, formatRingLoginConfirmedMessage(initial))
 		return err
 	case "pending", "needs_confirmation":
 	default:
@@ -222,7 +247,7 @@ func finishRingLogin(ctx context.Context, client *controlClient, in *os.File, ou
 	if json.Unmarshal(data, &confirmed) != nil || confirmed.State != "confirmed" || confirmed.OperationID != initial.OperationID {
 		return errors.New("invalid Ring login confirmation response")
 	}
-	_, err = fmt.Fprintln(out, "Ring login confirmed.")
+	_, err = fmt.Fprintln(out, formatRingLoginConfirmedMessage(confirmed))
 	return err
 }
 

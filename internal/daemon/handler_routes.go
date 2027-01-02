@@ -5,7 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -157,7 +157,7 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 		}
 		if r.Type == route.External {
 			entry.Status, entry.ProxyURL = "available", r.ProxyURL
-			if view.tx != nil && slices.Contains(view.tx.CandidateRouteNames, r.Name) {
+			if view.tx != nil && containsString(view.tx.CandidateRouteNames, r.Name) {
 				entry.Status, entry.ProxyURL, entry.Reason = "unavailable", "", "apply_in_progress"
 			}
 		} else {
@@ -202,7 +202,7 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 	for name := range entries {
 		names = append(names, name)
 	}
-	slices.Sort(names)
+	sort.Strings(names)
 	for _, name := range names {
 		entry := entries[name]
 		view.routes = append(view.routes, entry)
@@ -221,7 +221,7 @@ func readRouteViews(stateRoot *store.Root, configDir string, cfg store.Config, d
 		for name := range view.activePools {
 			poolNames = append(poolNames, name)
 		}
-		slices.Sort(poolNames)
+		sort.Strings(poolNames)
 		for _, name := range poolNames {
 			p := view.activePools[name]
 			expected := selections.expectedPool(p)
@@ -316,7 +316,7 @@ func (s *Server) readLiveSelections(ctx context.Context, view *routeViews, onlyR
 		}
 		now := reply.Now
 		group.Now = &now
-		group.SelectionSynced = !slices.Contains(taints, group.GroupName) && now == group.EffectiveNode
+		group.SelectionSynced = !containsString(taints, group.GroupName) && now == group.EffectiveNode
 		resolvedNode, resolvedChain := s.resolveLiveGroupChain(ctx, client, now)
 		if resolvedNode != nil {
 			group.ResolvedNode = resolvedNode
@@ -324,9 +324,10 @@ func (s *Server) readLiveSelections(ctx context.Context, view *routeViews, onlyR
 			group.ResolvedDelayMS = s.cachedNodeDelay(view.runtime.CoreIdentity, group.SnapshotID, group.Generation, *resolvedNode)
 		}
 		if group.Kind != "pool" {
-			if index, found := slices.BinarySearchFunc(view.routes, group.Route, func(r routeView, name string) int {
-				return strings.Compare(r.Name, name)
-			}); found {
+			index := sort.Search(len(view.routes), func(i int) bool {
+				return view.routes[i].Name >= group.Route
+			})
+			if index < len(view.routes) && view.routes[index].Name == group.Route {
 				view.routes[index].LiveNode, view.routes[index].SelectionSynced = group.Now, group.SelectionSynced
 				view.routes[index].ResolvedNode = group.ResolvedNode
 				view.routes[index].ResolvedChain = group.ResolvedChain
@@ -398,10 +399,22 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, routeUnavailable(name, "snapshot_corrupt"))
 		return
 	}
-	index := slices.IndexFunc(view.groups, func(group groupView) bool { return group.Route == name })
+	index := -1
+	for i, group := range view.groups {
+		if group.Route == name {
+			index = i
+			break
+		}
+	}
 	if index < 0 {
-		if slices.ContainsFunc(view.routes, func(r routeView) bool { return r.Name == name }) ||
-			slices.ContainsFunc(inputs.pools, func(p route.Pool) bool { return p.Name == name }) {
+		hasViewRoute := false
+		for _, r := range view.routes {
+			if r.Name == name {
+				hasViewRoute = true
+				break
+			}
+		}
+		if hasViewRoute || hasPoolName(inputs.pools, name) {
 			writeError(w, routeUnavailable(name, "unpublished"))
 		} else {
 			writeError(w, store.ControlError("route_not_found", "Route does not exist", map[string]any{"route": name}))
@@ -501,7 +514,7 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 	var targetRoute store.SnapshotRoute
 	if !published {
 		if s.current.ActiveSnapshotID != "" && bundleErr == nil {
-			if pIdx := slices.IndexFunc(bundle.Manifest.Pools, func(p store.SnapshotPool) bool { return p.Name == name }); pIdx >= 0 {
+			if pIdx := snapshotPoolIndex(bundle.Manifest.Pools, name); pIdx >= 0 {
 				isPool = true
 				targetPool = bundle.Manifest.Pools[pIdx]
 			}
@@ -511,8 +524,7 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 			if err != nil {
 				return nil, err
 			}
-			if slices.ContainsFunc(inputs.routes, func(r route.Route) bool { return r.Name == name }) ||
-				slices.ContainsFunc(inputs.pools, func(p route.Pool) bool { return p.Name == name }) {
+			if hasRouteName(inputs.routes, name) || hasPoolName(inputs.pools, name) {
 				return nil, routeUnavailable(name, "unpublished")
 			}
 			return nil, store.ControlError("route_not_found", "Route does not exist", map[string]any{"route": name})
@@ -521,7 +533,7 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 		if bundleErr != nil {
 			return nil, routeUnavailable(name, "snapshot_corrupt")
 		}
-		index := slices.IndexFunc(bundle.Manifest.Routes, func(r store.SnapshotRoute) bool { return r.Name == name })
+		index := snapshotRouteIndex(bundle.Manifest.Routes, name)
 		if index < 0 {
 			return nil, routeUnavailable(name, "unpublished")
 		}
@@ -554,7 +566,7 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 	if err != nil {
 		return nil, err
 	}
-	if slices.Contains(taints, groupName) {
+	if containsString(taints, groupName) {
 		return nil, routeUnavailable(name, "selector_write_unconfirmed")
 	}
 	if !isPool && active.Status != "available" {
@@ -575,9 +587,9 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 		switch {
 		case targetPool.AutoGroupName != "" && (request.Node == "auto" || request.Node == targetPool.AutoGroupName):
 			targetNode = targetPool.AutoGroupName
-		case targetPool.Kind == "composite" && slices.Contains(targetPool.ChildPools, request.Node):
+		case targetPool.Kind == "composite" && containsString(targetPool.ChildPools, request.Node):
 			targetNode = "hoopa-pool::" + request.Node
-		case slices.Contains(targetPool.Members, request.Node):
+		case containsString(targetPool.Members, request.Node):
 			targetNode = request.Node
 		default:
 			return nil, store.ControlError("invalid_request", "Node is not a candidate for this pool", nil)
@@ -585,7 +597,7 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 	} else {
 		if targetRoute.AutoGroupName != "" && (request.Node == "auto" || request.Node == targetRoute.AutoGroupName) {
 			targetNode = targetRoute.AutoGroupName
-		} else if !slices.Contains(targetRoute.Candidates, request.Node) {
+		} else if !containsString(targetRoute.Candidates, request.Node) {
 			return nil, store.ControlError("invalid_request", "Node is not a candidate for this route", nil)
 		}
 	}
@@ -615,7 +627,7 @@ func (s *Server) selectRoute(ctx context.Context, name string, request selectReq
 		if errors.As(err, &info) {
 			if info.Code == "internal_error" && !s.pendingStateDirSync {
 				groups, guardErr := s.taintedGroups(work.runtime)
-				if guardErr == nil && !slices.Contains(groups, groupName) {
+				if guardErr == nil && !containsString(groups, groupName) {
 					live, verifyErr := s.readGroup(settlement, client, groupName)
 					info.Details["selection_synced"] = verifyErr == nil && live.Now == expected
 				}

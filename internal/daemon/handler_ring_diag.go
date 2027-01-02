@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -202,7 +201,12 @@ func parseCanonicalPeerIP(raw string) (string, bool) {
 func (s *Server) recentRingNetchecks() []wire.NetcheckResponse {
 	s.ringDiagMu.Lock()
 	defer s.ringDiagMu.Unlock()
-	return slices.Clone(s.ringNetchecks)
+	if s.ringNetchecks == nil {
+		return nil
+	}
+	out := make([]wire.NetcheckResponse, len(s.ringNetchecks))
+	copy(out, s.ringNetchecks)
+	return out
 }
 
 func (s *Server) ringDiagnosticPermissionInput(ctx context.Context, now time.Time) doctor.DiagnosticPermissionInput {

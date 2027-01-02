@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -77,7 +76,7 @@ func ExpectedSelection(desiredNode string, r store.SnapshotRoute) (string, bool)
 	if r.AutoGroupName != "" && desiredNode == r.AutoGroupName {
 		return r.AutoGroupName, false
 	}
-	if slices.Contains(r.Candidates, desiredNode) {
+	if containsString(r.Candidates, desiredNode) {
 		return desiredNode, false
 	}
 	return defaultChoice, true
@@ -98,7 +97,7 @@ func ExpectedPoolSelection(desiredNode string, p store.SnapshotPool) (string, bo
 	if p.AutoGroupName != "" && desiredNode == p.AutoGroupName {
 		return p.AutoGroupName, false
 	}
-	if slices.Contains(p.Members, desiredNode) {
+	if containsString(p.Members, desiredNode) {
 		return desiredNode, false
 	}
 	return defaultChoice, true
@@ -239,7 +238,7 @@ func (s *Server) putSelectorGroup(ctx context.Context, runtime *core.CoreRuntime
 	if err != nil {
 		return err
 	}
-	if slices.Contains(groups, groupName) {
+	if containsString(groups, groupName) {
 		return routeUnavailable(name, "selector_write_unconfirmed")
 	}
 	taint := route.SelectorTaint{
@@ -317,7 +316,7 @@ func (s *Server) replaySelections(ctx context.Context, work *activation, routes 
 	}
 	defer client.CloseIdleConnections()
 	for _, r := range routes {
-		if r.GroupName == "" || r.EmptyRejected || r.BreakerTripped || !slices.Contains(names, r.Name) {
+		if r.GroupName == "" || r.EmptyRejected || r.BreakerTripped || !containsString(names, r.Name) {
 			continue
 		}
 		expected := selections.expected(r).EffectiveNode
@@ -335,7 +334,7 @@ func (s *Server) replaySelections(ctx context.Context, work *activation, routes 
 	}
 	if len(pools) > 0 {
 		for _, p := range pools[0] {
-			if p.GroupName == "" || p.EmptyRejected || p.BreakerTripped || !slices.Contains(names, p.Name) {
+			if p.GroupName == "" || p.EmptyRejected || p.BreakerTripped || !containsString(names, p.Name) {
 				continue
 			}
 			expected := selections.expectedPool(p).EffectiveNode

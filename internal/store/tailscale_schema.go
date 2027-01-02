@@ -13,7 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -263,7 +263,7 @@ func (e ExtraMihomoOutbound) EffectiveDNSDomains() []string {
 		seen[norm] = struct{}{}
 		out = append(out, norm)
 	}
-	slices.Sort(out)
+	sort.Strings(out)
 	return out
 }
 

@@ -8,6 +8,8 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -67,19 +69,383 @@ type RingSuppression struct {
 	SuppressionEnd     time.Time `json:"suppression_end"`
 }
 
+type RingArmedWindow struct {
+	Days     []string `json:"days"`
+	Start    string   `json:"start"`
+	End      string   `json:"end"`
+	Outbound bool     `json:"outbound,omitempty"`
+	Inbound  bool     `json:"inbound,omitempty"`
+	Relay    bool     `json:"relay,omitempty"`
+}
+
+// RingArmedTemplate is the compact durable capability scope ceiling armed by
+// an explicit continuous or windowed `ring up`. Automatic startup and next-
+// window activation are permitted only while the committed configuration stays
+// within this ceiling.
+type RingArmedTemplate struct {
+	Timezone string            `json:"timezone"`
+	Outbound bool              `json:"outbound,omitempty"`
+	Inbound  bool              `json:"inbound,omitempty"`
+	Relay    bool              `json:"relay,omitempty"`
+	Windows  []RingArmedWindow `json:"windows,omitempty"`
+}
+
 type RingTailnetBinding struct {
-	TailnetID      string `json:"tailnet_id"`
-	MagicDNSSuffix string `json:"magic_dns_suffix"`
-	NodeKeyHash    string `json:"node_key_hash"`
-	StableID       string `json:"stable_id"`
-	IdentityMode   string `json:"identity_mode"`
+	TailnetID           string             `json:"tailnet_id"`
+	MagicDNSSuffix      string             `json:"magic_dns_suffix"`
+	NodeKeyHash         string             `json:"node_key_hash"`
+	StableID            string             `json:"stable_id"`
+	IdentityMode        string             `json:"identity_mode"`
+	TemplateArmed       bool               `json:"template_armed,omitempty"`
+	ArmedTemplate       *RingArmedTemplate `json:"armed_template,omitempty"`
+	ArmedCommitRevision uint64             `json:"armed_commit_revision,omitempty"`
+}
+
+const (
+	ringCapOutbound uint8 = 1 << iota
+	ringCapInbound
+	ringCapRelay
+
+	ringDayMinutes  = 24 * 60
+	ringWeekMinutes = 7 * ringDayMinutes
+)
+
+var ringWeekdays = []string{"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
+
+func ringCapMask(outbound, inbound, relay bool) uint8 {
+	var m uint8
+	if outbound {
+		m |= ringCapOutbound
+	}
+	if inbound {
+		m |= ringCapInbound
+	}
+	if relay {
+		m |= ringCapRelay
+	}
+	return m
+}
+
+func ringNormalizeTimezone(tz string) string {
+	if tz == "" {
+		return "UTC"
+	}
+	return tz
+}
+
+func ringValidTimezone(tz string) bool {
+	if tz != "UTC" && !strings.Contains(tz, "/") {
+		return false
+	}
+	_, err := time.LoadLocation(tz)
+	return err == nil
+}
+
+func ringParseWindowMinutes(startStr, endStr string) (first, last int, ok bool) {
+	if len(startStr) != 5 || len(endStr) != 5 {
+		return 0, 0, false
+	}
+	start, e1 := time.Parse("15:04", startStr)
+	end, e2 := time.Parse("15:04", endStr)
+	if e1 != nil || e2 != nil || start.Equal(end) {
+		return 0, 0, false
+	}
+	first = start.Hour()*60 + start.Minute()
+	last = end.Hour()*60 + end.Minute()
+	if last < first {
+		last += ringDayMinutes
+	}
+	return first, last, true
+}
+
+func ringArmedWeekMask(windows []RingArmedWindow) ([ringWeekMinutes]uint8, bool) {
+	var mask [ringWeekMinutes]uint8
+	var occupied [ringWeekMinutes]bool
+	if len(windows) > 64 {
+		return mask, false
+	}
+	for _, w := range windows {
+		bits := ringCapMask(w.Outbound, w.Inbound, w.Relay)
+		if bits == 0 || len(w.Days) == 0 || len(w.Days) > 7 {
+			return mask, false
+		}
+		first, last, ok := ringParseWindowMinutes(w.Start, w.End)
+		if !ok {
+			return mask, false
+		}
+		var seen [7]bool
+		for _, d := range w.Days {
+			day := indexString(ringWeekdays, d)
+			if day < 0 || seen[day] {
+				return mask, false
+			}
+			seen[day] = true
+			for m := first; m < last; m++ {
+				idx := (day*ringDayMinutes + m) % ringWeekMinutes
+				if occupied[idx] {
+					return mask, false
+				}
+				occupied[idx] = true
+				mask[idx] = bits
+			}
+		}
+	}
+	return mask, true
+}
+
+func ringConfigWeekMask(windows []RingWindow) ([ringWeekMinutes]uint8, bool) {
+	var mask [ringWeekMinutes]uint8
+	var occupied [ringWeekMinutes]bool
+	if len(windows) > 64 {
+		return mask, false
+	}
+	for _, w := range windows {
+		bits := ringCapMask(w.Outbound, w.Inbound, w.Relay)
+		if bits == 0 || len(w.Days) == 0 || len(w.Days) > 7 {
+			return mask, false
+		}
+		first, last, ok := ringParseWindowMinutes(w.Start, w.End)
+		if !ok {
+			return mask, false
+		}
+		var seen [7]bool
+		for _, d := range w.Days {
+			day := indexString(ringWeekdays, d)
+			if day < 0 || seen[day] {
+				return mask, false
+			}
+			seen[day] = true
+			for m := first; m < last; m++ {
+				idx := (day*ringDayMinutes + m) % ringWeekMinutes
+				if occupied[idx] {
+					return mask, false
+				}
+				occupied[idx] = true
+				mask[idx] = bits
+			}
+		}
+	}
+	return mask, true
+}
+
+func ringConfigHasTemplateCapability(cfg RingConfiguration) bool {
+	if len(cfg.Schedule.Windows) == 0 {
+		return cfg.Outbound.Enabled || cfg.Inbound.Enabled || cfg.Relay.Enabled
+	}
+	for _, w := range cfg.Schedule.Windows {
+		if w.Outbound || w.Inbound || w.Relay {
+			return true
+		}
+	}
+	return false
+}
+
+// RingArmedTemplateFromConfig extracts the compact durable capability scope
+// from a normalized RingConfiguration.
+func RingArmedTemplateFromConfig(cfg RingConfiguration) RingArmedTemplate {
+	tz := ringNormalizeTimezone(cfg.Schedule.Timezone)
+	if len(cfg.Schedule.Windows) == 0 {
+		return RingArmedTemplate{
+			Timezone: tz,
+			Outbound: cfg.Outbound.Enabled,
+			Inbound:  cfg.Inbound.Enabled,
+			Relay:    cfg.Relay.Enabled,
+		}
+	}
+	windows := make([]RingArmedWindow, 0, len(cfg.Schedule.Windows))
+	for _, w := range cfg.Schedule.Windows {
+		days := cloneStrings(w.Days)
+		sort.Slice(days, func(i, j int) bool {
+			return indexString(ringWeekdays, days[i]) < indexString(ringWeekdays, days[j])
+		})
+		windows = append(windows, RingArmedWindow{
+			Days:     days,
+			Start:    w.Start,
+			End:      w.End,
+			Outbound: w.Outbound,
+			Inbound:  w.Inbound,
+			Relay:    w.Relay,
+		})
+	}
+	sort.Slice(windows, func(i, j int) bool {
+		di, dj := -1, -1
+		if len(windows[i].Days) > 0 {
+			di = indexString(ringWeekdays, windows[i].Days[0])
+		}
+		if len(windows[j].Days) > 0 {
+			dj = indexString(ringWeekdays, windows[j].Days[0])
+		}
+		if di != dj {
+			return di < dj
+		}
+		if windows[i].Start != windows[j].Start {
+			return windows[i].Start < windows[j].Start
+		}
+		if windows[i].End != windows[j].End {
+			return windows[i].End < windows[j].End
+		}
+		return ringCapMask(windows[i].Outbound, windows[i].Inbound, windows[i].Relay) <
+			ringCapMask(windows[j].Outbound, windows[j].Inbound, windows[j].Relay)
+	})
+	return RingArmedTemplate{
+		Timezone: tz,
+		Windows:  windows,
+	}
+}
+
+func (a RingArmedTemplate) clone() RingArmedTemplate {
+	cp := a
+	if len(a.Windows) > 0 {
+		cp.Windows = make([]RingArmedWindow, len(a.Windows))
+		for i, w := range a.Windows {
+			w.Days = cloneStrings(w.Days)
+			cp.Windows[i] = w
+		}
+	} else {
+		cp.Windows = nil
+	}
+	return cp
+}
+
+func (a RingArmedTemplate) equal(b RingArmedTemplate) bool {
+	if a.Timezone != b.Timezone || a.Outbound != b.Outbound || a.Inbound != b.Inbound || a.Relay != b.Relay || len(a.Windows) != len(b.Windows) {
+		return false
+	}
+	for i := range a.Windows {
+		wa, wb := a.Windows[i], b.Windows[i]
+		if wa.Start != wb.Start || wa.End != wb.End || wa.Outbound != wb.Outbound || wa.Inbound != wb.Inbound || wa.Relay != wb.Relay || !equalStrings(wa.Days, wb.Days) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a RingArmedTemplate) valid() bool {
+	if !ringValidTimezone(a.Timezone) || len(a.Windows) > 64 {
+		return false
+	}
+	if len(a.Windows) == 0 {
+		return ringCapMask(a.Outbound, a.Inbound, a.Relay) != 0
+	}
+	if a.Outbound || a.Inbound || a.Relay {
+		return false
+	}
+	_, ok := ringArmedWeekMask(a.Windows)
+	return ok
+}
+
+// AllowsConfig reports whether every capability-minute permitted by cfg is a
+// subset of the armed template ceiling.
+func (a RingArmedTemplate) AllowsConfig(cfg RingConfiguration) bool {
+	if !a.valid() {
+		return false
+	}
+	cfgRoot := ringCapMask(cfg.Outbound.Enabled, cfg.Inbound.Enabled, cfg.Relay.Enabled)
+	if len(a.Windows) == 0 {
+		armedBits := ringCapMask(a.Outbound, a.Inbound, a.Relay)
+		if len(cfg.Schedule.Windows) == 0 {
+			return (cfgRoot &^ armedBits) == 0
+		}
+		if _, ok := ringConfigWeekMask(cfg.Schedule.Windows); !ok {
+			return false
+		}
+		for _, w := range cfg.Schedule.Windows {
+			wBits := ringCapMask(w.Outbound, w.Inbound, w.Relay)
+			if (wBits &^ armedBits) != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	armedMask, ok := ringArmedWeekMask(a.Windows)
+	if !ok {
+		return false
+	}
+	if len(cfg.Schedule.Windows) == 0 {
+		if cfgRoot == 0 {
+			return true
+		}
+		for m := 0; m < ringWeekMinutes; m++ {
+			if (cfgRoot &^ armedMask[m]) != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	if ringNormalizeTimezone(cfg.Schedule.Timezone) != a.Timezone {
+		return false
+	}
+	newMask, ok := ringConfigWeekMask(cfg.Schedule.Windows)
+	if !ok {
+		return false
+	}
+	for m := 0; m < ringWeekMinutes; m++ {
+		if (newMask[m] &^ armedMask[m]) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Identity returns b with template arming fields cleared for identity comparison.
+func (b RingTailnetBinding) Identity() RingTailnetBinding {
+	b.TemplateArmed = false
+	b.ArmedTemplate = nil
+	b.ArmedCommitRevision = 0
+	return b
+}
+
+// SameIdentity reports whether b and other refer to the same confirmed Tailnet node identity.
+func (b RingTailnetBinding) SameIdentity(other RingTailnetBinding) bool {
+	return b.Identity() == other.Identity()
+}
+
+// ArmedTemplateAllows reports whether this binding is armed and its ceiling permits cfg.
+func (b RingTailnetBinding) ArmedTemplateAllows(cfg RingConfiguration) bool {
+	return b.TemplateArmed && b.ArmedTemplate != nil && b.ArmedTemplate.AllowsConfig(cfg)
+}
+
+// Clone returns a deep copy of b safe from caller mutation.
+func (b RingTailnetBinding) Clone() RingTailnetBinding {
+	if b.ArmedTemplate != nil {
+		cp := b.ArmedTemplate.clone()
+		b.ArmedTemplate = &cp
+	}
+	return b
+}
+
+// Equal reports whether b and other have the same Tailnet identity and template arming state.
+func (b RingTailnetBinding) Equal(other RingTailnetBinding) bool {
+	if !b.SameIdentity(other) || b.TemplateArmed != other.TemplateArmed || b.ArmedCommitRevision != other.ArmedCommitRevision {
+		return false
+	}
+	if b.ArmedTemplate == nil || other.ArmedTemplate == nil {
+		return b.ArmedTemplate == other.ArmedTemplate
+	}
+	return b.ArmedTemplate.equal(*other.ArmedTemplate)
 }
 
 // Valid reports whether an observed identity is complete enough to bind.
 func (b RingTailnetBinding) Valid() bool {
 	suffix, ok := NormalizeMagicDNSSuffix(b.MagicDNSSuffix)
-	return ok && suffix == b.MagicDNSSuffix &&
-		ringStableID(b.TailnetID) && ringStableID(b.StableID) && IsSHA256(b.NodeKeyHash) && ringIdentityMode(b.IdentityMode)
+	if !(ok && suffix == b.MagicDNSSuffix &&
+		ringStableID(b.TailnetID) && ringStableID(b.StableID) && IsSHA256(b.NodeKeyHash) && ringIdentityMode(b.IdentityMode)) {
+		return false
+	}
+	if b.TemplateArmed {
+		return b.ArmedTemplate != nil && b.ArmedTemplate.valid()
+	}
+	return b.ArmedTemplate == nil && b.ArmedCommitRevision == 0
+}
+
+func (a RingAuthorizationState) equal(b RingAuthorizationState) bool {
+	return a.Initialized == b.Initialized &&
+		a.AuthGeneration == b.AuthGeneration &&
+		a.Lockdown == b.Lockdown &&
+		a.ManualStop == b.ManualStop &&
+		a.PerCapabilityStops == b.PerCapabilityStops &&
+		a.RingSuppression == b.RingSuppression &&
+		a.Binding.Equal(b.Binding)
 }
 
 func (s RingStop) valid() bool {
@@ -282,7 +648,7 @@ func (s *RingStateStore) check() error {
 	if err != nil {
 		return s.block(err)
 	}
-	if state != s.last {
+	if !state.equal(s.last) {
 		return s.block(errors.New("unexpected Ring state change"))
 	}
 	return nil
@@ -364,7 +730,17 @@ func (s *RingStateStore) Unlock(at time.Time) error {
 	if !next.Lockdown.Active {
 		return nil
 	}
-	next.ManualStop = RingStop{Active: true, RecordedAt: at.UTC(), Reason: "unlock"}
+	reason := "unlock"
+	recordedAt := at.UTC()
+	var nextStart time.Time
+	if next.ManualStop.Active && next.ManualStop.Reason == "pre_sleep" {
+		reason = "pre_sleep"
+		if next.ManualStop.RecordedAt.After(recordedAt) {
+			recordedAt = next.ManualStop.RecordedAt
+		}
+		nextStart = next.ManualStop.NextStart
+	}
+	next.ManualStop = RingStop{Active: true, RecordedAt: recordedAt, Reason: reason, NextStart: nextStart}
 	if err := s.persist(next, ringManualStop); err != nil {
 		return err
 	}
@@ -419,7 +795,9 @@ func (s *RingStateStore) SetSuppression(windowID string, end time.Time) error {
 }
 
 // BindTailnet records confirmed enrollment. A different binding requires
-// explicit logout and removal of the prior binding first.
+// explicit logout and removal of the prior binding first. A new binding
+// always starts disarmed (TemplateArmed=false); idempotent re-binds of the
+// same identity preserve existing arming state.
 func (s *RingStateStore) BindTailnet(binding RingTailnetBinding) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -430,10 +808,182 @@ func (s *RingStateStore) BindTailnet(binding RingTailnetBinding) error {
 		return invalidf("invalid Ring Tailnet binding")
 	}
 	next := s.last
-	if next.Binding != (RingTailnetBinding{}) && next.Binding != binding {
+	if next.Binding.Identity() != (RingTailnetBinding{}) {
+		if !next.Binding.SameIdentity(binding) {
+			return invalidf("Ring Tailnet binding conflicts with confirmed identity")
+		}
+		return nil
+	}
+	next.Binding = binding.Identity()
+	return s.persist(next, ringBinding)
+}
+
+// BindTailnetDisarmed records confirmed enrollment or idempotent same-identity
+// re-authentication while atomically clearing any prior template arming state
+// in the same persisted write to binding.json. Used on standalone pure AuthN
+// `ring login` completion paths.
+func (s *RingStateStore) BindTailnetDisarmed(binding RingTailnetBinding) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return err
+	}
+	if !binding.Valid() {
+		return invalidf("invalid Ring Tailnet binding")
+	}
+	next := s.last
+	if next.Binding.Identity() != (RingTailnetBinding{}) {
+		if !next.Binding.SameIdentity(binding) {
+			return invalidf("Ring Tailnet binding conflicts with confirmed identity")
+		}
+		if !next.Binding.TemplateArmed && next.Binding.ArmedTemplate == nil && next.Binding.ArmedCommitRevision == 0 {
+			return nil
+		}
+	}
+	next.Binding = binding.Identity()
+	return s.persist(next, ringBinding)
+}
+
+// RefreshTailnetKey updates NodeKeyHash for an already-bound workspace during
+// same-identity re-authentication without altering TailnetID, StableID,
+// MagicDNSSuffix, IdentityMode, or template arming state.
+func (s *RingStateStore) RefreshTailnetKey(expected, updated RingTailnetBinding) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return err
+	}
+	if !expected.Valid() || !updated.Valid() {
+		return invalidf("invalid Ring Tailnet binding")
+	}
+	if !s.last.Binding.SameIdentity(expected) {
+		return invalidf("Ring Tailnet binding mismatch")
+	}
+	if updated.TailnetID != expected.TailnetID ||
+		updated.StableID != expected.StableID ||
+		updated.MagicDNSSuffix != expected.MagicDNSSuffix ||
+		updated.IdentityMode != expected.IdentityMode {
 		return invalidf("Ring Tailnet binding conflicts with confirmed identity")
 	}
-	next.Binding = binding
+	if s.last.Binding.NodeKeyHash == updated.NodeKeyHash {
+		return nil
+	}
+	next := s.last
+	next.Binding = s.last.Binding.Clone()
+	next.Binding.NodeKeyHash = updated.NodeKeyHash
+	return s.persist(next, ringBinding)
+}
+
+// RefreshTailnetKeyDisarmed updates NodeKeyHash for an already-bound workspace
+// during pure AuthN re-authentication while atomically clearing any prior
+// template arming state in the same persisted write to binding.json.
+func (s *RingStateStore) RefreshTailnetKeyDisarmed(expected, updated RingTailnetBinding) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return err
+	}
+	if !expected.Valid() || !updated.Valid() {
+		return invalidf("invalid Ring Tailnet binding")
+	}
+	if !s.last.Binding.SameIdentity(expected) {
+		return invalidf("Ring Tailnet binding mismatch")
+	}
+	if updated.TailnetID != expected.TailnetID ||
+		updated.StableID != expected.StableID ||
+		updated.MagicDNSSuffix != expected.MagicDNSSuffix ||
+		updated.IdentityMode != expected.IdentityMode {
+		return invalidf("Ring Tailnet binding conflicts with confirmed identity")
+	}
+	if s.last.Binding.NodeKeyHash == updated.NodeKeyHash &&
+		!s.last.Binding.TemplateArmed && s.last.Binding.ArmedTemplate == nil && s.last.Binding.ArmedCommitRevision == 0 {
+		return nil
+	}
+	next := s.last
+	next.Binding = updated.Identity()
+	return s.persist(next, ringBinding)
+}
+
+// ArmTemplate durably arms automatic baseline evaluation within scope for
+// the confirmed Tailnet binding, optionally recording the committed revision
+// at which the template was armed.
+func (s *RingStateStore) ArmTemplate(expected RingTailnetBinding, scope RingArmedTemplate, commitRevision ...uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return err
+	}
+	if !s.last.Binding.Valid() || !s.last.Binding.SameIdentity(expected) {
+		return invalidf("Ring Tailnet binding mismatch")
+	}
+	if !scope.valid() {
+		return invalidf("invalid Ring armed template")
+	}
+	var rev uint64
+	if len(commitRevision) > 0 {
+		rev = commitRevision[0]
+	}
+	cp := scope.clone()
+	next := s.last
+	next.Binding.TemplateArmed = true
+	next.Binding.ArmedTemplate = &cp
+	next.Binding.ArmedCommitRevision = rev
+	return s.persist(next, ringBinding)
+}
+
+// ReconcileArmedTemplate enforces monotone tightening of the armed template
+// ceiling when a new Ring configuration is committed. Tightening shrinks the
+// durable ceiling (so A -> B -> A requires re-arming) and advances
+// ArmedCommitRevision in the same write; expansion or clearing template
+// capabilities disarms automatic startup.
+func (s *RingStateStore) ReconcileArmedTemplate(cfg RingConfiguration, commitRevision ...uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return err
+	}
+	if !s.last.Binding.TemplateArmed {
+		return nil
+	}
+	next := s.last
+	if s.last.Binding.ArmedTemplateAllows(cfg) && ringConfigHasTemplateCapability(cfg) {
+		shrunk := RingArmedTemplateFromConfig(cfg)
+		if shrunk.valid() {
+			nextRev := s.last.Binding.ArmedCommitRevision
+			if len(commitRevision) > 0 && commitRevision[0] > 0 {
+				nextRev = commitRevision[0]
+			}
+			if s.last.Binding.ArmedTemplate != nil && s.last.Binding.ArmedTemplate.equal(shrunk) &&
+				s.last.Binding.ArmedCommitRevision == nextRev {
+				return nil
+			}
+			cp := shrunk.clone()
+			next.Binding.TemplateArmed = true
+			next.Binding.ArmedTemplate = &cp
+			next.Binding.ArmedCommitRevision = nextRev
+			return s.persist(next, ringBinding)
+		}
+	}
+	next.Binding.TemplateArmed = false
+	next.Binding.ArmedTemplate = nil
+	next.Binding.ArmedCommitRevision = 0
+	return s.persist(next, ringBinding)
+}
+
+// DisarmTemplate clears durable template arming without removing the Tailnet binding.
+func (s *RingStateStore) DisarmTemplate() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return err
+	}
+	if !s.last.Binding.TemplateArmed && s.last.Binding.ArmedTemplate == nil && s.last.Binding.ArmedCommitRevision == 0 {
+		return nil
+	}
+	next := s.last
+	next.Binding.TemplateArmed = false
+	next.Binding.ArmedTemplate = nil
+	next.Binding.ArmedCommitRevision = 0
 	return s.persist(next, ringBinding)
 }
 
@@ -445,7 +995,7 @@ func (s *RingStateStore) ClearTailnetAfterLogout(expected RingTailnetBinding) er
 	if err := s.check(); err != nil {
 		return err
 	}
-	if expected != s.last.Binding {
+	if !expected.SameIdentity(s.last.Binding) {
 		return invalidf("Ring Tailnet binding changed")
 	}
 	next := s.last

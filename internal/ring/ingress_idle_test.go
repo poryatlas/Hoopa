@@ -54,6 +54,9 @@ func scheduledIngressFixtureWithIdleTimeout(t *testing.T, idle time.Duration) (*
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := initial.disk.ArmTemplate(initial.Snapshot().Binding, store.RingArmedTemplateFromConfig(cfg)); err != nil {
+		t.Fatal(err)
+	}
 	m, p := restartIngressManager(t, initial)
 	m.baseline(m.Snapshot().AuthGeneration)
 	synctest.Wait()

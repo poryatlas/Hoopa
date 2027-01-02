@@ -5,10 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -54,7 +53,7 @@ func (r *MigrationReport) block(code, alias, field, message string) {
 		b.ScopeAlias = &alias
 	}
 	r.Blockers = append(r.Blockers, b)
-	if !slices.Contains(r.ManualActions, message) {
+	if !containsString(r.ManualActions, message) {
 		r.ManualActions = append(r.ManualActions, message)
 	}
 }
@@ -170,7 +169,13 @@ func ScanLegacyWorkspace(ctx context.Context, opts ScanOptions) (MigrationReport
 	if v.userspace {
 		r.auditScope(ctx, v, "userspace", "userspace-1", filepath.Join(p.RuntimeDir, "tailscale-gate.sock"), trusted, receipt)
 	}
-	deferred := maps.Clone(v.gate.DeferredServeResets)
+	var deferred map[string]store.GateServeReset
+	if v.gate.DeferredServeResets != nil {
+		deferred = make(map[string]store.GateServeReset, len(v.gate.DeferredServeResets))
+		for k, val := range v.gate.DeferredServeResets {
+			deferred[k] = val
+		}
+	}
 	if deferred == nil {
 		deferred = map[string]store.GateServeReset{}
 	}
@@ -333,7 +338,12 @@ func (r *MigrationReport) conversion(v legacyInventory, o ScanOptions) {
 				next.Inbound.Presets[name] = store.RingPreset{Target: preset.Target, Port: preset.Port, RingSources: store.RingSources{AllowPeers: []string{}}}
 			}
 		}
-		for i, name := range slices.Sorted(maps.Keys(cfg.Gate.Presets)) {
+		presetNames := make([]string, 0, len(cfg.Gate.Presets))
+		for name := range cfg.Gate.Presets {
+			presetNames = append(presetNames, name)
+		}
+		sort.Strings(presetNames)
+		for i, name := range presetNames {
 			preset := cfg.Gate.Presets[name]
 			field := fmt.Sprintf("gate.presets[%d]", i)
 			switch {
@@ -378,7 +388,7 @@ func (r *MigrationReport) conversion(v legacyInventory, o ScanOptions) {
 			candidate := a
 			candidate.Tailscale = nil
 			candidate.Target = store.RingTarget
-			if a.Type == route.Pinned && cfg.EffectiveMode() == "userspace" && u.Outbound.Enabled && slices.Equal(a.Tailscale, []string{"default"}) && a.Target == "" && a.Ring == "" && candidate.Validate() == nil {
+			if a.Type == route.Pinned && cfg.EffectiveMode() == "userspace" && u.Outbound.Enabled && equalStrings(a.Tailscale, []string{"default"}) && a.Target == "" && a.Ring == "" && candidate.Validate() == nil {
 				r.preview(field+".target", "convert", "Set target: ring.")
 			} else {
 				r.incompatible(field + ".tailscale")
@@ -399,7 +409,12 @@ func (r *MigrationReport) conversion(v legacyInventory, o ScanOptions) {
 		}
 	}
 	auto := false
-	for _, name := range slices.Sorted(maps.Keys(o.CoexistenceRoutes)) {
+	coexNames := make([]string, 0, len(o.CoexistenceRoutes))
+	for name := range o.CoexistenceRoutes {
+		coexNames = append(coexNames, name)
+	}
+	sort.Strings(coexNames)
+	for _, name := range coexNames {
 		choice := o.CoexistenceRoutes[name]
 		if !required[name] || choice != "auto" && choice != "off" {
 			r.block("invalid_reference", "", "coexistence_routes", "Use an affected route with the choice auto or off.")

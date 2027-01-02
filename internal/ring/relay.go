@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"slices"
 	"sync"
 	"time"
 
@@ -93,7 +92,7 @@ type RelayCoordinator struct {
 }
 
 func NewRelayCoordinator(opts RelayOptions) *RelayCoordinator {
-	opts.Reserved = slices.Clone(opts.Reserved)
+	opts.Reserved = cloneUint16s(opts.Reserved)
 	status := RingRelayStatus{RelayBinding: opts.Binding, Configured: opts.Binding.UDPPort != 0, Freshness: "unknown", Coverage: "unknown"}
 	return &RelayCoordinator{opts: opts, done: make(chan struct{}), status: status}
 }
@@ -106,7 +105,7 @@ func (r *RelayCoordinator) Enable(ctx context.Context) error {
 	switch {
 	case b.UDPPort < 1024:
 		return wire.ErrInvalidRequest
-	case slices.Contains(o.Reserved, b.UDPPort):
+	case containsUint16(o.Reserved, b.UDPPort):
 		return ErrReservedPort
 	case b.InstanceID == "" || b.AuthGeneration == 0 || b.ServiceGeneration == 0:
 		return ErrGeneration
@@ -312,16 +311,17 @@ func (r *RelayCoordinator) Revoke(ctx context.Context) error {
 	var proof wire.RelayRevocation
 	var result error
 	if binding != nil || o.armRevocation != nil {
-		ack, err := bounded(ctx, func() (wire.RevokeResponse, error) {
+		rawAck, err := boundedAny(ctx, func() (any, error) {
 			if binding != nil {
 				select {
 				case <-binding:
 				case <-ctx.Done():
-					return wire.RevokeResponse{}, ctx.Err()
+					return nil, ctx.Err()
 				}
 			}
 			return o.Revoke(ctx, b)
 		})
+		ack, _ := rawAck.(wire.RevokeResponse)
 		proof = cloneProof(ack.RelayRevocation)
 		// A manager-backed coordinator also handles sleep before the
 		// first Commit. In that case the manager can prove that no Relay
@@ -360,9 +360,10 @@ func (r *RelayCoordinator) SampleOnce(ctx context.Context) (RingRelayStatus, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	resp, err := bounded(ctx, func() (wire.RelaySessionsResponse, error) {
+	rawResp, err := boundedAny(ctx, func() (any, error) {
 		return o.Sessions.RelaySessions(ctx, binding.AuthGeneration, wire.Page{Limit: 256})
 	})
+	resp, _ := rawResp.(wire.RelaySessionsResponse)
 	if err == nil {
 		err = ctx.Err()
 	}

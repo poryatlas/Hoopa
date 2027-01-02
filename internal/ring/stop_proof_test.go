@@ -685,7 +685,11 @@ func TestRingLoginCancelInvalidOpNeverKillsHealthyPlugin(t *testing.T) {
 	const cfg = "schema_version: v2\nmode: bidirectional\nschedule: {max_session: 45m}\n"
 	t.Run("inactive_operations", func(t *testing.T) {
 		m, plugin := newEnrollment(t, "needs_login", cfg)
-		login, err := m.Login(t.Context(), LoginRequest{ID: wire.NewID()})
+		commitRingYAMLForTest(t, m.paths, cfg, 0)
+		if err := m.SetMode(t.Context(), ModeRequest{ID: wire.NewID(), Up: true}); !errors.Is(err, ErrNeedsLogin) {
+			t.Fatal(err)
+		}
+		login, err := m.Login(t.Context(), LoginRequest{ID: wire.NewID(), Expected: 1})
 		if err != nil || login.State != "pending" {
 			t.Fatal(login.State, err)
 		}

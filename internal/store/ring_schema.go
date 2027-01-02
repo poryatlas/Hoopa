@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"net/netip"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,8 +17,11 @@ import (
 )
 
 const (
-	RingConfigFile     = "ring.yaml"
-	RingConfigMaxBytes = 1 << 20
+	RingConfigFile        = "ring.yaml"
+	RingConfigMaxBytes    = 1 << 20
+	RingMaxSessionCap     = 72 * time.Hour
+	RingDefaultMaxSession = 12 * time.Hour
+	RingGateMaxTTL        = 12 * time.Hour
 )
 
 // RingConfigError never includes rejected values or user-supplied mapping keys.
@@ -141,9 +143,9 @@ func DefaultRingConfig() RingConfiguration {
 		SchemaVersion: "v2",
 		Node:          RingNodeConfig{Hostname: "hoopa-ring", IdentityMode: "persistent"},
 		Outbound:      RingOutboundConfig{PolicyMode: "all_visible", AllowedPeers: []string{}, Aliases: map[string]string{}},
-		Inbound:       RingInboundConfig{DefaultTTL: 2 * time.Hour, MaxTTL: 12 * time.Hour, WarnBefore: 15 * time.Minute, Presets: map[string]RingPreset{}, Services: map[string]RingService{}},
+		Inbound:       RingInboundConfig{DefaultTTL: 2 * time.Hour, MaxTTL: RingGateMaxTTL, WarnBefore: 15 * time.Minute, Presets: map[string]RingPreset{}, Services: map[string]RingService{}},
 		Relay:         RingRelayConfig{StaticEndpoints: []string{}},
-		Schedule:      RingScheduleConfig{Timezone: "UTC", MaxSession: 12 * time.Hour, Windows: []RingWindow{}},
+		Schedule:      RingScheduleConfig{Timezone: "UTC", MaxSession: RingDefaultMaxSession, Windows: []RingWindow{}},
 		Diagnostics:   RingDiagnosticsConfig{Passive: true, Alerts: false},
 	}
 }
@@ -449,7 +451,7 @@ func (o *RingOutboundConfig) normalize(peers *yaml.Node) error {
 				return ringInvalid("outbound.allowed_peers", "use stable peer IDs")
 			}
 		}
-		slices.Sort(o.AllowedPeers)
+		sort.Strings(o.AllowedPeers)
 		for i := 1; i < len(o.AllowedPeers); i++ {
 			if o.AllowedPeers[i] == o.AllowedPeers[i-1] {
 				return ringInvalid("outbound.allowed_peers", "use unique stable peer IDs")
@@ -481,7 +483,7 @@ func (s RingSources) validate(path string) error {
 		if len(list.values) > 256 {
 			return ringInvalid(path+"."+list.key, "use at most 256 entries")
 		}
-		slices.Sort(list.values)
+		sort.Strings(list.values)
 		for i, v := range list.values {
 			valid := ringStableID(v)
 			if list.key == "allow_tags" {
@@ -501,7 +503,7 @@ func ringReserved(path string) error {
 }
 
 func (in *RingInboundConfig) normalize() error {
-	if in.MaxTTL < time.Minute || in.MaxTTL > 12*time.Hour {
+	if in.MaxTTL < time.Minute || in.MaxTTL > RingGateMaxTTL {
 		return ringInvalid("inbound.max_ttl", "use 1m through 12h")
 	}
 	if in.DefaultTTL < time.Minute || in.DefaultTTL > in.MaxTTL {
@@ -632,7 +634,7 @@ func (r *RingRelayConfig) normalize() error {
 		}
 		r.StaticEndpoints[i] = ap.String()
 	}
-	slices.Sort(r.StaticEndpoints)
+	sort.Strings(r.StaticEndpoints)
 	for i := 1; i < len(r.StaticEndpoints); i++ {
 		if r.StaticEndpoints[i] == r.StaticEndpoints[i-1] {
 			return ringInvalid(path, "use unique endpoints")
@@ -645,8 +647,8 @@ func (s *RingScheduleConfig) normalize(root ringBits, nodes *yaml.Node) (bool, e
 	if _, err := time.LoadLocation(s.Timezone); err != nil || (s.Timezone != "UTC" && !strings.Contains(s.Timezone, "/")) {
 		return false, ringInvalid("schedule.timezone", "use UTC or an IANA timezone")
 	}
-	if s.MaxSession < time.Minute || s.MaxSession > 12*time.Hour {
-		return false, ringInvalid("schedule.max_session", "use 1m through 12h")
+	if s.MaxSession < time.Minute || s.MaxSession > RingMaxSessionCap {
+		return false, ringInvalid("schedule.max_session", "use 1m through 72h")
 	}
 	if s.IdleTimeout != 0 && (s.IdleTimeout < time.Minute || s.IdleTimeout > 24*time.Hour) {
 		return false, ringInvalid("schedule.idle_timeout", "use zero or 1m through 24h")
@@ -689,9 +691,9 @@ func (s *RingScheduleConfig) normalize(root ringBits, nodes *yaml.Node) (bool, e
 		if len(w.Days) == 0 || len(w.Days) > 7 {
 			return false, ringInvalid(path+"[].days", "choose distinct weekdays")
 		}
-		sort.Slice(w.Days, func(i, j int) bool { return slices.Index(days, w.Days[i]) < slices.Index(days, w.Days[j]) })
+		sort.Slice(w.Days, func(i, j int) bool { return indexString(days, w.Days[i]) < indexString(days, w.Days[j]) })
 		for j, d := range w.Days {
-			day := slices.Index(days, d)
+			day := indexString(days, d)
 			if day < 0 || (j > 0 && d == w.Days[j-1]) {
 				return false, ringInvalid(path+"[].days", "choose distinct mon through sun")
 			}

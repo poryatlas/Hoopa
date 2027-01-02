@@ -9,7 +9,6 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
-	"maps"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -42,11 +41,11 @@ func ringErrorStatus(code string, retired bool) (int, int) {
 		return 400, 2
 	case "unauthorized", "peer_identity_mismatch":
 		return 401, 5
-	case "capability_disabled", "window_closed", "peer_denied", "target_denied", "tailnet_acl_reject":
+	case "capability_disabled", "window_closed", "outside_window", "peer_denied", "target_denied", "tailnet_acl_reject":
 		return 403, 6
 	case "lease_not_found":
 		return 404, 3
-	case "needs_login", "lease_conflict", "lease_revision_mismatch", "auth_generation_conflict", "identity_in_use", "request_id_conflict", "clock_untrusted", "route_unavailable", "approval_required", "config_revision_conflict":
+	case "needs_login", "template_empty", "lease_conflict", "lease_revision_mismatch", "auth_generation_conflict", "identity_in_use", "request_id_conflict", "clock_untrusted", "route_unavailable", "approval_required", "config_revision_conflict":
 		return 409, 6
 	case "config_uncommitted":
 		return http.StatusConflict, 6
@@ -261,15 +260,23 @@ type ringCommand struct {
 	ConfirmedFQDN           string    `json:"confirmed_fqdn"`
 }
 
-func validRingDuration(raw string) (time.Duration, bool) {
+func validRingDurationRange(raw string, max time.Duration) (time.Duration, bool) {
 	if raw == "" || strings.HasPrefix(raw, "-") {
 		return 0, false
 	}
 	d, err := time.ParseDuration(raw)
-	if err != nil || d < time.Minute || d > ring.ContinuousSlice || d%time.Second != 0 {
+	if err != nil || d < time.Minute || d > max || d%time.Second != 0 {
 		return 0, false
 	}
 	return d, true
+}
+
+func validRingGateDuration(raw string) (time.Duration, bool) {
+	return validRingDurationRange(raw, store.RingGateMaxTTL)
+}
+
+func validRingSessionDuration(raw string) (time.Duration, bool) {
+	return validRingDurationRange(raw, store.RingMaxSessionCap)
 }
 
 func isValidRingRequestID(id string) bool {
@@ -285,33 +292,56 @@ func isValidRingRequestID(id string) bool {
 	return true
 }
 
+func ringDurationRequiredFailure(details map[string]any) jsonResponse {
+	out := cloneAnyMap(details)
+	if out == nil {
+		out = map[string]any{}
+	}
+	out["reason"] = "duration_required"
+	out["next_step"] = "Specify an explicit duration with --for <dur> (for example, 'hoopa ring up --mode outbound-only --for 2h'), or run bare 'hoopa ring up' to activate the committed config/ring.yaml template."
+	return ringFailureDetails(
+		"invalid_request",
+		"Explicit non-zero Ring overrides (--mode, --outbound/--inbound/--relay, enable, relay on) require an explicit duration ('for' / '--for <dur>').",
+		out,
+	)
+}
+
 func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]byte, bool) {
+	cmd, digest, fail := parseRingCommandWithError(r, route, fields)
+	return cmd, digest, fail == nil
+}
+
+func parseRingCommandWithError(r *http.Request, route, fields string) (ringCommand, [32]byte, *jsonResponse) {
 	var cmd ringCommand
 	var empty [32]byte
+	invalid := func() (ringCommand, [32]byte, *jsonResponse) {
+		fail := ringFailure("invalid_request")
+		return cmd, empty, &fail
+	}
 	if r.URL.RawQuery != "" || len(r.Header.Values("Content-Encoding")) != 0 {
-		return cmd, empty, false
+		return invalid()
 	}
 	ctValues := r.Header.Values("Content-Type")
 	media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || len(ctValues) != 1 || media != "application/json" || len(params) > 1 || len(params) == 1 && !strings.EqualFold(params["charset"], "utf-8") {
-		return cmd, empty, false
+		return invalid()
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
 	defer clear(raw)
 	if err != nil || len(raw) > 64<<10 {
-		return cmd, empty, false
+		return invalid()
 	}
 	var f map[string]json.RawMessage
 	if jsonv2.Unmarshal(raw, &f) != nil || jsonv2.Unmarshal(raw, &cmd) != nil {
-		return cmd, empty, false
+		return invalid()
 	}
 	_, hasID := f["request_id"]
 	if !hasID || !isValidRingRequestID(cmd.ID) {
-		return cmd, empty, false
+		return invalid()
 	}
 	for key, val := range f {
 		if bytes.Equal(val, []byte("null")) || key != "request_id" && key != "expected_auth_generation" && !ringField(fields, key) {
-			return cmd, empty, false
+			return invalid()
 		}
 		var dst any
 		switch key {
@@ -320,7 +350,7 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 		case "capabilities":
 			var bits map[string]*bool
 			if jsonv2.Unmarshal(val, &bits) != nil || len(bits) != 3 || bits["outbound"] == nil || bits["inbound"] == nil || bits["relay"] == nil {
-				return cmd, empty, false
+				return invalid()
 			}
 			continue
 		case "all", "standalone", "confirm_long_lived":
@@ -337,7 +367,7 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 			dst = new(string)
 		}
 		if jsonv2.Unmarshal(val, dst) != nil {
-			return cmd, empty, false
+			return invalid()
 		}
 	}
 	if route == "POST login" {
@@ -349,21 +379,21 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 			op && (cmd.Operation == "" || !cancel && (!confirm || key)) ||
 			key && (cmd.AuthKey == "" || len(cmd.AuthKey) > 16<<10 || strings.ContainsAny(cmd.AuthKey, "\r\n\x00")) ||
 			confirm && (cmd.ConfirmTailnet == "" || len(cmd.ConfirmTailnet) > 128) {
-			return cmd, empty, false
+			return invalid()
 		}
 	}
 	if !cmd.validIngressFields(route, f) {
-		return cmd, empty, false
+		return invalid()
 	}
 	if route == "POST inbound/open" || route == "POST inbound/plan" {
 		_, hasTarget := f["target"]
 		_, hasPort := f["port"]
 		if hasTarget != hasPort || hasTarget && cmd.Target == "" || hasPort && (cmd.Port == nil || *cmd.Port == 0) {
-			return cmd, empty, false
+			return invalid()
 		}
 		if _, ok := f["ttl"]; ok {
-			if _, valid := validRingDuration(cmd.TTL); !valid {
-				return cmd, empty, false
+			if _, valid := validRingGateDuration(cmd.TTL); !valid {
+				return invalid()
 			}
 		}
 		if _, ok := f["allow_peers"]; ok && cmd.AllowPeers == nil {
@@ -375,16 +405,16 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 	}
 	if route == "POST inbound/extend" {
 		if cmd.LeaseID == "" || cmd.ExpectedLeaseRevision == nil || *cmd.ExpectedLeaseRevision == 0 {
-			return cmd, empty, false
+			return invalid()
 		}
 		if _, ok := f["name"]; ok && cmd.Name == "" {
-			return cmd, empty, false
+			return invalid()
 		}
 		if _, ok := f["ttl"]; !ok {
-			return cmd, empty, false
+			return invalid()
 		}
-		if _, valid := validRingDuration(cmd.TTL); !valid {
-			return cmd, empty, false
+		if _, valid := validRingGateDuration(cmd.TTL); !valid {
+			return invalid()
 		}
 	}
 	if route == "POST inbound/close" {
@@ -394,11 +424,11 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 		_, hasRev := f["expected_lease_revision"]
 		if hasAll {
 			if cmd.All == nil || !*cmd.All || hasName || hasLease || hasRev {
-				return cmd, empty, false
+				return invalid()
 			}
 		} else {
 			if (!hasName && !hasLease) || hasName && cmd.Name == "" || hasLease && cmd.LeaseID == "" || hasRev && (cmd.ExpectedLeaseRevision == nil || *cmd.ExpectedLeaseRevision == 0) {
-				return cmd, empty, false
+				return invalid()
 			}
 		}
 	}
@@ -406,26 +436,26 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 		if _, ok := f["coexistence_routes"]; ok {
 			for k := range cmd.CoexistenceRoutes {
 				if k == "" {
-					return cmd, empty, false
+					return invalid()
 				}
 			}
 		}
 	}
 	if route == "POST ping" {
 		if !validRingPeerInput(cmd.Peer) {
-			return cmd, empty, false
+			return invalid()
 		}
 		if _, ok := f["method"]; ok && cmd.Method != "disco" && cmd.Method != "tsmp" {
-			return cmd, empty, false
+			return invalid()
 		}
 		if _, ok := f["samples"]; ok && (cmd.Samples == nil || *cmd.Samples < 1 || *cmd.Samples > 10) {
-			return cmd, empty, false
+			return invalid()
 		}
 	}
 	if route == "POST netcheck" {
 		if _, ok := f["timeout_ms"]; ok {
 			if cmd.Standalone == nil || !*cmd.Standalone || cmd.TimeoutMS == nil || *cmd.TimeoutMS < 1 || *cmd.TimeoutMS > 10000 {
-				return cmd, empty, false
+				return invalid()
 			}
 		}
 	}
@@ -434,32 +464,50 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 		_, hasPort := f["port"]
 		_, hasRoute := f["route"]
 		if hasPeer && !validRingPeerInput(cmd.Peer) {
-			return cmd, empty, false
+			return invalid()
 		}
 		if hasPort && (!hasPeer || cmd.Port == nil || *cmd.Port == 0) {
-			return cmd, empty, false
+			return invalid()
 		}
 		if hasRoute && (!hasPeer || !hasPort || store.ValidateRouteName(cmd.Route) != nil) {
-			return cmd, empty, false
+			return invalid()
 		}
 	}
 	if cmd.Mode != "" && cmd.Capabilities != nil || route == "PUT mode" && cmd.Mode == "" && cmd.Capabilities == nil ||
 		route == "PUT capabilities" && (cmd.Enabled == nil || (cmd.Capability != "outbound" && cmd.Capability != "inbound" && cmd.Capability != "relay")) {
-		return cmd, empty, false
+		return invalid()
 	}
 	if _, ok := f["mode"]; ok {
 		switch cmd.Mode {
 		case "stopped", "outbound-only", "inbound-only", "relay-only", "bidirectional":
 		default:
-			return cmd, empty, false
+			return invalid()
 		}
 	}
-	if _, ok := f["for"]; ok {
+	needsFor := false
+	switch route {
+	case "POST up", "PUT mode":
+		needsFor = (cmd.Mode != "" || cmd.Capabilities != nil) && !cmd.zero()
+	case "PUT capabilities":
+		needsFor = cmd.Enabled != nil && *cmd.Enabled
+	case "POST relay/on":
+		needsFor = true
+	}
+	_, hasFor := f["for"]
+	if needsFor && !hasFor {
+		fail := ringDurationRequiredFailure(nil)
+		return cmd, empty, &fail
+	}
+	if hasFor {
 		if cmd.zero() || cmd.Enabled != nil && !*cmd.Enabled {
-			return cmd, empty, false
+			return invalid()
 		}
-		if _, valid := validRingDuration(cmd.For); !valid {
-			return cmd, empty, false
+		if _, valid := validRingSessionDuration(cmd.For); !valid {
+			if needsFor && cmd.For == "" {
+				fail := ringDurationRequiredFailure(nil)
+				return cmd, empty, &fail
+			}
+			return invalid()
 		}
 	}
 	// Preserve uint64 precision while ignoring JSON object order, whitespace
@@ -468,17 +516,17 @@ func parseRingCommand(r *http.Request, route, fields string) (ringCommand, [32]b
 	dec.UseNumber()
 	var obj map[string]any
 	if dec.Decode(&obj) != nil {
-		return cmd, empty, false
+		return invalid()
 	}
 	body, err := json.Marshal(obj)
 	if err != nil {
-		return cmd, empty, false
+		return invalid()
 	}
 	defer clear(body)
 	h := sha256.New()
 	h.Write([]byte(route + "\n"))
 	h.Write(body)
-	return cmd, [32]byte(h.Sum(nil)), true
+	return cmd, [32]byte(h.Sum(nil)), nil
 }
 
 func (c ringCommand) zero() bool {
@@ -553,8 +601,12 @@ func (s *Server) handleRing(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	cmd, digest, ok := parseRingCommand(r, route, fields)
-	if !ok || cmd.needsGeneration(route) && cmd.Expected == nil {
+	cmd, digest, fail := parseRingCommandWithError(r, route, fields)
+	if fail != nil {
+		fail.write(w)
+		return
+	}
+	if cmd.needsGeneration(route) && cmd.Expected == nil {
 		ringFailure("invalid_request").write(w)
 		return
 	}
@@ -727,6 +779,38 @@ func (s *Server) ringErrorResponseDetails(cmd ringCommand, err error, details ma
 		return ringFailureDetails("service_stop_not_durable", "Access is blocked, but durable service state is unconfirmed. Check service status before restarting.", details)
 	case errors.Is(err, ring.ErrApprovalRequired):
 		return ringFailureDetails("approval_required", "Review a fresh ingress plan and confirm the requested access.", details)
+	case errors.Is(err, ring.ErrTemplateEmpty):
+		out := cloneAnyMap(details)
+		if out == nil {
+			out = map[string]any{}
+		}
+		out["reason"] = "template_empty"
+		out["next_step"] = "Enable capabilities in config/ring.yaml, run 'hoopa apply' (or 'hoopa ring apply'), and run 'hoopa ring up'; or run an explicit bounded override such as 'hoopa ring up --mode outbound-only --for 2h'."
+		return ringFailureDetails("template_empty", "Committed config/ring.yaml template has all three capability switches disabled (outbound, inbound, relay are all false).", out)
+	case errors.Is(err, ring.ErrOutsideWindow):
+		out := cloneAnyMap(details)
+		if out == nil {
+			out = map[string]any{}
+		}
+		out["reason"] = "outside_window"
+		now := time.Now().UTC()
+		var nextWin *ring.WindowInstance
+		if s.ring != nil {
+			_, nextWin = s.ring.Windows(now)
+			if nextWin == nil {
+				cfg := s.ring.ActiveConfig(context.Background())
+				if eval, evalErr := ring.NewScheduleEvaluator(s.paths.StateDir, cfg); evalErr == nil {
+					nextWin = eval.NextWindow(now)
+				}
+			}
+		}
+		if nextWin != nil {
+			out["next_window"] = ringPublicWindowDTO(nextWin)
+		}
+		out["next_step"] = "Wait for the next scheduled window or run an explicit bounded override such as 'hoopa ring up --mode outbound-only --for 2h'."
+		return ringFailureDetails("outside_window", "No Ring schedule window is active now.", out)
+	case errors.Is(err, ring.ErrDurationRequired):
+		return ringDurationRequiredFailure(details)
 	case errors.Is(err, ring.ErrConfigUncommitted):
 		return ringFailureDetails("config_uncommitted", "Ring configuration has uncommitted changes. Run 'hoopa ring apply' (or 'hoopa apply' if routes or core settings also changed) before starting or changing Ring.", map[string]any{
 			"reason":    "config_uncommitted",
@@ -868,6 +952,19 @@ func ringConfigUncommitted(state *store.Root, configDir string) bool {
 	return err == nil && commit.Digest != store.RingConfigDigest(cfg)
 }
 
+func ringPublicWindowDTO(w *ring.WindowInstance) *ring.PublicWindow {
+	if w == nil {
+		return nil
+	}
+	return &ring.PublicWindow{
+		ID:           w.ID,
+		InstanceID:   w.InstanceID,
+		StartsAt:     w.StartsAt.UTC().Format(time.RFC3339),
+		EndsAt:       w.EndsAt.UTC().Format(time.RFC3339),
+		Capabilities: w.Capabilities,
+	}
+}
+
 func (s *Server) ringPublicStatus(ctx context.Context, now time.Time) ring.PublicStatus {
 	now = now.UTC()
 	unknownCache := ring.PublicEvidence{Source: "cache", Freshness: "unknown", Confidence: "unknown", Coverage: "unknown"}
@@ -933,12 +1030,19 @@ func (s *Server) ringPublicStatus(ctx context.Context, now time.Time) ring.Publi
 		pluginState = "unknown"
 	}
 
+	_, trigger := ring.StopProtectionAndTrigger(a, now)
 	reason := a.StopReason
 	switch {
+	case a.Phase == "ready":
+		reason = ""
 	case a.Lockdown.Active:
 		reason = "lockdown"
 	case a.ManualStop.Active:
-		reason = "manual_stop"
+		if trigger != "" {
+			reason = trigger
+		} else {
+			reason = "manual_stop"
+		}
 	case a.SuppressionEnd.After(now):
 		reason = "idle"
 	}
@@ -1002,18 +1106,6 @@ func (s *Server) ringPublicStatus(ctx context.Context, now time.Time) ring.Publi
 		bridgeDTO = ring.PublicBridgeStatus{State: bState, Verified: &verified}
 	}
 
-	windowDTO := func(w *ring.WindowInstance) *ring.PublicWindow {
-		if w == nil {
-			return nil
-		}
-		return &ring.PublicWindow{
-			ID:           w.ID,
-			InstanceID:   w.InstanceID,
-			StartsAt:     w.StartsAt.UTC().Format(time.RFC3339),
-			EndsAt:       w.EndsAt.UTC().Format(time.RFC3339),
-			Capabilities: w.Capabilities,
-		}
-	}
 	curWin, nextWin := s.ring.Windows(now)
 
 	st := ring.PublicStatus{
@@ -1034,8 +1126,8 @@ func (s *Server) ringPublicStatus(ctx context.Context, now time.Time) ring.Publi
 			Inbound:  deadlineStr(a.Inbound.Deadline, a.Effective.Inbound),
 			Relay:    deadlineStr(a.Relay.Deadline, a.Effective.Relay),
 		},
-		CurrentWindow:       windowDTO(curWin),
-		NextWindow:          windowDTO(nextWin),
+		CurrentWindow:       ringPublicWindowDTO(curWin),
+		NextWindow:          ringPublicWindowDTO(nextWin),
 		SuppressedWindowID:  optionalString(a.SuppressedWindowID),
 		ControlConnected:    nil,
 		ControlObservation:  unknownLocal,
@@ -1044,6 +1136,8 @@ func (s *Server) ringPublicStatus(ctx context.Context, now time.Time) ring.Publi
 		LegacyExposure:      legacyDTO,
 		Observation:         localFresh,
 	}
+	diag := s.ring.ClockDiagnostics()
+	ring.PopulatePublicStatusTransparency(&st, a, now, &diag)
 
 	// Populate independent control connectivity, home DERP, key expiry, and live observation.
 	// Never infer control_connected solely from backend_state == "Running"!
@@ -1375,7 +1469,7 @@ func formatGateDTO(l ring.RingInboundLease, now time.Time) map[string]any {
 			"tags":  uint64(len(f.Tags)),
 		}
 	}
-	rejected := maps.Clone(l.Statistics.RejectedByCode)
+	rejected := cloneUint64Map(l.Statistics.RejectedByCode)
 	if rejected == nil {
 		rejected = map[string]uint64{}
 	}

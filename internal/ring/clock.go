@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	ClockTolerance   = 2 * time.Second
+	ClockTolerance   = wire.ClockTolerance
 	RenewalCadence   = 5 * time.Second
 	LivenessCutoff   = 13 * time.Second
 	HardExitWatchdog = 2 * time.Second
@@ -65,13 +65,21 @@ func (SystemClock) WakeSequence() (uint64, error) { return platform.WakeSequence
 // only after reconciliation and generation replacement. Revoke is invoked
 // once, outside the mutex, after local checks have been fenced.
 type ClockTracker struct {
-	mu          sync.Mutex
-	clock       Clock
-	first, last ClockSample
-	watchWake   bool
-	interrupted ClockSample
-	blocked     error
-	revoke      func(error)
+	mu              sync.Mutex
+	clock           Clock
+	first, last     ClockSample
+	watchWake       bool
+	interrupted     ClockSample
+	blocked         error
+	revoke          func(error)
+	hasSample       bool
+	hasDelta        bool
+	bootMinusMonoMS int64
+	utcMinusBootMS  int64
+	utcDeltaMS      int64
+	faultKind       string
+	recoveryState   string
+	recoveryBlocker string
 }
 
 func NewClockTracker(clock Clock, revoke func(error)) *ClockTracker {
@@ -81,11 +89,79 @@ func NewClockTracker(clock Clock, revoke func(error)) *ClockTracker {
 	return &ClockTracker{clock: clock, revoke: revoke}
 }
 
+func classifySamplePair(base, now ClockSample) wire.ClockElapsedClass {
+	wall := now.UTC.Sub(base.UTC)
+	mono, boot := now.Monotonic-base.Monotonic, now.Boot-base.Boot
+	return wire.ClassifyClockElapsed(wall, mono, boot)
+}
+
 func trusted(base, now ClockSample) bool {
 	wall := now.UTC.Sub(base.UTC)
 	mono, boot := now.Monotonic-base.Monotonic, now.Boot-base.Boot
-	return wall >= 0 && mono >= 0 && boot >= 0 &&
-		(wall-boot).Abs() <= ClockTolerance && (mono-boot).Abs() <= ClockTolerance && (wall-mono).Abs() <= ClockTolerance
+	return wire.TrustedClockElapsed(wall, mono, boot)
+}
+
+func (t *ClockTracker) recordSampleMetricsLocked(now ClockSample) {
+	base := t.first
+	if base.UTC.IsZero() {
+		base = now
+	}
+	t.hasSample = true
+	t.bootMinusMonoMS = ((now.Boot - base.Boot) - (now.Monotonic - base.Monotonic)).Milliseconds()
+	t.utcMinusBootMS = (now.UTC.Sub(base.UTC) - (now.Boot - base.Boot)).Milliseconds()
+	if !t.last.UTC.IsZero() {
+		t.hasDelta = true
+		t.utcDeltaMS = now.UTC.Sub(t.last.UTC).Milliseconds()
+	}
+}
+
+func classifyClockFault(first, last, now ClockSample, sampleErr error, watchWake, wake bool) string {
+	if sampleErr != nil || now.UTC.UnixMilli() <= 0 || (last.UTC.IsZero() && (now.Monotonic < 0 || now.Boot < 0)) {
+		return "sample_error"
+	}
+	if !last.UTC.IsZero() {
+		cLast := classifySamplePair(last, now)
+		cFirst := classifySamplePair(first, now)
+		for _, fault := range []wire.ClockElapsedClass{
+			wire.ClockElapsedMonoBackward,
+			wire.ClockElapsedBootBackward,
+			wire.ClockElapsedUTCBackward,
+			wire.ClockElapsedNegativeSleepGap,
+		} {
+			if cLast == fault || cFirst == fault {
+				return string(fault)
+			}
+		}
+		wallBootLast := (now.UTC.Sub(last.UTC) - (now.Boot - last.Boot)).Abs()
+		wallBootFirst := (now.UTC.Sub(first.UTC) - (now.Boot - first.Boot)).Abs()
+		if cLast == wire.ClockElapsedUTCSkew || cFirst == wire.ClockElapsedUTCSkew ||
+			wallBootLast > ClockTolerance || wallBootFirst > ClockTolerance {
+			return string(wire.ClockElapsedUTCSkew)
+		}
+		suspended := cLast.Suspended() || cFirst.Suspended()
+		if watchWake && (wake || suspended) {
+			if sleepGap(first, now) > time.Millisecond && consistentWake(last, now) && consistentWake(first, now) {
+				if suspended {
+					return string(wire.ClockElapsedSuspend)
+				}
+				return "wake_event"
+			}
+			if wake && sleepGap(first, now).Abs() <= time.Millisecond {
+				return "wake_unverified"
+			}
+			return string(wire.ClockElapsedSuspend)
+		}
+		if suspended {
+			return string(wire.ClockElapsedSuspend)
+		}
+		if wake {
+			return "wake_unverified"
+		}
+	}
+	if wake {
+		return "wake_unverified"
+	}
+	return string(wire.ClockElapsedUTCSkew)
 }
 
 func (t *ClockTracker) check(wake bool) (ClockSample, error) {
@@ -102,20 +178,55 @@ func (t *ClockTracker) check(wake bool) (ClockSample, error) {
 	var err error
 	if wake && !t.watchWake {
 		err = ErrReconcileRequired
+		t.faultKind = "wake_event"
 	} else {
-		now, err = t.clock.Sample()
+		var sampleErr error
+		now, sampleErr = t.clock.Sample()
 		now.UTC = now.UTC.UTC()
+		if sampleErr == nil && now.UTC.UnixMilli() > 0 && now.Monotonic >= 0 && now.Boot >= 0 {
+			t.recordSampleMetricsLocked(now)
+		}
 		switch {
-		case err != nil || now.UTC.UnixMilli() <= 0 || now.Monotonic < 0 || now.Boot < 0:
+		case sampleErr != nil || now.UTC.UnixMilli() <= 0 || (t.last.UTC.IsZero() && (now.Monotonic < 0 || now.Boot < 0)):
 			err = ErrClockUntrusted
-		case t.watchWake && !t.last.UTC.IsZero() && (wake || sleepGap(t.first, now).Abs() >= wakeThreshold):
-			err = ErrClockUntrusted
-			if sleepGap(t.first, now) > time.Millisecond && consistentWake(t.last, now) && consistentWake(t.first, now) {
-				t.interrupted = now
-				err = ErrReconcileRequired
+			t.faultKind = "sample_error"
+			t.recoveryBlocker = "clock_sample_failed"
+		case !t.last.UTC.IsZero():
+			cLast := classifySamplePair(t.last, now)
+			cFirst := classifySamplePair(t.first, now)
+			wallBootLast := (now.UTC.Sub(t.last.UTC) - (now.Boot - t.last.Boot)).Abs()
+			wallBootFirst := (now.UTC.Sub(t.first.UTC) - (now.Boot - t.first.Boot)).Abs()
+			hardFault := cLast == wire.ClockElapsedMonoBackward || cFirst == wire.ClockElapsedMonoBackward ||
+				cLast == wire.ClockElapsedBootBackward || cFirst == wire.ClockElapsedBootBackward ||
+				cLast == wire.ClockElapsedUTCBackward || cFirst == wire.ClockElapsedUTCBackward ||
+				cLast == wire.ClockElapsedNegativeSleepGap || cFirst == wire.ClockElapsedNegativeSleepGap ||
+				cLast == wire.ClockElapsedUTCSkew || cFirst == wire.ClockElapsedUTCSkew ||
+				wallBootLast > ClockTolerance || wallBootFirst > ClockTolerance
+			suspended := cLast.Suspended() || cFirst.Suspended()
+			switch {
+			case hardFault:
+				err = ErrClockUntrusted
+				t.faultKind = classifyClockFault(t.first, t.last, now, nil, t.watchWake, wake)
+			case t.watchWake && (wake || suspended):
+				if sleepGap(t.first, now) > time.Millisecond && consistentWake(t.last, now) && consistentWake(t.first, now) {
+					t.interrupted = now
+					if suspended {
+						t.faultKind = string(wire.ClockElapsedSuspend)
+					} else {
+						t.faultKind = "wake_event"
+					}
+					err = ErrReconcileRequired
+				} else {
+					err = ErrClockUntrusted
+					t.faultKind = classifyClockFault(t.first, t.last, now, nil, t.watchWake, wake)
+				}
+			case wake || !trusted(t.last, now) || !trusted(t.first, now):
+				err = ErrClockUntrusted
+				t.faultKind = classifyClockFault(t.first, t.last, now, nil, t.watchWake, wake)
 			}
-		case wake || !t.last.UTC.IsZero() && (!trusted(t.last, now) || !trusted(t.first, now)):
+		case wake:
 			err = ErrClockUntrusted
+			t.faultKind = "wake_unverified"
 		}
 	}
 	if err != nil {

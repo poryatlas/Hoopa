@@ -1,7 +1,7 @@
 package ring
 
 import (
-	"slices"
+	"sort"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/ring/wire"
@@ -53,18 +53,18 @@ type gateProjectionChange struct {
 }
 
 func (in PortReservationInput) clone() PortReservationInput {
-	in.RouteListenerPorts = slices.Clone(in.RouteListenerPorts)
-	in.GateListenPorts = slices.Clone(in.GateListenPorts)
-	in.Reserved = slices.Clone(in.Reserved)
+	in.RouteListenerPorts = cloneUint16s(in.RouteListenerPorts)
+	in.GateListenPorts = cloneUint16s(in.GateListenPorts)
+	in.Reserved = cloneUint16s(in.Reserved)
 	return in
 }
 
 func copyGateLeases(leases []wire.Lease) []wire.Lease {
-	out := slices.Clone(leases)
+	out := cloneLeases(leases)
 	for i := range out {
 		for j, f := range out[i].SourceFilters {
-			out[i].SourceFilters[j].Peers = slices.Clone(f.Peers)
-			out[i].SourceFilters[j].Tags = slices.Clone(f.Tags)
+			out[i].SourceFilters[j].Peers = cloneStrings(f.Peers)
+			out[i].SourceFilters[j].Tags = cloneStrings(f.Tags)
 		}
 	}
 	return out
@@ -149,8 +149,17 @@ func (m *Manager) publishGateProjectionLocked(change *gateProjectionChange, conf
 		}
 		p.Ports = p.Ports.clone()
 		p.Ports.GateListenPorts = nil
-		slices.Sort(p.Ports.Reserved)
-		p.Ports.Reserved = slices.Compact(p.Ports.Reserved)
+		sort.Slice(p.Ports.Reserved, func(i, j int) bool { return p.Ports.Reserved[i] < p.Ports.Reserved[j] })
+		if len(p.Ports.Reserved) > 1 {
+			n := 1
+			for _, port := range p.Ports.Reserved[1:] {
+				if port != p.Ports.Reserved[n-1] {
+					p.Ports.Reserved[n] = port
+					n++
+				}
+			}
+			p.Ports.Reserved = p.Ports.Reserved[:n]
+		}
 		p.Reserved = ComputeDeniedTargets(p.Ports)
 		p.Leases = copyGateLeases(m.state.Inbound.ActiveLeases)
 		p.Metadata = make(map[string]gateSeed, len(p.Leases))

@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/netip"
-	"slices"
 	"strings"
 	"time"
 
@@ -434,11 +432,11 @@ func (pin meteringPublication) attributeConnection(ctx context.Context, c core.V
 	if out.ProcessName == "" {
 		out.ProcessName = meteringProcess(ctx, meta)
 	}
-	if slices.Contains(c.Chains, store.RingProxy) {
+	if containsString(c.Chains, store.RingProxy) {
 		out.TrafficClass, out.NodeName = "ring", store.RingProxy
 		return out
 	}
-	if slices.Contains(c.Chains, "DIRECT") {
+	if containsString(c.Chains, "DIRECT") {
 		out.TrafficClass, out.NodeName = "direct", "DIRECT"
 		return out
 	}
@@ -484,14 +482,23 @@ func (s *Server) prepareRingMeterExclusion(coreID platform.ProcessIdentity, samp
 		}
 	}
 	next := ringMeterExclusion{
-		initialized:   true,
-		core:          coreID,
-		excludedUp:    cur.excludedUp,
-		excludedDown:  cur.excludedDown,
-		prevSampleUp:  sampleUp,
-		prevSampleDn:  sampleDown,
-		live:          make(map[ringConnKey]ringConnBytes, len(ringConns)),
-		byRoute:       maps.Clone(cur.byRoute),
+		initialized:  true,
+		core:         coreID,
+		excludedUp:   cur.excludedUp,
+		excludedDown: cur.excludedDown,
+		prevSampleUp: sampleUp,
+		prevSampleDn: sampleDown,
+		live:         make(map[ringConnKey]ringConnBytes, len(ringConns)),
+		byRoute: func() map[string]ringConnBytes {
+			if cur.byRoute == nil {
+				return nil
+			}
+			out := make(map[string]ringConnBytes, len(cur.byRoute))
+			for k, v := range cur.byRoute {
+				out[k] = v
+			}
+			return out
+		}(),
 		totalSessions: cur.totalSessions,
 	}
 	if next.byRoute == nil {
@@ -673,7 +680,7 @@ func (s *Server) observeRingRelayCounters(instance string, relay *ring.RelayStat
 func (s *Server) ringCounterSnapshot() map[meter.RingCounterKey]meter.RingCounts {
 	s.ringCounterMu.Lock()
 	defer s.ringCounterMu.Unlock()
-	return maps.Clone(s.ringCounterTotals)
+	return cloneRingCounterTotals(s.ringCounterTotals)
 }
 
 func extractExplicitPool(chains []string) string {
@@ -686,7 +693,7 @@ func extractExplicitPool(chains []string) string {
 }
 
 func extractTargetPool(chains []string) string {
-	if slices.Contains(chains, "DIRECT") {
+	if containsString(chains, "DIRECT") {
 		return "DIRECT"
 	}
 	if pool := extractExplicitPool(chains); pool != "" {
@@ -828,7 +835,7 @@ func (s *Server) readRouteInventory(ctx context.Context, active *store.RuntimeSt
 				status, reason = "unavailable", coreReason
 			case snapshotRoutes[name].EmptyRejected:
 				status, reason = "unavailable", "empty_rejected"
-			case taintErr != nil || slices.Contains(taints, group):
+			case taintErr != nil || containsString(taints, group):
 				status, reason = "unavailable", "selector_write_unconfirmed"
 			case status == "available":
 				owned, err := ownsListener(ctx, runtime, store.Endpoint{Protocol: "tcp", Host: r.ListenHost, Port: r.ListenPort})

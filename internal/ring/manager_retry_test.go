@@ -190,6 +190,11 @@ func newRetryFixture(t *testing.T, ringYAML string, backoffs []time.Duration) (*
 
 func startPersistentRing(t *testing.T, m *Manager, first *retryTestPluginStateful) {
 	t.Helper()
+	raw, err := os.ReadFile(m.paths.RingConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitRingYAMLForTest(t, m.paths, string(raw), 0)
 	var usedFirst atomic.Bool
 	m.launch = func(context.Context) (*child, error) {
 		if usedFirst.CompareAndSwap(false, true) {

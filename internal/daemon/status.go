@@ -4,9 +4,8 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"maps"
 	"net/http"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -89,7 +88,12 @@ func readSubscriptionSummaries(paths store.Paths, config *store.Root) ([]subscri
 		}
 	}
 	summaries := make([]subscriptionSummary, 0, len(names))
-	for _, name := range slices.Sorted(maps.Keys(names)) {
+	sortedNames := make([]string, 0, len(names))
+	for name := range names {
+		sortedNames = append(sortedNames, name)
+	}
+	sort.Strings(sortedNames)
+	for _, name := range sortedNames {
 		meta, err := sub.LoadCacheSummary(cache, name)
 		if err != nil {
 			return nil, err

@@ -86,7 +86,16 @@ func (f *testPlugin) Status(_ context.Context, g uint64, _ bool) (wire.StatusRes
 	p := f.last.Policy
 	f.mu.Unlock()
 	match := true
-	return wire.StatusResponse{BackendState: "running", IdentityMatch: &match, Effective: vector(p), ObservationGeneration: 17}, f.call("status", g)
+	return wire.StatusResponse{
+		BackendState:          "running",
+		IdentityMatch:         &match,
+		Effective:             vector(p),
+		ObservationGeneration: 17,
+		SelfStableID:          "self",
+		NodeKeyHash:           store.SHA256Hex([]byte("test")),
+		TailnetID:             "tn",
+		MagicDNSSuffix:        "lab.ts.net",
+	}, f.call("status", g)
 }
 func (f *testPlugin) Renew(_ context.Context, r wire.RenewRequest) (wire.RenewResponse, error) {
 	if f.dropRenew.Load() {
@@ -470,7 +479,7 @@ func TestManagerVerifiedBinary(t *testing.T) {
 }
 
 func TestPluginLaunchArgsAndRequiredCapabilities(t *testing.T) {
-	wantCaps := []string{"bounded_heartbeat", "disco_ping", "https_gate", "ipn_watch", "netcheck", "netstack_only", "peer_relay", "peer_tcp", "services", "tcp_gate"}
+	wantCaps := []string{"bounded_heartbeat", "clock_policy_v2", "disco_ping", "https_gate", "ipn_watch", "netcheck", "netstack_only", "peer_relay", "peer_tcp", "services", "tcp_gate"}
 	if !reflect.DeepEqual(requiredPluginCapabilities, wantCaps) {
 		t.Fatalf("requiredPluginCapabilities = %v, want %v", requiredPluginCapabilities, wantCaps)
 	}

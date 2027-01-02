@@ -1,8 +1,7 @@
 package cli
 
 import (
-	"maps"
-	"slices"
+	"sort"
 	"strings"
 )
 
@@ -29,9 +28,9 @@ func commandDetails(args []string) string {
 			return "\nGates default to TCP on every port, including 443. Preview HTTPS with --dry-run. Repeat the same arguments with the reviewed plan fields.\n--confirm-fqdn consents to permanent public disclosure of the exact hostname in certificate transparency logs. Preparation counts against the Gate TTL (maximum 12h).\nExample\n  hoopa ring open preview --protocol https --port 8443 --target 127.0.0.1:3000 --ttl 30m --allow-peer n-example-phone --dry-run"
 		}
 		if op == "login" {
-			return "\nOpen the one-time browser URL, then verify the Tailnet ID and MagicDNS suffix before confirming the binding.\nWith redirected input or output, or with --json, rerun login after browser sign-in to see the candidate.\nConfirm the displayed network with --confirm-tailnet ID --operation-id OPERATION, or cancel with --cancel OPERATION.\nBefore browser sign-in, --confirm-tailnet ID sets the expected network.\nUse --auth-key-stdin to supply one auth key through standard input."
+			return "\nOpen the one-time browser URL, then verify the Tailnet ID and MagicDNS suffix before confirming the binding.\nLogin binds or refreshes Tailnet identity only and leaves Ring stopped with zero active capabilities until you run hoopa ring up (committed template) or hoopa ring up --mode ... --for DUR.\nWith redirected input or output, or with --json, rerun login after browser sign-in to see the candidate.\nConfirm the displayed network with --confirm-tailnet ID --operation-id OPERATION, or cancel with --cancel OPERATION.\nBefore browser sign-in, --confirm-tailnet ID sets the expected network.\nUse --auth-key-stdin to supply one auth key through standard input."
 		}
-		return "\nUp uses the configured capabilities or defaults to outbound-only. Mode replaces all capabilities.\nEnable one capability for a bounded duration or disable it independently. Relay also accepts on, off and status.\nUse open, list, extend, close and audit for temporary TCP or HTTPS Gates. Use apply and service for approved services.\nClosing one Gate leaves services alone. close --all, down, disabling inbound and lockdown persistently pause services.\nUse status, watch, peers, ping, netcheck, doctor, history and logs for diagnostics and live monitoring.\nDown closes Ring streams. Lockdown blocks grants across restarts. Unlock leaves Ring stopped.\nUse status --offline or doctor --offline for unverified local inspection. Login reads a key only from stdin.\nUse migrate --dry-run to check legacy cleanup before offline migration.\nExample\n  hoopa ring up --mode outbound-only --for 1h\n  hoopa ring ping build --method disco --samples 5 --json\n  hoopa ring doctor --peer build --port 22 --route daily\n  hoopa ring watch --peer build --json"
+		return "\nBare up activates the committed config/ring.yaml template (failing closed if empty or outside schedule windows). Mode replaces all capabilities.\nExplicit non-zero overrides (--mode, --outbound/--inbound/--relay, mode, enable, relay on) require --for DUR (1m..schedule.max_session, default 12h, configurable up to 72h). Temporary Gate --ttl stays 1m..12h. Disabling a capability or stopping Ring requires no --for. Relay also accepts on, off and status.\nLogin binds or refreshes Tailnet identity only and leaves Ring stopped until you run ring up.\nUse open, list, extend, close and audit for temporary TCP or HTTPS Gates. Use apply and service for approved services.\nClosing one Gate leaves services alone. close --all, down, disabling inbound and lockdown persistently pause services.\nUse status, watch, peers, ping, netcheck, doctor, history and logs for diagnostics and live monitoring.\nDown closes Ring streams. Lockdown blocks grants across restarts. Unlock leaves Ring stopped.\nUse status --offline or doctor --offline for unverified local inspection. Login reads a key only from stdin.\nUse migrate --dry-run to check legacy cleanup before offline migration.\nExample\n  hoopa ring up --mode outbound-only --for 1h\n  hoopa ring ping build --method disco --samples 5 --json\n  hoopa ring doctor --peer build --port 22 --route daily\n  hoopa ring watch --peer build --json"
 	case "route", "pool":
 		if op == "set" && args[0] == "route" {
 			return "\nEdit desired routes only. Run hoopa apply to publish. Domains are exact names."
@@ -69,7 +68,12 @@ func commandDetails(args []string) string {
 		return details + "\nExample\n  hoopa route add private-net --type pinned --port 28181 --target ring"
 	case "config":
 		if op == "set" {
-			return "\nKeys  " + strings.Join(slices.Sorted(maps.Keys(configKeys)), ", ") + "\nWrites disk settings only. Use --dry-run to preview.\nExample\n  hoopa config set core.startup restore --dry-run"
+			keys := make([]string, 0, len(configKeys))
+			for k := range configKeys {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			return "\nKeys  " + strings.Join(keys, ", ") + "\nWrites disk settings only. Use --dry-run to preview.\nExample\n  hoopa config set core.startup restore --dry-run"
 		}
 	case "setup":
 		return "\nDefault scenario auto. No downloads, shell edits or service installation unless explicitly requested.\nExample\n  hoopa setup --scenario managed --shell bash --dry-run"

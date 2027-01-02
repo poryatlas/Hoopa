@@ -4,10 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"maps"
 	"math"
 	"net/http"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -278,7 +277,12 @@ func (s *Server) evaluateGuardrailThresholds(ctx context.Context, g store.Effect
 
 		evaluatedRoutes := make(map[string]bool)
 		// Always evaluate pinned routes at route granularity (strict Fail-Closed).
-		for _, name := range slices.Sorted(maps.Keys(snap.ByRoute)) {
+		routeNames := make([]string, 0, len(snap.ByRoute))
+		for name := range snap.ByRoute {
+			routeNames = append(routeNames, name)
+		}
+		sort.Strings(routeNames)
+		for _, name := range routeNames {
 			if g.BreakerScope == "route" || pinnedRoutes[name] || len(snap.ByPool) == 0 {
 				evaluatedRoutes[name] = true
 				checkScope("route", name, snap.ByRoute[name])
@@ -289,7 +293,12 @@ func (s *Server) evaluateGuardrailThresholds(ctx context.Context, g store.Effect
 		// because route and pool names are globally disjoint, any key matching an active route is
 		// classified as route:<name> rather than a nonexistent pool:<name>.
 		if g.BreakerScope == "pool" {
-			for _, name := range slices.Sorted(maps.Keys(snap.ByPool)) {
+			poolNames := make([]string, 0, len(snap.ByPool))
+			for name := range snap.ByPool {
+				poolNames = append(poolNames, name)
+			}
+			sort.Strings(poolNames)
+			for _, name := range poolNames {
 				if activeRoutes[name] {
 					if !evaluatedRoutes[name] {
 						evaluatedRoutes[name] = true
@@ -304,7 +313,12 @@ func (s *Server) evaluateGuardrailThresholds(ctx context.Context, g store.Effect
 
 	// 2. Local monthly budget checks (fallback when Subscription-Userinfo is absent).
 	monthKey := now.UTC().Format("2006-01")
-	for _, scope := range slices.Sorted(maps.Keys(g.LocalMonthlyBudgets)) {
+	scopes := make([]string, 0, len(g.LocalMonthlyBudgets))
+	for scope := range g.LocalMonthlyBudgets {
+		scopes = append(scopes, scope)
+	}
+	sort.Strings(scopes)
+	for _, scope := range scopes {
 		budget := g.LocalMonthlyBudgets[scope]
 		kind, name, ok := strings.Cut(scope, ":")
 		if !ok {
@@ -578,7 +592,7 @@ func (s *Server) expireBreakersIfNeeded(ctx context.Context, now time.Time) {
 		return
 	}
 
-	slices.Sort(removed)
+	sort.Strings(removed)
 	for _, target := range removed {
 		_ = s.commitGuardrailResolution(ctx, meter.IncidentResolution{
 			IncidentKey:       "circuit_breaker:" + target,
@@ -672,7 +686,12 @@ func (s *Server) handleBreakers(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		items := make([]store.ActiveBreaker, 0, len(st.Breakers))
-		for _, key := range slices.Sorted(maps.Keys(st.Breakers)) {
+		keys := make([]string, 0, len(st.Breakers))
+		for key := range st.Breakers {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
 			items = append(items, st.Breakers[key])
 		}
 		g := cfg.EffectiveMetering().Guardrails

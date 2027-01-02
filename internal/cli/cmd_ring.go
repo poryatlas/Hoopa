@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,13 +22,13 @@ func ringSynopsis(op string) string {
 	case "migrate":
 		return ringMigrateUsage
 	case "up":
-		return "hoopa ring up [--mode stopped|outbound-only|inbound-only|relay-only|bidirectional | --outbound=BOOL --inbound=BOOL --relay=BOOL] [--for DUR]"
+		return "hoopa ring up [--for DUR] | hoopa ring up (--mode outbound-only|inbound-only|relay-only|bidirectional | --outbound=BOOL --inbound=BOOL --relay=BOOL) --for DUR | hoopa ring up --mode stopped"
 	case "mode":
-		return "hoopa ring mode stopped|outbound-only|inbound-only|relay-only|bidirectional [--for DUR]"
+		return "hoopa ring mode stopped | (outbound-only|inbound-only|relay-only|bidirectional) --for DUR"
 	case "outbound", "inbound":
-		return "hoopa ring " + op + " enable [--for DUR] | disable"
+		return "hoopa ring " + op + " enable --for DUR | disable"
 	case "relay":
-		return "hoopa ring relay enable [--for DUR] | disable | on [--for DUR] | off | status"
+		return "hoopa ring relay enable --for DUR | disable | on --for DUR | off | status"
 	case "apply":
 		return "hoopa ring apply [--dry-run [--offline] | --desired-digest SHA256 --expected-revision N] [--request-id ID]"
 	case "service":
@@ -77,7 +76,7 @@ func duplicateRingFlags(args []string, names ...string) bool {
 			continue
 		}
 		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		if len(names) != 0 && !slices.Contains(names, name) {
+		if len(names) != 0 && !containsString(names, name) {
 			continue
 		}
 		if seen[name] {
@@ -108,6 +107,7 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 		return commandUsage("a Ring operation is required", ringSynopsis(""))
 	}
 	op, args := args[0], args[1:]
+	origOp := op
 	flags := commandFlags("ring " + op)
 	invalid := commandUsage("invalid Ring command or arguments", ringSynopsis(op))
 	var offline, ready bool
@@ -130,7 +130,7 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 		return a.ringLoginCommand(inv, args)
 	case "up":
 		flags.StringVar(&mode, "mode", "", "capability shortcut")
-		flags.StringVar(&duration, "for", "", "session duration")
+		flags.StringVar(&duration, "for", "", "session duration (1m..schedule.max_session, max 72h)")
 		for _, name := range []string{"outbound", "inbound", "relay"} {
 			flags.Func(name, "true or false", func(value string) error {
 				if value != "true" && value != "false" {
@@ -145,7 +145,7 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 			return invalid
 		}
 		mode, args = args[0], args[1:]
-		flags.StringVar(&duration, "for", "", "session duration")
+		flags.StringVar(&duration, "for", "", "session duration (1m..schedule.max_session, max 72h)")
 	case "outbound", "inbound", "relay":
 		if len(args) == 0 {
 			return invalid
@@ -166,7 +166,7 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 			return invalid
 		}
 		if enable {
-			flags.StringVar(&duration, "for", "", "capability duration")
+			flags.StringVar(&duration, "for", "", "capability duration (1m..schedule.max_session, max 72h)")
 		}
 	case "status":
 		flags.BoolVar(&offline, "offline", false, "local intent only")
@@ -180,7 +180,7 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 	}
 	zero := mode == "stopped"
 	if op == "mode" || flagPresent(flags, "mode") {
-		if !slices.Contains([]string{"stopped", "outbound-only", "inbound-only", "relay-only", "bidirectional"}, mode) || len(bits) > 0 {
+		if !containsString([]string{"stopped", "outbound-only", "inbound-only", "relay-only", "bidirectional"}, mode) || len(bits) > 0 {
 			return invalid
 		}
 		body["mode"] = mode
@@ -193,9 +193,29 @@ func (a App) ringCommand(inv Invocation, args []string) error {
 		body["capabilities"] = v
 		zero = v == (wire.Capabilities{})
 	}
+	needsFor := false
+	switch op {
+	case "up":
+		needsFor = (flagPresent(flags, "mode") || len(bits) > 0) && !zero
+	case "mode":
+		needsFor = !zero
+	case "capabilities", "relay/on":
+		needsFor = enable
+	}
+	if needsFor && !flagPresent(flags, "for") {
+		return &store.ErrorInfo{
+			Code:     "invalid_request",
+			ExitCode: ExitUsage,
+			Message:  "explicit non-zero Ring overrides require --for <dur> (for example, 'hoopa ring up --mode outbound-only --for 2h'), or run bare 'hoopa ring up' to activate the committed config/ring.yaml template",
+			Details: map[string]any{
+				"reason":    "duration_required",
+				"usage":     "Usage: " + ringSynopsis(origOp),
+				"next_step": "Specify --for <dur> for a bounded override (for example, --for 2h), or run bare 'hoopa ring up' to activate the committed config/ring.yaml template.",
+			},
+		}
+	}
 	if flagPresent(flags, "for") {
-		d, err := time.ParseDuration(duration)
-		if zero || err != nil || d < time.Minute || d > 12*time.Hour || d%time.Second != 0 {
+		if zero || !validCLIRingSessionDuration(duration) {
 			return invalid
 		}
 		body["for"] = duration
@@ -256,12 +276,13 @@ func renderRingResult(inv Invocation, data json.RawMessage) error {
 
 func requireRingReady(data json.RawMessage) error {
 	var s struct {
-		Phase      string
-		StopReason string `json:"stop_reason"`
-		Lockdown   *bool
-		Desired    wire.Capabilities
-		Effective  *wire.Capabilities
-		Plugin     struct {
+		Phase             string
+		StopReason        string `json:"stop_reason"`
+		StopTriggerReason string `json:"stop_trigger_reason"`
+		Lockdown          *bool
+		Desired           wire.Capabilities
+		Effective         *wire.Capabilities
+		Plugin            struct {
 			Match *bool `json:"identity_match"`
 		}
 		Bridge struct {
@@ -276,8 +297,12 @@ func requireRingReady(data json.RawMessage) error {
 	switch {
 	case s.Lockdown != nil && *s.Lockdown:
 		code = "lockdown"
-	case s.StopReason == "clock_untrusted":
+	case s.StopReason == "clock_untrusted" || s.StopTriggerReason == "clock_untrusted":
 		code = "clock_untrusted"
+	case s.StopReason == "outside_window" || s.StopTriggerReason == "outside_window":
+		code = "outside_window"
+	case s.StopReason == "template_empty" || s.StopTriggerReason == "template_empty":
+		code = "template_empty"
 	case s.Phase == "needs_login" || s.Phase == "auth_login":
 		code = "needs_login"
 	case s.Phase == "needs_confirmation":
@@ -293,12 +318,20 @@ func requireRingReady(data json.RawMessage) error {
 	return &store.ErrorInfo{Code: code, ExitCode: ExitRouteUnavailable, Message: "Ring is not ready (" + code + ")"}
 }
 
-func validCLIRingDuration(raw string) bool {
+func validCLIRingDurationRange(raw string, max time.Duration) bool {
 	if raw == "" || strings.HasPrefix(raw, "-") {
 		return false
 	}
 	d, err := time.ParseDuration(raw)
-	return err == nil && d >= time.Minute && d <= 12*time.Hour && d%time.Second == 0
+	return err == nil && d >= time.Minute && d <= max && d%time.Second == 0
+}
+
+func validCLIRingDuration(raw string) bool {
+	return validCLIRingDurationRange(raw, store.RingGateMaxTTL)
+}
+
+func validCLIRingSessionDuration(raw string) bool {
+	return validCLIRingDurationRange(raw, store.RingMaxSessionCap)
 }
 
 func newRingRequestID() string {
@@ -409,8 +442,8 @@ func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
 		flags.StringVar(&target, "target", "", "loopback target address")
 		flags.StringVar(&portStr, "port", "", "Tailnet listen port")
 		flags.StringVar(&listenPortStr, "listen-port", "", "Tailnet listen port")
-		flags.StringVar(&ttlStr, "ttl", "", "lease duration")
-		flags.StringVar(&forStr, "for", "", "lease duration")
+		flags.StringVar(&ttlStr, "ttl", "", "lease duration (1m..12h)")
+		flags.StringVar(&forStr, "for", "", "lease duration (1m..12h)")
 		flags.Func("allow-peer", "authorized peer stable ID", func(value string) error {
 			if value == "" || strings.HasPrefix(value, "-") {
 				return invalid
@@ -548,8 +581,8 @@ func (a App) ringGateCommand(inv Invocation, op string, args []string) error {
 		flags := commandFlags("ring extend")
 		var leaseID, ttlStr, forStr, revStr string
 		flags.StringVar(&leaseID, "lease-id", "", "immutable lease ID")
-		flags.StringVar(&ttlStr, "ttl", "", "new remaining duration")
-		flags.StringVar(&forStr, "for", "", "new remaining duration")
+		flags.StringVar(&ttlStr, "ttl", "", "new remaining duration (1m..12h)")
+		flags.StringVar(&forStr, "for", "", "new remaining duration (1m..12h)")
 		flags.StringVar(&revStr, "revision", "", "expected lease revision")
 		if duplicateRingFlags(args) || flags.Parse(args) != nil {
 			return invalid

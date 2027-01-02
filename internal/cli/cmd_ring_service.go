@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
@@ -284,7 +285,7 @@ func (a App) ringPreview(ctx context.Context, inv Invocation, endpoint, name str
 			if err != nil {
 				return err
 			}
-			return renderRingResult(inv, raw)
+			return renderRingPreviewResult(inv, endpoint, raw)
 		}
 		if !errors.Is(err, ErrDaemonAbsentOrDead) {
 			return err
@@ -294,5 +295,21 @@ func (a App) ringPreview(ctx context.Context, inv Invocation, endpoint, name str
 	if err != nil {
 		return err
 	}
-	return renderRingResult(inv, raw)
+	return renderRingPreviewResult(inv, endpoint, raw)
+}
+
+func renderRingPreviewResult(inv Invocation, endpoint string, raw json.RawMessage) error {
+	if err := renderRingResult(inv, raw); err != nil {
+		return err
+	}
+	if !inv.JSON && (endpoint == "services/plan" || strings.HasPrefix(endpoint, "services/plan?")) {
+		var plan struct {
+			Resume string `json:"resume"`
+		}
+		if json.Unmarshal(raw, &plan) == nil && plan.Resume == "when-authorized" {
+			_, err := fmt.Fprintln(inv.Stdout, "Note: resume=when-authorized means explicit bounded/manual inbound authorizations (such as ring up --mode inbound-only --for ..., ring inbound enable --for ..., or temporary Gates) may also trigger auto-resume of this approved service.")
+			return err
+		}
+	}
+	return nil
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"slices"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/compiler"
@@ -209,7 +208,7 @@ func (s *Server) reconcileUncommittedTx(ctx context.Context, tx store.ApplyTrans
 		work := &activation{dispatchCounts: counts}
 		if tx.Operation == "core_stop" {
 			if tx.State == "committing" && tx.PendingLastRecord != nil {
-				work.closed = slices.Clone(tx.PendingLastRecord.ClosedListeners)
+				work.closed = cloneClosedListeners(tx.PendingLastRecord.ClosedListeners)
 			} else {
 				var released []store.Endpoint
 				for _, endpoint := range allEndpoints(tx) {
@@ -301,7 +300,7 @@ func (s *Server) recoverMetadata(ctx context.Context, tx *store.ApplyTransaction
 		return false, nil
 	}
 	widened := sortedUnion(tx.AffectedRoutes, diverged)
-	if !slices.Equal(tx.AffectedRoutes, widened) {
+	if !equalStrings(tx.AffectedRoutes, widened) {
 		tx.AffectedRoutes = widened
 		if err := s.updateWALUnderConfigLock(ctx, *tx); err != nil {
 			return false, err
@@ -344,7 +343,7 @@ func (s *Server) reconcileWithoutPID(ctx context.Context, tx store.ApplyTransact
 			return err
 		}
 		if tx.State == "committing" && tx.PendingLastRecord != nil {
-			work.closed = slices.Clone(tx.PendingLastRecord.ClosedListeners)
+			work.closed = cloneClosedListeners(tx.PendingLastRecord.ClosedListeners)
 		} else {
 			work.closed = closedListeners(endpoints)
 		}
@@ -533,9 +532,12 @@ func (s *Server) rollbackOrIsolate(ctx context.Context, tx store.ApplyTransactio
 
 func verifyRetiredReservations(ctx context.Context, tx store.ApplyTransaction, restored store.RuntimeSnapshot) error {
 	restoredEndpoints := manifestEndpoints(restored)
-	retired := slices.DeleteFunc(allEndpoints(tx), func(ep store.Endpoint) bool {
-		return containsAddress(restoredEndpoints, ep)
-	})
+	var retired []store.Endpoint
+	for _, ep := range allEndpoints(tx) {
+		if !containsAddress(restoredEndpoints, ep) {
+			retired = append(retired, ep)
+		}
+	}
 	busy, err := busyEndpoint(ctx, retired, false)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errEndpointReleaseUnverified, err)
@@ -725,7 +727,7 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 
 	var taintedRoutes, unreadableUntaintedRoutes, divergedUntaintedRoutes []string
 	for _, r := range routes {
-		tainted := slices.Contains(taints, r.GroupName)
+		tainted := containsString(taints, r.GroupName)
 		if tainted {
 			taintedRoutes = append(taintedRoutes, r.Name)
 		}
@@ -748,7 +750,7 @@ func (s *Server) adoptRoutes(ctx context.Context, work *activation, bundle store
 		if p.GroupName == "" || p.EmptyRejected || p.BreakerTripped {
 			continue
 		}
-		if slices.Contains(taints, p.GroupName) {
+		if containsString(taints, p.GroupName) {
 			next.CoreHealth = "degraded"
 			continue
 		}

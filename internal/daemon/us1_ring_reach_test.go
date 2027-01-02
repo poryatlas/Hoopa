@@ -19,6 +19,7 @@ func (l *ringLab) up() {
 		l.expect(l.pinned, dbName, "")
 		l.cliJSON(6, "ring", "status", "--require-ready")
 		l.cliJSON(0, "ring", "login", "--confirm-tailnet", "tn-example")
+		l.cliJSON(0, "ring", "up", "--mode", "outbound-only", "--for", "1h")
 	} else if exit != 0 {
 		l.t.Fatalf("up exit %d: %s", exit, raw)
 	}
@@ -170,7 +171,7 @@ func TestUS1RingReach(t *testing.T) {
 	// Ambiguous / native .ts.net alias collision still fails closed at policy check.
 	l.deny("ambiguous alias", func() {
 		configure("[n-db,n-admin,n-missing]", "    db.lab-example.ts.net: n-admin\n")
-		reply := l.cliJSON(6, "ring", "up")
+		reply := l.cliJSON(6, "ring", "up", "--mode", "outbound-only", "--for", "1h")
 		if reply.Error == nil || reply.Error.Code != "peer_denied" {
 			t.Fatalf("ambiguous alias: %v", reply.Error)
 		}

@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -494,7 +493,7 @@ func builtinCommands() []string {
 func (a App) usage() string {
 	commands := builtinCommands()
 	for name := range a.Commands {
-		if !slices.Contains(commands, name) {
+		if !containsString(commands, name) {
 			commands = append(commands, name)
 		}
 	}

@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"runtime"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -110,8 +108,8 @@ func (s *Server) confirmController(ctx context.Context, work *activation) (err e
 func (s *Server) hotCompatible(work *activation, manifest store.RuntimeSnapshot) (bool, error) {
 	if work.runtime == nil || work.ambiguousMutation || work.logSinkUnverified || work.runtime.LoadedGeoDataDigests == nil ||
 		work.runtime.ControllerListen != manifest.ControllerListen ||
-		!maps.Equal(work.runtime.LoadedGeoDataDigests, manifest.GeoDataDigests) ||
-		!maps.Equal(work.runtime.LoadedRuleSetDigests, manifest.RuleSetDigests) {
+		!equalStringMaps(work.runtime.LoadedGeoDataDigests, manifest.GeoDataDigests) ||
+		!equalStringMaps(work.runtime.LoadedRuleSetDigests, manifest.RuleSetDigests) {
 		return false, nil
 	}
 	taint, err := s.taintedGroups(work.runtime)
@@ -427,9 +425,12 @@ func waitForListener(ctx context.Context, runtime *core.CoreRuntimeState, endpoi
 }
 
 func containsAddress(endpoints []store.Endpoint, target store.Endpoint) bool {
-	return slices.ContainsFunc(endpoints, func(ep store.Endpoint) bool {
-		return ep.Protocol == target.Protocol && ep.Host == target.Host && ep.Port == target.Port
-	})
+	for _, ep := range endpoints {
+		if ep.Protocol == target.Protocol && ep.Host == target.Host && ep.Port == target.Port {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) verifyActivation(ctx context.Context, tx store.ApplyTransaction, work *activation, bundle store.SnapshotBundle, starting bool) error {

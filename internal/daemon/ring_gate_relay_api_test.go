@@ -1101,9 +1101,10 @@ schedule:
       relay: true
 `
 		us1Must(t, cfgRoot.WriteFileAtomic(store.RingConfigFile, []byte(ringYAML), store.PrivateFileMode))
-		stateRoot, err := store.OpenRoot(paths.StateDir, true)
+		daemonLock, err := paths.LockDaemon()
 		us1Must(t, err)
-		defer stateRoot.Close()
+		defer daemonLock.Close()
+		stateRoot := daemonLock.Root()
 		st, err := store.InitializeRingState(stateRoot)
 		us1Must(t, err)
 		us1Must(t, st.BindTailnet(store.RingTailnetBinding{
@@ -1111,6 +1112,13 @@ schedule:
 			NodeKeyHash: store.SHA256Hex([]byte("test-key")), StableID: "self", IdentityMode: "persistent",
 		}))
 		us1Must(t, st.Close())
+		cfg, _, err := store.LoadRingConfig(cfgRoot)
+		us1Must(t, err)
+		cfgLock, err := paths.LockConfig(true)
+		us1Must(t, err)
+		_, err = cfgLock.CommitRingConfig(daemonLock, store.NewRingCommit(cfg, "", ""), 0, "")
+		cfgLock.Close()
+		us1Must(t, err)
 
 		mon := &apiSleepMonitor{supported: true}
 		var plugin *apiTestPlugin

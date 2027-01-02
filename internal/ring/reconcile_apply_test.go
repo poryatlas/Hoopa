@@ -253,7 +253,7 @@ func TestRingConfigGateImpactMatchesAuthorizationPlan(t *testing.T) {
 				pluginChanged := plugin.generation != generation || plugin.pending.AuthGeneration != pending.AuthGeneration
 				plugin.mu.Unlock()
 				after, err := m.disk.Snapshot()
-				if err != nil || after != before || readLimits(t, m) != limits ||
+				if err != nil || after != before || !readLimits(t, m).Equal(limits) ||
 					m.gateProjection.Load() != projection || registryChanged || pluginChanged {
 					t.Fatal("preview changed authorization, leases, timers, or plugin")
 				}

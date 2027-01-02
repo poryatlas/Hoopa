@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -143,7 +142,14 @@ func (j *RingEventJournal) flush(ctx context.Context, next *pendingRingEvent) er
 		if !next.valid() {
 			return errors.New("invalid Ring transition")
 		}
-		if !slices.ContainsFunc(events, func(ev pendingRingEvent) bool { return ev.SourceKey == next.SourceKey }) {
+		seen := false
+		for _, ev := range events {
+			if ev.SourceKey == next.SourceKey {
+				seen = true
+				break
+			}
+		}
+		if !seen {
 			events = append(events, *next)
 			if err := s.state.WriteJSONAtomic(pendingRingEventsFile, events); err != nil {
 				return err

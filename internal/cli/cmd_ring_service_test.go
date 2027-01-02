@@ -319,3 +319,29 @@ func TestRingUncommittedConfigTextHint(t *testing.T) {
 		t.Fatalf("exit=%d, stdout=%q, stderr=%q", exit, &stdout, &stderr)
 	}
 }
+
+func TestRingServicePlanHumanWhenAuthorizedNote(t *testing.T) {
+	home := t.TempDir()
+	paths, err := store.ResolvePaths(home)
+	opsMust(t, err)
+	root, err := store.OpenRoot(paths.ConfigDir, true)
+	opsMust(t, err)
+	defer root.Close()
+	opsMust(t, root.WriteFileAtomic(store.RingConfigFile, []byte(ringPreviewConfig), store.PrivateFileMode))
+
+	// "web" has resume: when-authorized -> human output must include the auto-resume note.
+	var stdout, stderr bytes.Buffer
+	app := App{Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr}
+	exit := app.Run([]string{"--home", home, "ring", "service", "plan", "web", "--offline"})
+	if exit != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), "auto-resume") {
+		t.Fatalf("web plan: exit=%d stderr=%q stdout=%q", exit, stderr.String(), stdout.String())
+	}
+
+	// "dev" has default resume (manual) -> human output must NOT include the auto-resume note.
+	stdout.Reset()
+	stderr.Reset()
+	exit = app.Run([]string{"--home", home, "ring", "service", "plan", "dev", "--offline"})
+	if exit != 0 || stderr.Len() != 0 || strings.Contains(stdout.String(), "auto-resume") {
+		t.Fatalf("dev plan: exit=%d stderr=%q stdout=%q", exit, stderr.String(), stdout.String())
+	}
+}

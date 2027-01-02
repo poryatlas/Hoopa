@@ -398,7 +398,7 @@ func TestRingConfigRollbackDoesNotRestoreApproval(t *testing.T) {
 	declared, _, err := store.LoadRingConfig(cfg)
 	us1Must(t, err)
 	approval := store.RingApproval{
-		ID: strings.Repeat("a", 32), Revision: 1, PolicyDigest: store.RingServiceDigest(declared, "web"),
+		ID: strings.Repeat("a", 32), Revision: 1, DigestVersion: 2, PolicyDigest: store.RingServiceDigest(declared, "web"),
 		TargetProof: strings.Repeat("b", 64), IdentityDigest: strings.Repeat("c", 64), Resume: "when-authorized", FQDN: "node.lab.ts.net",
 	}
 	err = store.SaveRingServices(s.state, store.RingServiceState{Version: 1, Revision: 1, Approvals: map[string]store.RingApproval{"web": approval}})
@@ -800,5 +800,48 @@ func TestRingConfigPlanDoesNotPublishCoreEvidence(t *testing.T) {
 	us1Must(t, err)
 	if after.Reason != before.Reason || after.PlanDigest != "" {
 		t.Fatal("configuration preview published core evidence", after.Reason)
+	}
+}
+
+func TestRingConfigPlanStableAcrossTemplateArming(t *testing.T) {
+	h, _ := newIngressAPI(t)
+
+	initialPlan := requireIngressAPIResponse(t, h, http.MethodGet, "config/plan", nil, http.StatusOK)
+	requireIngressAPIResponse(t, h, http.MethodPost, "config/apply", map[string]any{
+		"request_id":        testRingRequestID(),
+		"desired_digest":    initialPlan["desired_digest"],
+		"expected_revision": initialPlan["committed_revision"],
+	}, http.StatusOK)
+
+	beforePlan := requireIngressAPIResponse(t, h, http.MethodGet, "config/plan", nil, http.StatusOK)
+	beforeCommit, err := store.LoadRingCommit(h.s.state)
+	us1Must(t, err)
+	beforeDigest, err := h.s.ringBindingDigest(t.Context())
+	us1Must(t, err)
+	if beforePlan["core_ready"] != true || beforeDigest == "" {
+		t.Fatalf("unexpected pre-arming state: plan=%+v commit=%+v digest=%q", beforePlan, beforeCommit, beforeDigest)
+	}
+
+	// Bare POST /v2/ring/up arms template_armed: true with a non-nil ArmedTemplate pointer.
+	upResp := requireIngressAPIResponse(t, h, http.MethodPost, "up", map[string]any{
+		"request_id":               testRingRequestID(),
+		"expected_auth_generation": h.gen(),
+	}, http.StatusOK)
+	upStatus, _ := upResp["status"].(map[string]any)
+	if upStatus["template_armed"] != true {
+		t.Fatalf("bare up did not arm template: %+v", upResp)
+	}
+
+	afterPlan := requireIngressAPIResponse(t, h, http.MethodGet, "config/plan", nil, http.StatusOK)
+	afterCommit, err := store.LoadRingCommit(h.s.state)
+	us1Must(t, err)
+	afterDigest, err := h.s.ringBindingDigest(t.Context())
+	us1Must(t, err)
+	if afterPlan["core_ready"] != true || afterPlan["committed_digest"] != beforePlan["committed_digest"] {
+		t.Fatalf("config/plan drifted after template arming: before=%+v after=%+v", beforePlan, afterPlan)
+	}
+	if afterDigest != beforeDigest || afterCommit.BindingDigest != beforeCommit.BindingDigest || afterCommit.Digest != beforeCommit.Digest {
+		t.Fatalf("binding or commit digest changed after template arming: before=(%q,%+v) after=(%q,%+v)",
+			beforeDigest, beforeCommit, afterDigest, afterCommit)
 	}
 }

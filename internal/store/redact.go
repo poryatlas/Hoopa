@@ -6,7 +6,6 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 )
@@ -119,7 +118,7 @@ func RedactValue(v any, extraSecrets ...string) any {
 func Redact(text string, sensitive ...string) string {
 	text = privateKeyBlock.ReplaceAllString(text, redacted)
 	if len(sensitive) > 0 {
-		values := slices.Clone(sensitive)
+		values := cloneStrings(sensitive)
 		sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
 		replacements := make([]string, 0, 2*len(values))
 		for _, value := range values {

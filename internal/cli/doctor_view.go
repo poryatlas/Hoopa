@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/netip"
 	"reflect"
-	"slices"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
@@ -107,7 +106,7 @@ func (g doctorGuard) matches(after doctorGuard, name string) bool {
 	}
 	external := len(g.declared) == 1 && g.declared[0].Type == route.External
 	pending := func(tx *store.ApplyTransaction) string {
-		if tx != nil && ((external && slices.Contains(tx.CandidateRouteNames, name)) || (!external && slices.Contains(tx.AffectedRoutes, name))) {
+		if tx != nil && ((external && containsString(tx.CandidateRouteNames, name)) || (!external && containsString(tx.AffectedRoutes, name))) {
 			return tx.TxID
 		}
 		return ""
@@ -119,7 +118,7 @@ func (g doctorGuard) matches(after doctorGuard, name string) bool {
 		return true
 	}
 	taint := func(t *route.SelectorTaint) route.CoreIdentity {
-		if t != nil && slices.Contains(t.TaintedGroups, "hoopa-route::"+name) {
+		if t != nil && containsString(t.TaintedGroups, "hoopa-route::"+name) {
 			return t.CoreIdentity
 		}
 		return route.CoreIdentity{}

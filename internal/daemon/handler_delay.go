@@ -4,7 +4,6 @@ import (
 	"context"
 	"log"
 	"net/http"
-	"slices"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/core"
@@ -19,6 +18,42 @@ const (
 	maxDelayWorkers  = 32
 	maxDelayDeadline = 300 * time.Second
 )
+
+func snapshotRouteIndex(routes []store.SnapshotRoute, name string) int {
+	for i, r := range routes {
+		if r.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func snapshotPoolIndex(pools []store.SnapshotPool, name string) int {
+	for i, p := range pools {
+		if p.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasRouteName(routes []route.Route, name string) bool {
+	for _, r := range routes {
+		if r.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPoolName(pools []route.Pool, name string) bool {
+	for _, p := range pools {
+		if p.Name == name {
+			return true
+		}
+	}
+	return false
+}
 
 type delayRequest struct {
 	Nodes       []string `json:"nodes"`
@@ -189,7 +224,7 @@ func (s *Server) prepareDelay(ctx context.Context, plan *delayPlan, active store
 		if bundleErr != nil {
 			return routeUnavailable(plan.name, "snapshot_corrupt")
 		}
-		index := slices.IndexFunc(bundle.Manifest.Routes, func(r store.SnapshotRoute) bool { return r.Name == plan.name })
+		index := snapshotRouteIndex(bundle.Manifest.Routes, plan.name)
 		if index < 0 {
 			return routeUnavailable(plan.name, "unpublished")
 		}
@@ -209,11 +244,10 @@ func (s *Server) prepareDelay(ctx context.Context, plan *delayPlan, active store
 	} else {
 		pIdx := -1
 		if plan.snapshotID != "" && bundleErr == nil {
-			pIdx = slices.IndexFunc(bundle.Manifest.Pools, func(p store.SnapshotPool) bool { return p.Name == plan.name })
+			pIdx = snapshotPoolIndex(bundle.Manifest.Pools, plan.name)
 		}
 		if pIdx < 0 {
-			if slices.ContainsFunc(inputs.routes, func(r route.Route) bool { return r.Name == plan.name }) ||
-				slices.ContainsFunc(inputs.pools, func(p route.Pool) bool { return p.Name == plan.name }) {
+			if hasRouteName(inputs.routes, plan.name) || hasPoolName(inputs.pools, plan.name) {
 				return routeUnavailable(plan.name, "unpublished")
 			}
 			return store.ControlError("route_not_found", "Route does not exist", map[string]any{"route": store.Redact(plan.name)})
@@ -234,7 +268,7 @@ func (s *Server) prepareDelay(ctx context.Context, plan *delayPlan, active store
 		plan.isPool = true
 		groupName = p.GroupName
 		probeDefault = p.Members
-		probeAllowed = append(slices.Clone(p.Members), p.Candidates...)
+		probeAllowed = append(cloneStrings(p.Members), p.Candidates...)
 	}
 	runtime, err := core.ReadRuntime(s.state)
 	if err != nil {
@@ -334,7 +368,7 @@ func (s *Server) checkProbeTaint(plan *delayPlan) error {
 	if err != nil {
 		return err
 	}
-	if taint != nil && taint.CoreIdentity == plan.coreID && slices.Contains(taint.TaintedGroups, plan.groupName) {
+	if taint != nil && taint.CoreIdentity == plan.coreID && containsString(taint.TaintedGroups, plan.groupName) {
 		return routeUnavailable(plan.name, "selector_write_unconfirmed")
 	}
 	return nil
@@ -356,9 +390,9 @@ func (s *Server) delayPreflightLimit(plan *delayPlan, published bool, ceiling ti
 		nodeCount = len(seen)
 	} else if plan.snapshotID != "" {
 		if bundle, err := s.managedBundle(plan.snapshotID); err == nil {
-			if idx := slices.IndexFunc(bundle.Manifest.Routes, func(r store.SnapshotRoute) bool { return r.Name == plan.name }); idx >= 0 {
+			if idx := snapshotRouteIndex(bundle.Manifest.Routes, plan.name); idx >= 0 {
 				nodeCount = len(bundle.Manifest.Routes[idx].Candidates)
-			} else if pIdx := slices.IndexFunc(bundle.Manifest.Pools, func(p store.SnapshotPool) bool { return p.Name == plan.name }); pIdx >= 0 {
+			} else if pIdx := snapshotPoolIndex(bundle.Manifest.Pools, plan.name); pIdx >= 0 {
 				nodeCount = len(bundle.Manifest.Pools[pIdx].Members)
 			}
 		}

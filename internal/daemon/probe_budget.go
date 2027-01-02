@@ -7,9 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"log"
-	"maps"
 	"regexp"
-	"slices"
 	"sync"
 	"time"
 
@@ -932,16 +930,26 @@ func (b *RingProbeBudget) CancelAll() {
 }
 
 func (b *RingProbeBudget) gcLocked(now time.Time) {
-	maps.DeleteFunc(b.explicitPeerUntil, func(_ string, until time.Time) bool {
-		return !now.Before(until)
-	})
-	maps.DeleteFunc(b.backgroundPeerUntil, func(_ string, until time.Time) bool {
-		return !now.Before(until)
-	})
-	maps.DeleteFunc(b.runs, func(_ string, r *ringDiagnosticRun) bool {
-		return now.Sub(r.expiresAt) > time.Minute
-	})
-	b.backgroundWindow = slices.DeleteFunc(b.backgroundWindow, func(t time.Time) bool {
-		return now.Sub(t) >= ringBackgroundInstanceWindow
-	})
+	for k, until := range b.explicitPeerUntil {
+		if !now.Before(until) {
+			delete(b.explicitPeerUntil, k)
+		}
+	}
+	for k, until := range b.backgroundPeerUntil {
+		if !now.Before(until) {
+			delete(b.backgroundPeerUntil, k)
+		}
+	}
+	for k, r := range b.runs {
+		if now.Sub(r.expiresAt) > time.Minute {
+			delete(b.runs, k)
+		}
+	}
+	kept := b.backgroundWindow[:0]
+	for _, t := range b.backgroundWindow {
+		if now.Sub(t) < ringBackgroundInstanceWindow {
+			kept = append(kept, t)
+		}
+	}
+	b.backgroundWindow = kept
 }

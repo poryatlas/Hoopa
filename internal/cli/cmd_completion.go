@@ -6,7 +6,7 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -121,11 +121,17 @@ func completionMatches(paths store.Paths, words []string) []string {
 	}
 	current := words[len(words)-1]
 	args := words[1 : len(words)-1]
-	if slices.Contains(args, "--") {
+	if containsString(args, "--") {
 		return nil // Never complete a child command.
 	}
 	// Bash splits '=' at a word break, including in --home=dir.
-	args = slices.DeleteFunc(args, func(s string) bool { return s == "=" })
+	keptArgs := args[:0]
+	for _, s := range args {
+		if s != "=" {
+			keptArgs = append(keptArgs, s)
+		}
+	}
+	args = keptArgs
 	flags, args, err := parseGlobals(args)
 	if err != nil {
 		return nil
@@ -163,9 +169,14 @@ func completionMatches(paths store.Paths, words []string) []string {
 }
 
 func matchingWords(candidates []string, current string) []string {
-	matches := slices.DeleteFunc(candidates, func(s string) bool { return !strings.HasPrefix(s, current) })
-	slices.Sort(matches)
-	return slices.Compact(matches)
+	matches := candidates[:0]
+	for _, s := range candidates {
+		if strings.HasPrefix(s, current) {
+			matches = append(matches, s)
+		}
+	}
+	sort.Strings(matches)
+	return compactStrings(matches)
 }
 
 func completionCandidates(paths store.Paths, args []string, wantFlags bool) []string {
@@ -201,7 +212,7 @@ func completionCandidates(paths store.Paths, args []string, wantFlags bool) []st
 		switch args[0] {
 		case "run", "doctor", "env":
 			names := append([]string{"generic", "node"}, completionNames(paths, "profile")...)
-			if args[0] == "env" && args[1] == "show" && !slices.Contains(args, "--launch") {
+			if args[0] == "env" && args[1] == "show" && !containsString(args, "--launch") {
 				names = append(names, "bash", "zsh", "fish", "pwsh", "docker", "dotenv", "ide", "exec")
 			}
 			return names
@@ -285,5 +296,11 @@ func completionNames(paths store.Paths, kind string) []string {
 			}
 		}
 	}
-	return slices.DeleteFunc(names, func(name string) bool { return store.CredentialBearing(name) })
+	kept := names[:0]
+	for _, name := range names {
+		if !store.CredentialBearing(name) {
+			kept = append(kept, name)
+		}
+	}
+	return kept
 }

@@ -5,9 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"maps"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,11 +41,11 @@ type RingInboundLease struct {
 
 func (l RingInboundLease) clone() RingInboundLease {
 	for i, f := range l.SourceFilters {
-		l.SourceFilters[i].Peers = slices.Clone(f.Peers)
-		l.SourceFilters[i].Tags = slices.Clone(f.Tags)
+		l.SourceFilters[i].Peers = cloneStrings(f.Peers)
+		l.SourceFilters[i].Tags = cloneStrings(f.Tags)
 	}
-	l.DeniedTargets = slices.Clone(l.DeniedTargets)
-	l.Statistics.RejectedByCode = maps.Clone(l.Statistics.RejectedByCode)
+	l.DeniedTargets = cloneUint16s(l.DeniedTargets)
+	l.Statistics.RejectedByCode = cloneUint64Map(l.Statistics.RejectedByCode)
 	return l
 }
 
@@ -122,7 +120,7 @@ func NewGateRegistry(o GateOptions) (*GateRegistry, error) {
 }
 
 func cloneSources(s store.RingSources) store.RingSources {
-	return store.RingSources{AllowPeers: slices.Clone(s.AllowPeers), AllowTags: slices.Clone(s.AllowTags)}
+	return store.RingSources{AllowPeers: cloneStrings(s.AllowPeers), AllowTags: cloneStrings(s.AllowTags)}
 }
 
 func gateFilters(global, preset, invocation store.RingSources) ([3]wire.SourceFilter, error) {
@@ -144,8 +142,8 @@ func gateFilters(global, preset, invocation store.RingSources) ([3]wire.SourceFi
 			}
 		}
 		for _, list := range [][]string{f.Peers, f.Tags} {
-			slices.Sort(list)
-			if len(list) > 0 && (list[0] == "" || len(slices.Compact(list)) != len(list)) {
+			sort.Strings(list)
+			if len(list) > 0 && (list[0] == "" || len(compactStrings(list)) != len(list)) {
 				return filters, ErrValidation
 			}
 		}
@@ -169,7 +167,14 @@ func GateSourceAllowed(filters [3]wire.SourceFilter, peer string, tags []string)
 		if f.State == "omitted" && len(f.Peers)+len(f.Tags) == 0 {
 			continue
 		}
-		if f.State != "restricted" || !(slices.Contains(f.Peers, peer) || slices.ContainsFunc(tags, func(t string) bool { return slices.Contains(f.Tags, t) })) {
+		tagMatched := false
+		for _, t := range tags {
+			if containsString(f.Tags, t) {
+				tagMatched = true
+				break
+			}
+		}
+		if f.State != "restricted" || !(containsString(f.Peers, peer) || tagMatched) {
 			return false
 		}
 		matched = true
@@ -316,7 +321,7 @@ func (r *GateRegistry) publish(ctx context.Context, next map[string]gateEntry, r
 			}
 		}
 	}
-	if err := r.opts.Publish(withGatePublishMeta(ctx, meta), r.opts.Generation, slices.Clone(denied), leases); err != nil {
+	if err := r.opts.Publish(withGatePublishMeta(ctx, meta), r.opts.Generation, cloneUint16s(denied), leases); err != nil {
 		return nil, err
 	}
 	if r.owner != nil {
@@ -484,7 +489,7 @@ func (r *GateRegistry) Open(ctx context.Context, req GateOpenRequest) (RingInbou
 		reserved = ComputeDeniedTargets(ports)
 		settings = &gateProjectionChange{bounds: r.opts.Bounds, ports: ports, maxTTL: c.MaxTTL}
 	}
-	if slices.Contains(reserved, req.ListenPort) {
+	if containsUint16(reserved, req.ListenPort) {
 		return zero, ErrReservedPort
 	}
 	for _, old := range r.live {
@@ -530,7 +535,7 @@ func (r *GateRegistry) Open(ctx context.Context, req GateOpenRequest) (RingInbou
 	if err = e.bound(r.clock, now, c.MaxTTL, r.opts.Bounds); err != nil {
 		return zero, err
 	}
-	next := maps.Clone(r.live)
+	next := cloneGateEntries(r.live)
 	next[e.LeaseID] = e
 	warnings, err = r.publish(ctx, next, reserved, settings)
 	if err != nil {
@@ -584,7 +589,7 @@ func (r *GateRegistry) Extend(ctx context.Context, ref GateRef, ttl time.Duratio
 	}
 	e.LeaseRevision++
 	e.warned = false
-	next := maps.Clone(r.live)
+	next := cloneGateEntries(r.live)
 	next[e.LeaseID] = e
 	warnings, err = r.publish(ctx, next, r.reserved, nil)
 	if err != nil {
@@ -638,7 +643,7 @@ func (r *GateRegistry) Close(ctx context.Context, ref GateRef) (RingInboundLease
 	if e.Kind == "service" {
 		return RingInboundLease{}, ErrValidation
 	}
-	next := maps.Clone(r.live)
+	next := cloneGateEntries(r.live)
 	delete(next, e.LeaseID)
 	if r.owner != nil {
 		meta.noGenCAS = true
@@ -724,10 +729,10 @@ func (r *GateRegistry) Tighten(ctx context.Context, b GateBounds, maxTTL time.Du
 		return err
 	}
 	reserved := ComputeDeniedTargets(ports)
-	changed := !slices.Equal(reserved, r.reserved)
-	next := maps.Clone(r.live)
+	changed := !equalUint16s(reserved, r.reserved)
+	next := cloneGateEntries(r.live)
 	for id, e := range next {
-		if _, err := ValidateGateTarget(e.Target, reserved); err != nil || slices.Contains(reserved, e.ListenPort) || e.end.remainingAt(now) <= 0 {
+		if _, err := ValidateGateTarget(e.Target, reserved); err != nil || containsUint16(reserved, e.ListenPort) || e.end.remainingAt(now) <= 0 {
 			delete(next, id)
 			changed = true
 			continue
@@ -770,7 +775,7 @@ func (r *GateRegistry) ObserveGate(generation uint64, update wire.GateUpdate) er
 		return ErrGeneration
 	}
 	e.ActiveConnections, e.Statistics = update.ActiveConnections, update.Counts
-	e.Statistics.RejectedByCode = maps.Clone(update.Counts.RejectedByCode)
+	e.Statistics.RejectedByCode = cloneUint64Map(update.Counts.RejectedByCode)
 	switch update.State {
 	case "open":
 		r.live[update.LeaseID] = e
@@ -912,10 +917,15 @@ func (m *Manager) PublishGates(ctx context.Context, generation uint64, denied []
 			if stale && settings != nil {
 				return ErrGeneration
 			}
-			p.Inbound.ActiveLeases = slices.DeleteFunc(p.Inbound.ActiveLeases, func(l wire.Lease) bool {
+			keptLeases := p.Inbound.ActiveLeases[:0]
+			for _, l := range p.Inbound.ActiveLeases {
 				rev, remove := meta.remove[l.LeaseID]
-				return remove && (rev == 0 || rev == l.LeaseRevision)
-			})
+				if !(remove && (rev == 0 || rev == l.LeaseRevision)) {
+					keptLeases = append(keptLeases, l)
+				}
+			}
+			clear(p.Inbound.ActiveLeases[len(keptLeases):])
+			p.Inbound.ActiveLeases = keptLeases
 			if len(p.Inbound.ActiveLeases) == len(base.Leases) {
 				if meta.committed != nil {
 					*meta.committed = base

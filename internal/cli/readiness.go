@@ -3,8 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
-	"maps"
-	"slices"
+	"sort"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/notify"
@@ -17,7 +16,12 @@ func localReadiness(v store.RouteReadiness) string {
 
 func readinessLines(rows map[string]store.RouteReadiness) string {
 	var out strings.Builder
-	for _, name := range slices.Sorted(maps.Keys(rows)) {
+	names := make([]string, 0, len(rows))
+	for name := range rows {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		fmt.Fprintf(&out, "\n  %s %s", store.RedactIdentifier(name), localReadiness(rows[name]))
 	}
 	return out.String()

@@ -1,17 +1,14 @@
 package ring
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"net/netip"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -266,6 +263,36 @@ type PublicCapabilityDeadlines struct {
 	Relay    *string `json:"relay"`
 }
 
+// PublicCapabilityDetail describes per-capability authorization semantics.
+type PublicCapabilityDetail struct {
+	AuthorizationKind string   `json:"authorization_kind"`
+	HardEnd           *string  `json:"hard_end,omitempty"`
+	WireEnd           *string  `json:"wire_end,omitempty"`
+	RotateAt          *string  `json:"rotate_at,omitempty"`
+	AutoRenew         bool     `json:"auto_renew"`
+	TicketRotation    bool     `json:"ticket_rotation"`
+	LimitedBy         []string `json:"limited_by,omitempty"`
+}
+
+// PublicCapabilityDetails exposes per-capability authorization transparency.
+type PublicCapabilityDetails struct {
+	Outbound *PublicCapabilityDetail `json:"outbound,omitempty"`
+	Inbound  *PublicCapabilityDetail `json:"inbound,omitempty"`
+	Relay    *PublicCapabilityDetail `json:"relay,omitempty"`
+}
+
+// ClockDiagnosticsDTO exposes three-clock telemetry and wake/fault recovery state.
+type ClockDiagnosticsDTO struct {
+	BootMinusMonoMS   *int64  `json:"boot_minus_mono_ms,omitempty"`
+	UTCMinusBootMS    *int64  `json:"utc_minus_boot_ms,omitempty"`
+	UTCDeltaMS        *int64  `json:"utc_delta_ms,omitempty"`
+	KernelWakeCounter *uint64 `json:"kernel_wake_counter,omitempty"`
+	KernelWakeKnown   bool    `json:"kernel_wake_known"`
+	ClockFaultKind    string  `json:"clock_fault_kind,omitempty"`
+	RecoveryState     string  `json:"recovery_state,omitempty"`
+	RecoveryBlocker   string  `json:"recovery_blocker,omitempty"`
+}
+
 // PublicStatus matches the Control API v6 Status DTO.
 type PublicStatus struct {
 	Desired                      wire.Capabilities         `json:"desired"`
@@ -285,6 +312,19 @@ type PublicStatus struct {
 	CurrentWindow                *PublicWindow             `json:"current_window"`
 	NextWindow                   *PublicWindow             `json:"next_window"`
 	SuppressedWindowID           *string                   `json:"suppressed_window_id"`
+	TemplateArmed                *bool                     `json:"template_armed,omitempty"`
+	StopProtection               *string                   `json:"stop_protection,omitempty"`
+	StopTriggerReason            *string                   `json:"stop_trigger_reason,omitempty"`
+	AuthorizationKind            *string                   `json:"authorization_kind,omitempty"`
+	SessionDeadline              *string                   `json:"session_deadline,omitempty"`
+	HardEnd                      *string                   `json:"hard_end,omitempty"`
+	WireEnd                      *string                   `json:"wire_end,omitempty"`
+	RotateAt                     *string                   `json:"rotate_at,omitempty"`
+	AutoRenew                    *bool                     `json:"auto_renew,omitempty"`
+	TicketRotation               *bool                     `json:"ticket_rotation,omitempty"`
+	LimitedBy                    []string                  `json:"limited_by,omitempty"`
+	CapabilityDetails            *PublicCapabilityDetails  `json:"capability_details,omitempty"`
+	ClockDiagnostics             *ClockDiagnosticsDTO      `json:"clock_diagnostics,omitempty"`
 	ControlConnected             *bool                     `json:"control_connected"`
 	ControlObservation           PublicEvidence            `json:"control_observation"`
 	HomeDERP                     *uint16                   `json:"home_derp"`
@@ -299,6 +339,114 @@ type PublicStatus struct {
 	Relay                        RelayStatusDTO            `json:"relay"`
 	LegacyExposure               LegacyExposureSummaryDTO  `json:"legacy_exposure"`
 	Observation                  PublicEvidence            `json:"observation"`
+}
+
+func formatOptionalRFC3339(t time.Time) *string {
+	if t.IsZero() {
+		return nil
+	}
+	s := t.UTC().Format(time.RFC3339)
+	return &s
+}
+
+// StopProtectionAndTrigger separates durable stop protection layers from the
+// underlying trigger reason for operator status displays.
+func StopProtectionAndTrigger(a RingAuthorizationState, now time.Time) (protection, trigger string) {
+	switch {
+	case a.Lockdown.Active:
+		protection = "lockdown"
+	case a.ManualStop.Active:
+		protection = "manual_stop"
+	case !a.SuppressionEnd.IsZero() && a.SuppressionEnd.After(now.UTC()):
+		protection = "idle_suppression"
+	}
+	if a.Phase == "ready" {
+		return protection, ""
+	}
+	switch {
+	case a.Lockdown.Active:
+		if a.Lockdown.Reason != "" {
+			trigger = a.Lockdown.Reason
+		} else {
+			trigger = "lockdown"
+		}
+	case a.ManualStop.Active:
+		switch a.ManualStop.Reason {
+		case "", "manual":
+			trigger = "manual_stop"
+		default:
+			trigger = a.ManualStop.Reason
+		}
+	case !a.SuppressionEnd.IsZero() && a.SuppressionEnd.After(now.UTC()):
+		trigger = "idle_suppressed"
+	case a.StopReason != "":
+		trigger = a.StopReason
+	}
+	return protection, trigger
+}
+
+// PopulatePublicStatusTransparency projects durable template_armed state,
+// authorization transparency metadata, stop protection/trigger separation, and
+// clock diagnostics onto a PublicStatus DTO.
+func PopulatePublicStatusTransparency(st *PublicStatus, a RingAuthorizationState, now time.Time, clockDiag *ClockDiagnosticsDTO) {
+	if st == nil {
+		return
+	}
+	if a.Phase != "unknown" {
+		armed := a.Binding.TemplateArmed
+		st.TemplateArmed = &armed
+	}
+	protection, trigger := StopProtectionAndTrigger(a, now)
+	if protection != "" {
+		st.StopProtection = &protection
+	}
+	if trigger != "" {
+		st.StopTriggerReason = &trigger
+	}
+	auth := a.Authorization
+	kind := auth.AuthorizationKind
+	if kind == "" {
+		if a.Effective == (wire.Capabilities{}) {
+			kind = "none"
+		}
+	}
+	if kind != "" {
+		st.AuthorizationKind = &kind
+	}
+	if a.Effective != (wire.Capabilities{}) {
+		st.SessionDeadline = formatOptionalRFC3339(auth.SessionDeadline)
+		st.HardEnd = formatOptionalRFC3339(auth.HardEnd)
+		st.WireEnd = formatOptionalRFC3339(auth.WireEnd)
+		st.RotateAt = formatOptionalRFC3339(auth.RotateAt)
+		autoRenew := auth.AutoRenew
+		ticketRotation := auth.TicketRotation
+		st.AutoRenew = &autoRenew
+		st.TicketRotation = &ticketRotation
+		if len(auth.LimitedBy) > 0 {
+			st.LimitedBy = cloneStrings(auth.LimitedBy)
+		}
+		st.CapabilityDetails = auth.ToPublicDetails()
+	}
+	if clockDiag != nil {
+		cp := *clockDiag
+		if clockDiag.BootMinusMonoMS != nil {
+			v := *clockDiag.BootMinusMonoMS
+			cp.BootMinusMonoMS = &v
+		}
+		if clockDiag.UTCMinusBootMS != nil {
+			v := *clockDiag.UTCMinusBootMS
+			cp.UTCMinusBootMS = &v
+		}
+		if clockDiag.UTCDeltaMS != nil {
+			v := *clockDiag.UTCDeltaMS
+			cp.UTCDeltaMS = &v
+		}
+		if clockDiag.KernelWakeCounter != nil {
+			v := *clockDiag.KernelWakeCounter
+			cp.KernelWakeCounter = &v
+		}
+		st.ClockDiagnostics = &cp
+	}
 }
 
 // HistoryItemDTO matches Control API v6 HistoryItem.
@@ -525,7 +673,12 @@ func (h *ObserveHub) SetOnEvent(fn func(HistoryItemDTO)) {
 func (h *ObserveHub) ActiveWarnings() []DegradationWarningDTO {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return slices.Clone(h.warnings)
+	if h.warnings == nil {
+		return nil
+	}
+	out := make([]DegradationWarningDTO, len(h.warnings))
+	copy(out, h.warnings)
+	return out
 }
 
 func (h *ObserveHub) notifyEvent(fn func(HistoryItemDTO), item HistoryItemDTO) {
@@ -598,7 +751,7 @@ func (h *ObserveHub) Gates() []wire.GateUpdate {
 	out := make([]wire.GateUpdate, 0, len(h.gates))
 	for _, g := range h.gates {
 		cp := g
-		cp.Counts.RejectedByCode = maps.Clone(g.Counts.RejectedByCode)
+		cp.Counts.RejectedByCode = cloneUint64Map(g.Counts.RejectedByCode)
 		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -804,7 +957,7 @@ func (h *ObserveHub) ApplyPrivateFrame(f wire.WatchFrame) error {
 		case *wire.GateUpdate:
 			h.updateMetaLocked(f)
 			cp := *d
-			cp.Counts.RejectedByCode = maps.Clone(d.Counts.RejectedByCode)
+			cp.Counts.RejectedByCode = cloneUint64Map(d.Counts.RejectedByCode)
 			if cp.Counts.RejectedByCode == nil {
 				cp.Counts.RejectedByCode = map[string]uint64{}
 			}
@@ -1155,14 +1308,12 @@ func (h *ObserveHub) History(q HistoryQuery) (HistoryPage, error) {
 		filtered = append(filtered, ev)
 	}
 	// Sort newest first; newest sequence breaks same-time ties.
-	slices.SortStableFunc(filtered, func(a, b hubEvent) int {
+	sort.SliceStable(filtered, func(i, j int) bool {
+		a, b := filtered[i], filtered[j]
 		if !a.at.Equal(b.at) {
-			if a.at.After(b.at) {
-				return -1
-			}
-			return 1
+			return a.at.After(b.at)
 		}
-		return cmp.Compare(b.seq, a.seq)
+		return a.seq > b.seq
 	})
 	var nextCursor *string
 	if len(filtered) > q.Limit {
@@ -1533,10 +1684,26 @@ func (h *ObserveHub) encodeInitialWatchLines(plan watchStartPlan, peerFilter str
 // flags set to true so snapshot_begin never exceeds 64 KiB.
 func encodeBoundedSnapshotBegin(instanceID string, authGen, wm uint64, atStr string, src PublicWatchSource, st PublicStatus, peerTotal, chunkCount uint64) ([]byte, error) {
 	cloneStatus := func(in PublicStatus) PublicStatus {
-		in.ActiveGates = slices.Clone(in.ActiveGates)
-		in.DegradationWarnings = slices.Clone(in.DegradationWarnings)
-		in.LegacyExposure.Scopes = slices.Clone(in.LegacyExposure.Scopes)
-		in.LegacyExposure.Blockers = slices.Clone(in.LegacyExposure.Blockers)
+		if in.ActiveGates != nil {
+			ag := make([]ActiveGateSummaryDTO, len(in.ActiveGates))
+			copy(ag, in.ActiveGates)
+			in.ActiveGates = ag
+		}
+		if in.DegradationWarnings != nil {
+			dw := make([]DegradationWarningDTO, len(in.DegradationWarnings))
+			copy(dw, in.DegradationWarnings)
+			in.DegradationWarnings = dw
+		}
+		if in.LegacyExposure.Scopes != nil {
+			sc := make([]LegacyScopeDTO, len(in.LegacyExposure.Scopes))
+			copy(sc, in.LegacyExposure.Scopes)
+			in.LegacyExposure.Scopes = sc
+		}
+		if in.LegacyExposure.Blockers != nil {
+			bl := make([]LegacyBlockerDTO, len(in.LegacyExposure.Blockers))
+			copy(bl, in.LegacyExposure.Blockers)
+			in.LegacyExposure.Blockers = bl
+		}
 		return in
 	}
 	st = cloneStatus(st)
@@ -1841,7 +2008,12 @@ func (h *ObserveHub) defaultStatusLocked(now time.Time) PublicStatus {
 	}
 	if len(h.warnings) > 0 {
 		wCap := min(len(h.warnings), 16)
-		st.DegradationWarnings = slices.Clone(h.warnings[len(h.warnings)-wCap:])
+		if h.warnings != nil {
+			src := h.warnings[len(h.warnings)-wCap:]
+			dw := make([]DegradationWarningDTO, len(src))
+			copy(dw, src)
+			st.DegradationWarnings = dw
+		}
 		st.DegradationWarningsTruncated = len(h.warnings) > 16
 	}
 	return st
@@ -1953,7 +2125,7 @@ func convertGateUpdate(g wire.GateUpdate, now time.Time, forceStale bool) GateDT
 	if g.State == "open" && exp.After(now) {
 		remSec = uint64(exp.Sub(now) / time.Second)
 	}
-	rej := maps.Clone(g.Counts.RejectedByCode)
+	rej := cloneUint64Map(g.Counts.RejectedByCode)
 	if rej == nil {
 		rej = map[string]uint64{}
 	}
@@ -2002,7 +2174,7 @@ func redactGateLease(l RingInboundLease, now time.Time) GateDTO {
 	if l.ShortenedBy != "" {
 		shortened = ptrString(l.ShortenedBy)
 	}
-	rej := maps.Clone(l.Statistics.RejectedByCode)
+	rej := cloneUint64Map(l.Statistics.RejectedByCode)
 	if rej == nil {
 		rej = map[string]uint64{}
 	}
@@ -2550,7 +2722,7 @@ func (c *L6Coordinator) AwaitAttribution(ctx context.Context, handle *L6Handle, 
 					Status: "mismatch", State: "bypass", Code: ptrString("route_bypass"),
 					RouteRef: routeRefPtr, CoreIdentityVerified: &coreVerified,
 					BridgeHit: ptrBool(arrivals > 0), BridgeArrivals: arrivals,
-					MatchedConnectionID: bypassConn.ID, MatchedChains: slices.Clone(bypassConn.Chains),
+					MatchedConnectionID: bypassConn.ID, MatchedChains: cloneStrings(bypassConn.Chains),
 				}
 			}
 		case <-dialTimer.C:
@@ -2569,7 +2741,7 @@ func (c *L6Coordinator) AwaitAttribution(ctx context.Context, handle *L6Handle, 
 								Status: "mismatch", State: "bypass", Code: ptrString("route_bypass"),
 								RouteRef: routeRefPtr, CoreIdentityVerified: &coreVerified,
 								BridgeHit: ptrBool(arrivals > 0), BridgeArrivals: arrivals,
-								MatchedConnectionID: bypassConn.ID, MatchedChains: slices.Clone(bypassConn.Chains),
+								MatchedConnectionID: bypassConn.ID, MatchedChains: cloneStrings(bypassConn.Chains),
 							}
 						}
 					}
@@ -2663,7 +2835,7 @@ func (c *L6Coordinator) AwaitAttribution(ctx context.Context, handle *L6Handle, 
 							Status: "mismatch", State: "bypass", Code: ptrString("route_bypass"),
 							RouteRef: routeRefPtr, CoreIdentityVerified: &coreVerified,
 							BridgeHit: ptrBool(arrivals > 0), BridgeArrivals: arrivals,
-							MatchedConnectionID: m.ID, MatchedChains: slices.Clone(m.Chains),
+							MatchedConnectionID: m.ID, MatchedChains: cloneStrings(m.Chains),
 						}
 					}
 				}
@@ -2676,7 +2848,7 @@ func (c *L6Coordinator) AwaitAttribution(ctx context.Context, handle *L6Handle, 
 						RouteRef: routeRefPtr, CoreIdentityVerified: ptrBool(true),
 						BridgeHit: ptrBool(true), BridgeArrivals: 1,
 						MatchedConnectionID: clientMatches[0].ID,
-						MatchedChains:       slices.Clone(clientMatches[0].Chains),
+						MatchedChains:       cloneStrings(clientMatches[0].Chains),
 					}
 				}
 				c.Complete(handle.DiagnosticRunID)
@@ -2753,7 +2925,7 @@ func matchesTarget(conn L6Connection, normHost string, port uint16) bool {
 
 func chainsUseRing(chains, expected []string) bool {
 	for _, hop := range chains {
-		if slices.Contains(expected, hop) {
+		if containsString(expected, hop) {
 			return true
 		}
 	}

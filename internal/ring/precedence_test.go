@@ -163,8 +163,11 @@ func TestRingPrecedence(t *testing.T) {
 		}
 		in.State.PerCapabilityStops = d.PerCapabilityStops
 		in.Disable.Relay = false
-		in.Relay = &ManualGrant{IssuedAt: in.Now}
+		in.Relay = &ManualGrant{IssuedAt: in.Now, Deadline: in.Now.Add(2 * time.Hour)}
 		checkVector(t, ResolveEffectivePolicy(in), both, "")
+		// Zero deadline on ManualGrant must be rejected (no implicit 2h fallback).
+		in.Relay = &ManualGrant{IssuedAt: in.Now}
+		checkVector(t, ResolveEffectivePolicy(in), off, "invalid_session")
 	})
 
 	t.Run("edited_window_does_not_release_midway", func(t *testing.T) {
@@ -233,7 +236,7 @@ func TestRingPrecedence(t *testing.T) {
 		}
 		in.Outbound = nil
 		checkVector(t, ResolveEffectivePolicy(in), off, "outside_window")
-		in.Session = &ManualSession{ManualGrant: ManualGrant{IssuedAt: now}, Capabilities: out}
+		in.Session = &ManualSession{ManualGrant: ManualGrant{IssuedAt: now, Deadline: now.Add(2 * time.Hour)}, Capabilities: out}
 		d = ResolveEffectivePolicy(in)
 		checkVector(t, d, out, "")
 		if d.DiagnosticGrant != (wire.DiagnosticGrant{Passive: true}) {
@@ -280,7 +283,7 @@ func TestRingPrecedence(t *testing.T) {
 		c := windowed
 		c.Diagnostics = store.RingDiagnosticsConfig{}
 		in := policyInput(t, now, c)
-		in.Outbound = &ManualGrant{IssuedAt: now}
+		in.Outbound = &ManualGrant{IssuedAt: now, Deadline: now.Add(2 * time.Hour)}
 		want := ResolveEffectivePolicy(in)
 		if want.DiagnosticGrant.Passive || !want.DiagnosticGrant.Explicit || want.DiagnosticGrant.Background || want.Deadline.TTLMS != 7200000 {
 			t.Fatalf("default or diagnostic grant: %+v", want)

@@ -3,9 +3,7 @@ package ring
 import (
 	"context"
 	"errors"
-	"maps"
 	"reflect"
-	"slices"
 	"sync"
 	"time"
 
@@ -103,7 +101,13 @@ func (m *Manager) OpenHTTPS(ctx context.Context, req GateOpenRequest, a IngressA
 }
 
 func (p IngressPlan) matches(a store.RingApproval) bool {
-	return a.ID != "" && a.IdentityDigest == p.IdentityDigest && a.TargetProof == p.TargetProof && a.PolicyDigest == p.PolicyDigest && a.FQDN == p.FQDN && a.Resume == p.Resume
+	if a.ID == "" || a.IdentityDigest != p.IdentityDigest || a.TargetProof != p.TargetProof || a.FQDN != p.FQDN || a.Resume != p.Resume {
+		return false
+	}
+	if a.DigestVersion >= 2 {
+		return p.PolicyDigest != "" && a.PolicyDigest == p.PolicyDigest
+	}
+	return p.policyDigestV1 != "" && a.PolicyDigest == p.policyDigestV1
 }
 
 // A lookup may race retirement. The work lock makes arming and retiring
@@ -247,7 +251,14 @@ func (m *Manager) registerIngress(ctx context.Context, p IngressPlan, gate *Gate
 	if err != nil || !p.ExpiresAt.After(now.UTC) || p.PlanDigest == "" || ctx.Err() != nil {
 		return nil, nil, ErrPlanExpired
 	}
-	if i.active[p.Name] != "" || len(i.active) >= 64 || slices.ContainsFunc(m.state.Inbound.ActiveLeases, func(l wire.Lease) bool { return l.GateName == p.Name || l.ListenPort == p.Port }) {
+	leaseConflict := false
+	for _, l := range m.state.Inbound.ActiveLeases {
+		if l.GateName == p.Name || l.ListenPort == p.Port {
+			leaseConflict = true
+			break
+		}
+	}
+	if i.active[p.Name] != "" || len(i.active) >= 64 || leaseConflict {
 		return nil, nil, ErrLeaseConflict
 	}
 	if len(m.retiredLeases) >= leaseHistoryLimit(m.leaseHistoryLimit) {
@@ -289,11 +300,19 @@ func (m *Manager) registerIngress(ctx context.Context, p IngressPlan, gate *Gate
 			}
 		} else {
 			if action == "enable" {
-				a = store.RingApproval{ID: ingressID(), PolicyDigest: p.PolicyDigest, IdentityDigest: p.IdentityDigest, TargetProof: p.TargetProof, FQDN: p.FQDN, Resume: p.Resume}
+				a = store.RingApproval{
+					ID:             ingressID(),
+					DigestVersion:  2,
+					PolicyDigest:   p.PolicyDigest,
+					IdentityDigest: p.IdentityDigest,
+					TargetProof:    p.TargetProof,
+					FQDN:           p.FQDN,
+					Resume:         p.Resume,
+				}
 			}
 			s.Revision++
 			a.Revision, a.Paused = s.Revision, false
-			s.Approvals = maps.Clone(s.Approvals)
+			s.Approvals = cloneApprovals(s.Approvals)
 			s.Approvals[p.Name] = a
 			if err := m.saveServicesLocked(s); err != nil {
 				return nil, nil, err
@@ -525,9 +544,10 @@ func (w *ingressWork) revokePrepare(deadline time.Time) error {
 			return nil
 		}
 		gen := generation
-		resp, err := bounded(ctx, func() (wire.CertificateResponse, error) {
+		rawResp, err := boundedAny(ctx, func() (any, error) {
 			return w.plan.rpc.Certificate(ctx, gen, req)
 		})
+		resp, _ := rawResp.(wire.CertificateResponse)
 		if err == nil && resp.State == "cancelled" {
 			return nil
 		}

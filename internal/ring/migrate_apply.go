@@ -7,10 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -251,7 +249,7 @@ func backupMigration(ctx context.Context, cfg, state *store.Root, tx migrationTr
 		}
 	}
 	hashes, err := configHashes(backup)
-	if err != nil || !maps.Equal(hashes, tx.Inputs) {
+	if err != nil || !equalStringMaps(hashes, tx.Inputs) {
 		return errLegacyEvidence
 	}
 	// Legacy identity files remain opaque and in place. The only legacy state
@@ -463,7 +461,7 @@ func convertOffline(ctx context.Context, o ScanOptions, cfg, state *store.Root, 
 		if err := tx.record(state); err != nil {
 			return err
 		}
-	} else if !maps.Equal(targets, tx.Outputs) {
+	} else if !equalStringMaps(targets, tx.Outputs) {
 		r.block("invalid_reference", "", "", "Resume with the original migration choices.")
 		return errLegacyEvidence
 	}
@@ -487,13 +485,13 @@ func convertOffline(ctx context.Context, o ScanOptions, cfg, state *store.Root, 
 	// The stage names the next operation. A crash can leave exactly that
 	// operation either applied or unapplied, never an arbitrary mixture.
 	stages := []string{"backup", "ring.yaml", "routes.yaml", "retire", "initialize", "commit"}
-	index := slices.Index(stages, tx.Stage)
-	expected := maps.Clone(tx.Inputs)
+	index := indexString(stages, tx.Stage)
+	expected := cloneStringMap(tx.Inputs)
 	for i, name := range []string{store.RingConfigFile, store.RoutesFile, store.TailscaleFile} {
 		if index < i+1 {
 			break
 		}
-		if index == i+1 && maps.Equal(hashes, expected) {
+		if index == i+1 && equalStringMaps(hashes, expected) {
 			break
 		}
 		if name == store.TailscaleFile {
@@ -502,7 +500,7 @@ func convertOffline(ctx context.Context, o ScanOptions, cfg, state *store.Root, 
 			expected[name] = hash
 		}
 	}
-	if !maps.Equal(hashes, expected) {
+	if !equalStringMaps(hashes, expected) {
 		return errLegacyEvidence
 	}
 	for i := max(index, 1); i < len(stages); i++ {
@@ -534,11 +532,13 @@ func convertOffline(ctx context.Context, o ScanOptions, cfg, state *store.Root, 
 			if err := backupMigration(ctx, cfg, state, *tx); err != nil {
 				return err
 			}
-			expected = maps.Clone(tx.Inputs)
-			maps.Copy(expected, targets)
+			expected = cloneStringMap(tx.Inputs)
+			for k, v := range targets {
+				expected[k] = v
+			}
 			delete(expected, store.TailscaleFile)
 			final, err := configHashes(cfg)
-			if err != nil || !maps.Equal(final, expected) {
+			if err != nil || !equalStringMaps(final, expected) {
 				return errLegacyEvidence
 			}
 			disk, err := store.OpenRingState(state)
@@ -658,7 +658,7 @@ func verifyMigration(ctx context.Context, p store.Paths, state *store.Root, tx m
 	}
 	if offline {
 		snapshots := map[string]string{}
-		if legacyTree(state, "snapshots", snapshots, 0) != nil || !maps.Equal(tx.Snapshots, snapshots) ||
+		if legacyTree(state, "snapshots", snapshots, 0) != nil || !equalStringMaps(tx.Snapshots, snapshots) ||
 			!offlineMigration(p, state) || !receipt.Daemon.Exited(ctx) || receipt.Core != nil && !receipt.Core.Exited(ctx) {
 			return errLegacyEvidence
 		}
@@ -726,7 +726,7 @@ func scanCommitted(ctx context.Context, o ScanOptions, state *store.Root, tx mig
 		r.conversion(old, o)
 		if len(r.Blockers) == 0 {
 			out, err := migrationOutputs(old, o)
-			if err != nil || !maps.Equal(outputHashes(out), tx.Outputs) {
+			if err != nil || !equalStringMaps(outputHashes(out), tx.Outputs) {
 				r.block("invalid_reference", "", "", "The committed conversion used different migration choices.")
 			}
 		}
