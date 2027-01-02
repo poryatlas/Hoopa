@@ -143,29 +143,6 @@ echo "==> Verifying plugin module offline"
   GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" vet -mod=readonly ./...
 )
 
-plugin_pids=()
-(
-  echo "==> Running plugin race tests (default tags)"
-  cd plugins/hoopa-ring
-  GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -race -count=1 ./...
-) >"$WORK_DIR/plugin-default.log" 2>&1 &
-plugin_pids+=("$!")
-(
-  echo "==> Running plugin race tests (release omit tags)"
-  cd plugins/hoopa-ring
-  GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -race -count=1 -tags "$RING_RELEASE_TAGS" ./...
-) >"$WORK_DIR/plugin-release.log" 2>&1 &
-plugin_pids+=("$!")
-(
-  echo "==> Exercising authenticated cross-module UDS and stalled-backend exit"
-  (
-    cd plugins/hoopa-ring
-    GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -race -c -tags "$RING_RELEASE_TAGS" -o "$WORK_DIR/child.test" ./internal/ipc
-  )
-  HOOPA_RING_IPC_TEST_BINARY="$WORK_DIR/child.test" "$GO_BIN" test -mod=vendor -race -count=1 -run '^TestGoldenCrossModuleUDS$' ./internal/ring/wire
-) >"$WORK_DIR/plugin-uds.log" 2>&1 &
-plugin_pids+=("$!")
-
 wait_for_jobs() {
   local pid status=0
   for pid in "$@"; do
@@ -174,11 +151,59 @@ wait_for_jobs() {
   return "$status"
 }
 
-plugin_status=0
-wait_for_jobs "${plugin_pids[@]}" || plugin_status=$?
-cat "$WORK_DIR/plugin-default.log" "$WORK_DIR/plugin-release.log" "$WORK_DIR/plugin-uds.log"
-if ((plugin_status != 0)); then
-  exit "$plugin_status"
+run_plugin_step() {
+  local step=$1
+  case "$step" in
+    default)
+      echo "==> Running plugin race tests (default tags)"
+      (
+        cd plugins/hoopa-ring
+        GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -p="$TEST_PARALLEL" -race -count=1 ./...
+      )
+      ;;
+    release)
+      echo "==> Running plugin race tests (release omit tags)"
+      (
+        cd plugins/hoopa-ring
+        GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -p="$TEST_PARALLEL" -race -count=1 -tags "$RING_RELEASE_TAGS" ./...
+      )
+      ;;
+    uds)
+      echo "==> Exercising authenticated cross-module UDS and stalled-backend exit"
+      (
+        cd plugins/hoopa-ring
+        GOMODCACHE="$RING_GOMODCACHE" "$GO_BIN" test -mod=readonly -race -c -tags "$RING_RELEASE_TAGS" -o "$WORK_DIR/child.test" ./internal/ipc
+      )
+      HOOPA_RING_IPC_TEST_BINARY="$WORK_DIR/child.test" "$GO_BIN" test -mod=vendor -race -count=1 -run '^TestGoldenCrossModuleUDS$' ./internal/ring/wire
+      ;;
+    *)
+      echo "ERROR: unknown plugin step: $step" >&2
+      return 1
+      ;;
+  esac
+}
+
+plugin_steps=(default release uds)
+if ((TEST_PARALLEL == 1)); then
+  for step in "${plugin_steps[@]}"; do
+    run_plugin_step "$step"
+  done
+else
+  plugin_status=0
+  for ((first=0; first<${#plugin_steps[@]}; first+=TEST_PARALLEL)); do
+    plugin_pids=()
+    for step in "${plugin_steps[@]:first:TEST_PARALLEL}"; do
+      run_plugin_step "$step" >"$WORK_DIR/plugin-$step.log" 2>&1 &
+      plugin_pids+=("$!")
+    done
+    wait_for_jobs "${plugin_pids[@]}" || plugin_status=$?
+  done
+  for step in "${plugin_steps[@]}"; do
+    cat "$WORK_DIR/plugin-$step.log"
+  done
+  if ((plugin_status != 0)); then
+    exit "$plugin_status"
+  fi
 fi
 
 build_target() {

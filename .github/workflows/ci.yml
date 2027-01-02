@@ -341,4 +341,5 @@ jobs:
           GOWORK: 'off'
           RING_GOMODCACHE: ${{ runner.temp }}/ring-gomodcache
           HOOPA_ENFORCE_LATENCY: "0"
+          HOOPA_TEST_PARALLEL: "1"
         run: bash scripts/offline-gate.sh
