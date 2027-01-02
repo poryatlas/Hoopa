@@ -5,8 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -734,7 +733,12 @@ func evaluateTickThresholds(ctx context.Context, tx *sql.Tx, tick tickAggregates
 	}
 	source := fmt.Sprintf("meter_tick:%d:%d", tick.segmentID, checkpointSeq)
 	sink := incidentSinkOrLocal(input.IncidentSink)
-	for _, registrationID := range slices.Sorted(maps.Keys(registrations)) {
+	regIDs := make([]string, 0, len(registrations))
+	for registrationID := range registrations {
+		regIDs = append(regIDs, registrationID)
+	}
+	sort.Strings(regIDs)
+	for _, registrationID := range regIDs {
 		rows, err := readHealthSubscriptions(ctx, tx, "", registrationID)
 		if err != nil {
 			return err

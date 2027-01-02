@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -199,7 +199,7 @@ func (r Route) NormalizedRingDomains() ([]string, error) {
 			exact = append(exact, name)
 		}
 	}
-	slices.Sort(exact)
-	slices.Sort(suffixes)
+	sort.Strings(exact)
+	sort.Strings(suffixes)
 	return append(exact, suffixes...), nil
 }

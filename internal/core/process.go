@@ -6,12 +6,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"os/exec"
 	"path"
 	"runtime"
-	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -140,7 +139,12 @@ func stageHome(state *store.Root, bundle store.SnapshotBundle) (err error) {
 			}
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(bundle.Manifest.GeoDataDigests)) {
+	geoNames := make([]string, 0, len(bundle.Manifest.GeoDataDigests))
+	for name := range bundle.Manifest.GeoDataDigests {
+		geoNames = append(geoNames, name)
+	}
+	sort.Strings(geoNames)
+	for _, name := range geoNames {
 		data, err := store.ReadGeoDataBlob(state, bundle.Manifest.GeoDataDigests[name])
 		if err != nil {
 			return err
@@ -209,7 +213,12 @@ func stageHome(state *store.Root, bundle store.SnapshotBundle) (err error) {
 			}
 		}
 	}
-	for _, digest := range slices.Sorted(maps.Keys(neededRuleSets)) {
+	neededRuleSetDigests := make([]string, 0, len(neededRuleSets))
+	for digest := range neededRuleSets {
+		neededRuleSetDigests = append(neededRuleSetDigests, digest)
+	}
+	sort.Strings(neededRuleSetDigests)
+	for _, digest := range neededRuleSetDigests {
 		data, err := store.ReadRuleSetBlob(state, digest)
 		if err != nil {
 			return err
@@ -335,13 +344,13 @@ func startCore(ctx context.Context, state *store.Root, bin, home, cfg, log *os.F
 	if exited, err := handle.Exited(); exited || err != nil {
 		return result, errors.Join(errors.New("Mihomo launcher exited before publication"), err)
 	}
-	digests := maps.Clone(manifest.GeoDataDigests)
+	digests := cloneStringMap(manifest.GeoDataDigests)
 	if digests == nil {
 		digests = map[string]string{}
 	}
 	var rsDigests map[string]string
 	if len(manifest.RuleSetDigests) > 0 {
-		rsDigests = maps.Clone(manifest.RuleSetDigests)
+		rsDigests = cloneStringMap(manifest.RuleSetDigests)
 	}
 	record := &CoreRuntimeState{
 		ProcessIdentity: platform.NativeProcessIdentity(pid, os.Geteuid(), bootID, start, uint64(binary.Dev), binary.Ino),
@@ -437,5 +446,13 @@ func logSensitiveValues(config []byte, secret string) ([]string, error) {
 		}
 	}
 	walk(doc, false)
-	return slices.Sorted(maps.Keys(values)), nil
+	if len(values) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(values))
+	for v := range values {
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out, nil
 }

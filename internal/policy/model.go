@@ -7,7 +7,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"regexp"
-	"slices"
+	"sort"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/store"
@@ -457,10 +457,10 @@ func readGFWListCache(cache *store.Root) (gfwListMeta, GFWListRules, error) {
 	if len(proxyDomains) == 0 {
 		return gfwListMeta{}, GFWListRules{}, invalidf("cached GFWList domain list must be non-empty")
 	}
-	slices.Sort(proxyDomains)
-	slices.Sort(directDomains)
+	sort.Strings(proxyDomains)
+	sort.Strings(directDomains)
 	return meta, GFWListRules{
-		ProxyDomains:  slices.Compact(proxyDomains),
-		DirectDomains: slices.Compact(directDomains),
+		ProxyDomains:  compactStrings(proxyDomains),
+		DirectDomains: compactStrings(directDomains),
 	}, nil
 }

@@ -12,7 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"slices"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -216,7 +216,7 @@ func UpdateLogRedactions(ctx context.Context, state *store.Root, runtime *CoreRu
 		if exited {
 			return errors.New("Mihomo log sink exited during redaction update")
 		}
-		if current.RedactionAck == snapshotID && slices.Contains(current.RedactedSnapshots, snapshotID) {
+		if current.RedactionAck == snapshotID && containsString(current.RedactedSnapshots, snapshotID) {
 			return ctx.Err()
 		}
 		waitInterval(ctx, 10*time.Millisecond)
@@ -516,10 +516,20 @@ func extendLogRedactions(dir, state *store.Root, marker *logMarker, redactions *
 		return err
 	}
 	values = append(values, (*redactions.Load())...)
-	slices.Sort(values)
-	values = slices.Compact(values)
+	sort.Strings(values)
+	if len(values) >= 2 {
+		k := 1
+		for i := 1; i < len(values); i++ {
+			if values[i] != values[i-1] {
+				values[k] = values[i]
+				k++
+			}
+		}
+		clear(values[k:])
+		values = values[:k]
+	}
 	redactions.Store(&values)
-	if !slices.Contains(marker.RedactedSnapshots, id) {
+	if !containsString(marker.RedactedSnapshots, id) {
 		marker.RedactedSnapshots = append(marker.RedactedSnapshots, id)
 	}
 	marker.RedactionAck = id

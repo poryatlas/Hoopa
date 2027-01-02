@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"runtime"
-	"slices"
 	"strings"
 
 	"github.com/poryatlas/hoopa/internal/store"
@@ -125,7 +124,7 @@ type DiskTaintReader struct {
 
 func (r DiskTaintReader) IsTainted(groupName string) (bool, error) {
 	taint, err := ReadSelectorTaint(r.State)
-	if err != nil || taint == nil || !slices.Contains(taint.TaintedGroups, groupName) {
+	if err != nil || taint == nil || !containsString(taint.TaintedGroups, groupName) {
 		return false, err
 	}
 	var core CoreIdentity
@@ -202,7 +201,7 @@ func (r Resolver) Resolve(declared Route, cfg store.Config) (ResolvedRoute, erro
 		// when publication hands the reservation over to state.json.
 		if r.Tx != nil {
 			tx, err := r.Tx.ReadInFlightTx()
-			if err != nil || (tx != nil && slices.Contains(tx.CandidateRouteNames, declared.Name)) {
+			if err != nil || (tx != nil && containsString(tx.CandidateRouteNames, declared.Name)) {
 				return ResolvedRoute{}, unavailable(declared.Name, "apply_in_progress")
 			}
 		}
@@ -271,7 +270,7 @@ func (r Resolver) Resolve(declared Route, cfg store.Config) (ResolvedRoute, erro
 
 func (r Resolver) checkGuards(name string) error {
 	tx, err := r.Tx.ReadInFlightTx()
-	if err != nil || (tx != nil && slices.Contains(tx.AffectedRoutes, name)) {
+	if err != nil || (tx != nil && containsString(tx.AffectedRoutes, name)) {
 		return unavailable(name, "apply_in_progress")
 	}
 	tainted, err := r.Taint.IsTainted("hoopa-route::" + name)

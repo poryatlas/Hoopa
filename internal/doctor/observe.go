@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -114,7 +113,7 @@ func (o *observation) classify(c Connection) string {
 		switch {
 		case hop != "" && hop == m.GroupName && !group:
 			group = true
-		case !node && route.ValidateNamespacedNode(hop) == nil && slices.Contains(m.Candidates, hop):
+		case !node && route.ValidateNamespacedNode(hop) == nil && containsString(m.Candidates, hop):
 			node = true
 		default:
 			return ""
@@ -128,7 +127,7 @@ func (o *observation) classify(c Connection) string {
 
 func continues(c, m Connection) bool {
 	return c.ID == m.ID && c.Start == m.Start && sourceAddr(c.Source) == sourceAddr(m.Source) && c.Route == m.Route &&
-		c.Network == m.Network && authority(c.Destination) == authority(m.Destination) && slices.Equal(c.Chains, m.Chains) &&
+		c.Network == m.Network && authority(c.Destination) == authority(m.Destination) && equalStrings(c.Chains, m.Chains) &&
 		c.Upload >= m.Upload && c.Download >= m.Download
 }
 

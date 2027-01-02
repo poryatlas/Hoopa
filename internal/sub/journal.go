@@ -7,7 +7,7 @@ import (
 	"math"
 	"os"
 	"path"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -427,7 +427,7 @@ func reconcileObservations(ctx context.Context, config, cache *store.Root, onlyI
 	for id := range ids {
 		ordered = append(ordered, id)
 	}
-	slices.Sort(ordered)
+	sort.Strings(ordered)
 
 	journals := make([]ReconciledJournal, 0, len(ordered))
 	for _, id := range ordered {
@@ -488,7 +488,9 @@ func readCommittedObservations(ctx context.Context, cache *store.Root, head Jour
 		entries = append(entries, entry)
 		seq = entry.PrevCommittedSeq
 	}
-	slices.Reverse(entries)
+	for i, j := 0, len(entries)-1; i < j; i, j = i+1, j-1 {
+		entries[i], entries[j] = entries[j], entries[i]
+	}
 	return entries, nil
 }
 
@@ -514,7 +516,7 @@ func observationSequences(ctx context.Context, cache *store.Root, regID string) 
 			seqs = append(seqs, seq)
 		}
 	}
-	slices.Sort(seqs)
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
 	return seqs, nil
 }
 

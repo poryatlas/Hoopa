@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -60,13 +59,19 @@ func (m Manager) EditRule(list string, rule Rule, add bool) ([]Rule, error) {
 	}
 	updated := uniqueRules(*rules)
 	if add {
-		if !slices.Contains(updated, rule) {
+		if !containsRuleItem(updated, rule) {
 			updated = append(updated, rule)
 		}
 	} else {
-		updated = slices.DeleteFunc(updated, func(item Rule) bool { return item == rule })
+		kept := updated[:0]
+		for _, item := range updated {
+			if item != rule {
+				kept = append(kept, item)
+			}
+		}
+		updated = kept
 	}
-	if !slices.Equal(*rules, updated) {
+	if !equalRuleSlice(*rules, updated) {
 		*rules = updated
 		if err := saveRoutingPolicy(lock.Root(), routing); err != nil {
 			return nil, err
@@ -88,7 +93,7 @@ func (m Manager) ListOrderedRules() ([]PolicyRule, error) {
 	if routing.Rules == nil {
 		return []PolicyRule{}, nil
 	}
-	return slices.Clone(routing.Rules), nil
+	return cloneRules(routing.Rules), nil
 }
 
 func (m Manager) AddOrderedRule(rule PolicyRule, at int) ([]PolicyRule, error) {
@@ -111,12 +116,12 @@ func (m Manager) AddOrderedRule(rule PolicyRule, at int) ([]PolicyRule, error) {
 		return nil, err
 	}
 	if rule.Type == "ruleset" {
-		if !slices.ContainsFunc(routing.RuleSets, func(rs RuleSetConfig) bool { return rs.Name == rule.Value }) {
+		if findRuleSetIndex(routing.RuleSets, rule.Value) < 0 {
 			return nil, invalidf("routing rule references undeclared ruleset %q", rule.Value)
 		}
 	}
-	if slices.Contains(routing.Rules, rule) {
-		return slices.Clone(routing.Rules), nil
+	if containsRule(routing.Rules, rule) {
+		return cloneRules(routing.Rules), nil
 	}
 	if at <= 0 || at > len(routing.Rules)+1 {
 		if at != 0 {
@@ -124,12 +129,15 @@ func (m Manager) AddOrderedRule(rule PolicyRule, at int) ([]PolicyRule, error) {
 		}
 		routing.Rules = append(routing.Rules, rule)
 	} else {
-		routing.Rules = slices.Insert(routing.Rules, at-1, rule)
+		pos := at - 1
+		routing.Rules = append(routing.Rules, PolicyRule{})
+		copy(routing.Rules[pos+1:], routing.Rules[pos:])
+		routing.Rules[pos] = rule
 	}
 	if err := saveRoutingPolicy(lock.Root(), routing); err != nil {
 		return nil, err
 	}
-	return slices.Clone(routing.Rules), nil
+	return cloneRules(routing.Rules), nil
 }
 
 func (m Manager) RemoveOrderedRule(index int) (PolicyRule, []PolicyRule, error) {
@@ -146,11 +154,11 @@ func (m Manager) RemoveOrderedRule(index int) (PolicyRule, []PolicyRule, error) 
 		return PolicyRule{}, nil, invalidf("rule index %d out of range 1..%d", index, len(routing.Rules))
 	}
 	removed := routing.Rules[index-1]
-	routing.Rules = slices.Delete(routing.Rules, index-1, index)
+	routing.Rules = append(routing.Rules[:index-1], routing.Rules[index:]...)
 	if err := saveRoutingPolicy(lock.Root(), routing); err != nil {
 		return PolicyRule{}, nil, err
 	}
-	return removed, slices.Clone(routing.Rules), nil
+	return removed, cloneRules(routing.Rules), nil
 }
 
 func (m Manager) MoveOrderedRule(from, to int) ([]PolicyRule, error) {
@@ -168,15 +176,18 @@ func (m Manager) MoveOrderedRule(from, to int) ([]PolicyRule, error) {
 		return nil, invalidf("rule indices (%d -> %d) out of range 1..%d", from, to, n)
 	}
 	if from == to {
-		return slices.Clone(routing.Rules), nil
+		return cloneRules(routing.Rules), nil
 	}
 	item := routing.Rules[from-1]
-	routing.Rules = slices.Delete(routing.Rules, from-1, from)
-	routing.Rules = slices.Insert(routing.Rules, to-1, item)
+	routing.Rules = append(routing.Rules[:from-1], routing.Rules[from:]...)
+	pos := to - 1
+	routing.Rules = append(routing.Rules, PolicyRule{})
+	copy(routing.Rules[pos+1:], routing.Rules[pos:])
+	routing.Rules[pos] = item
 	if err := saveRoutingPolicy(lock.Root(), routing); err != nil {
 		return nil, err
 	}
-	return slices.Clone(routing.Rules), nil
+	return cloneRules(routing.Rules), nil
 }
 
 func validateRuleTargetAgainstConfig(lock *store.ConfigLock, target string) error {

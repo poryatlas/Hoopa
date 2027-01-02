@@ -3,9 +3,8 @@ package policy
 import (
 	"bytes"
 	"encoding/base64"
-	"maps"
 	"net/url"
-	"slices"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -44,9 +43,22 @@ func parseGFWList(data []byte) (rules GFWListRules, skipped int, err error) {
 	if len(proxySeen) == 0 {
 		return GFWListRules{}, skipped, invalidf("GFWList contains no valid positive domains")
 	}
+	proxyDomains := make([]string, 0, len(proxySeen))
+	for domain := range proxySeen {
+		proxyDomains = append(proxyDomains, domain)
+	}
+	sort.Strings(proxyDomains)
+	var directDomains []string
+	if len(directSeen) > 0 {
+		directDomains = make([]string, 0, len(directSeen))
+		for domain := range directSeen {
+			directDomains = append(directDomains, domain)
+		}
+		sort.Strings(directDomains)
+	}
 	return GFWListRules{
-		ProxyDomains:  slices.Sorted(maps.Keys(proxySeen)),
-		DirectDomains: slices.Sorted(maps.Keys(directSeen)),
+		ProxyDomains:  proxyDomains,
+		DirectDomains: directDomains,
 	}, skipped, nil
 }
 

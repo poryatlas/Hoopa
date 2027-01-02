@@ -6,9 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
-	"slices"
+	"sort"
 	"time"
 
 	"github.com/poryatlas/hoopa/internal/health"
@@ -444,7 +443,11 @@ func upsertOutageRouteInventory(ctx context.Context, tx *sql.Tx, route health.Ou
 
 func reconcileOutageRouteObservations(ctx context.Context, tx *sql.Tx, inv health.OutageInventory, capturedAt time.Time, routeCapturedAt map[string]time.Time, refreshTimestamp bool) (health.OutageInventory, bool, error) {
 	// Use the same observations for both the route and subscription verdicts.
-	inv.Routes = slices.Clone(inv.Routes)
+	if inv.Routes != nil {
+		r := make([]health.OutageRoute, len(inv.Routes))
+		copy(r, inv.Routes)
+		inv.Routes = r
+	}
 	changed := false
 	for i, route := range inv.Routes {
 		observedAt := routeCapturedAt[route.Name]
@@ -590,7 +593,12 @@ func syncPoolInventoryTx(ctx context.Context, tx *sql.Tx, pools []health.OutageP
 	if _, err := tx.ExecContext(ctx, `DELETE FROM pool_inventory_snapshot`); err != nil {
 		return false, err
 	}
-	for _, name := range slices.Sorted(maps.Keys(wanted)) {
+	poolNames := make([]string, 0, len(wanted))
+	for name := range wanted {
+		poolNames = append(poolNames, name)
+	}
+	sort.Strings(poolNames)
+	for _, name := range poolNames {
 		p := wanted[name]
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO pool_inventory_snapshot (pool_name, pool_kind, status, reason, updated_at)
@@ -714,7 +722,12 @@ func commitOutageVerdicts(ctx context.Context, tx *sql.Tx, req OutageCommitReque
 // Continuing failures use the same observation path as newly opened outages.
 // The incident sink advances the occurrence without emitting another opening.
 func appendContinuingOutages(transitions []health.OutageTransition, previous, current map[string]health.OutageTrackState, roundID int64, kind health.OutageTransitionKind) []health.OutageTransition {
-	for _, scope := range slices.Sorted(maps.Keys(current)) {
+	scopes := make([]string, 0, len(current))
+	for scope := range current {
+		scopes = append(scopes, scope)
+	}
+	sort.Strings(scopes)
+	for _, scope := range scopes {
 		state := current[scope]
 		if previous[scope].Open && state.Open && state.LastRoundID == roundID && state.Reason == "all_candidates_failed" {
 			transitions = append(transitions, health.OutageTransition{Kind: kind, ScopeName: scope, Reason: state.Reason})
@@ -736,22 +749,46 @@ func hasPartialStreak(verdict health.RoundEvaluationOutput) bool {
 
 func activeOutageInventory(inv health.OutageInventory) health.OutageInventory {
 	inv = outageInventoryWithDigests(inv)
-	inv.Routes = slices.DeleteFunc(inv.Routes, func(r health.OutageRoute) bool {
-		return r.Status == "removed" || r.Reason == "removed"
-	})
-	inv.Subscriptions = slices.DeleteFunc(inv.Subscriptions, func(s health.OutageSubscription) bool {
-		return s.IneligibleReason == "retired" || s.IneligibleReason == "removed"
-	})
-	inv.Pools = slices.DeleteFunc(inv.Pools, func(p health.OutagePool) bool {
-		return p.Status == "removed" || p.Reason == "removed"
-	})
+	routes := inv.Routes[:0]
+	for _, r := range inv.Routes {
+		if r.Status != "removed" && r.Reason != "removed" {
+			routes = append(routes, r)
+		}
+	}
+	inv.Routes = routes
+	subs := inv.Subscriptions[:0]
+	for _, s := range inv.Subscriptions {
+		if s.IneligibleReason != "retired" && s.IneligibleReason != "removed" {
+			subs = append(subs, s)
+		}
+	}
+	inv.Subscriptions = subs
+	pools := inv.Pools[:0]
+	for _, p := range inv.Pools {
+		if p.Status != "removed" && p.Reason != "removed" {
+			pools = append(pools, p)
+		}
+	}
+	inv.Pools = pools
 	return inv
 }
 
 func outageInventoryWithDigests(inv health.OutageInventory) health.OutageInventory {
-	inv.Routes = slices.Clone(inv.Routes)
-	inv.Subscriptions = slices.Clone(inv.Subscriptions)
-	inv.Pools = slices.Clone(inv.Pools)
+	if inv.Routes != nil {
+		r := make([]health.OutageRoute, len(inv.Routes))
+		copy(r, inv.Routes)
+		inv.Routes = r
+	}
+	if inv.Subscriptions != nil {
+		s := make([]health.OutageSubscription, len(inv.Subscriptions))
+		copy(s, inv.Subscriptions)
+		inv.Subscriptions = s
+	}
+	if inv.Pools != nil {
+		p := make([]health.OutagePool, len(inv.Pools))
+		copy(p, inv.Pools)
+		inv.Pools = p
+	}
 	for i, route := range inv.Routes {
 		if route.CurrentCandidateDigest == "" {
 			inv.Routes[i].CurrentCandidateDigest = health.CandidateDigest([]store.ProvenanceRoute{route.ProvenanceRoute}, nil)
@@ -871,8 +908,15 @@ func partialOutageSubscriptions(ctx context.Context, tx *sql.Tx, inv health.Outa
 		probed := lastProbed[sub.RegistrationID]
 		// An ineligible legacy row has no probe verdict to backfill. A
 		// multi-node outage may have had only partial coverage before upgrade.
+		hasIneligible := false
+		for _, node := range sub.AllNodes {
+			if !eligibleNodes[node] {
+				hasIneligible = true
+				break
+			}
+		}
 		partial[sub.RegistrationID] = probed == "indeterminate" || (probed == "" && len(sub.AllNodes) > 1) ||
-			len(sub.AllNodes) == 0 || slices.ContainsFunc(sub.AllNodes, func(node string) bool { return !eligibleNodes[node] })
+			len(sub.AllNodes) == 0 || hasIneligible
 	}
 	return partial, nil
 }
@@ -1151,5 +1195,13 @@ func outageAffectedRoutes(inv health.OutageInventory, regID string) []string {
 			}
 		}
 	}
-	return slices.Sorted(maps.Keys(affected))
+	if len(affected) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(affected))
+	for name := range affected {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }

@@ -1,9 +1,7 @@
 package doctor
 
 import (
-	"cmp"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -416,7 +414,16 @@ func ProjectWirePing(peerAlias, method string, in wire.PingResponse, now time.Ti
 	if winner != "" && len(best) >= 2 {
 		stable = Ptr(winner)
 		med := medianFloat64(best)
-		jit := slices.Max(best) - slices.Min(best)
+		minVal, maxVal := best[0], best[0]
+		for _, v := range best[1:] {
+			if v < minVal {
+				minVal = v
+			}
+			if v > maxVal {
+				maxVal = v
+			}
+		}
+		jit := maxVal - minVal
 		p50 = &med
 		jitter = &jit
 	}
@@ -1052,11 +1059,12 @@ func EvaluateRootCauses(in RootCauseInput) []DiagnosticFinding {
 		}
 	}
 
-	slices.SortStableFunc(findings, func(a, b DiagnosticFinding) int {
-		if c := cmp.Compare(findingPriority(a.Code), findingPriority(b.Code)); c != 0 {
-			return c
+	sort.SliceStable(findings, func(i, j int) bool {
+		a, b := findings[i], findings[j]
+		if pa, pb := findingPriority(a.Code), findingPriority(b.Code); pa != pb {
+			return pa < pb
 		}
-		return cmp.Compare(a.Code, b.Code)
+		return a.Code < b.Code
 	})
 	return findings
 }
@@ -1133,12 +1141,17 @@ func ProjectDegradationWarnings(findings []DiagnosticFinding, limit int) ([]Degr
 	if limit <= 0 {
 		limit = 16
 	}
-	ordered := slices.Clone(findings)
-	slices.SortStableFunc(ordered, func(a, b DiagnosticFinding) int {
-		if c := cmp.Compare(severityRank(b.Severity), severityRank(a.Severity)); c != 0 {
-			return c
+	var ordered []DiagnosticFinding
+	if findings != nil {
+		ordered = make([]DiagnosticFinding, len(findings))
+		copy(ordered, findings)
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		if ra, rb := severityRank(a.Severity), severityRank(b.Severity); ra != rb {
+			return ra > rb
 		}
-		return cmp.Compare(findingPriority(a.Code), findingPriority(b.Code))
+		return findingPriority(a.Code) < findingPriority(b.Code)
 	})
 	truncated := len(ordered) > limit
 	if truncated {
@@ -1147,10 +1160,17 @@ func ProjectDegradationWarnings(findings []DiagnosticFinding, limit int) ([]Degr
 	out := make([]DegradationWarning, 0, len(ordered))
 	for _, f := range ordered {
 		w := DegradationWarning{
-			Code:             f.Code,
-			Severity:         f.Severity,
-			Confidence:       f.Confidence,
-			PossibleCauses:   slices.Clone(f.PossibleCauses),
+			Code:       f.Code,
+			Severity:   f.Severity,
+			Confidence: f.Confidence,
+			PossibleCauses: func() []PossibleCause {
+				if f.PossibleCauses == nil {
+					return nil
+				}
+				pc := make([]PossibleCause, len(f.PossibleCauses))
+				copy(pc, f.PossibleCauses)
+				return pc
+			}(),
 			SuggestedCommand: f.RecommendedAction,
 		}
 		if w.PossibleCauses == nil {
@@ -1677,9 +1697,13 @@ func (t *IncidentTracker) ObservePath(peerAlias string, gen uint64, path string,
 
 	if isStable && prevStable != "" && prevStable != path {
 		ps.switchTimes = append(ps.switchTimes, at)
-		ps.switchTimes = slices.DeleteFunc(ps.switchTimes, func(ts time.Time) bool {
-			return at.Sub(ts) > IncidentFlapWindow
-		})
+		kept := ps.switchTimes[:0]
+		for _, ts := range ps.switchTimes {
+			if at.Sub(ts) <= IncidentFlapWindow {
+				kept = append(kept, ts)
+			}
+		}
+		ps.switchTimes = kept
 	}
 
 	flapKey := incidentKey{"ring_peer", alias, "ring_path_flapping"}
@@ -1731,9 +1755,13 @@ func (t *IncidentTracker) ObservePath(peerAlias string, gen uint64, path string,
 			out = append(out, *ev)
 		}
 		// Flapping recovers once 2 consecutive stable direct samples occur outside flap burst.
-		ps.switchTimes = slices.DeleteFunc(ps.switchTimes, func(ts time.Time) bool {
-			return at.Sub(ts) > IncidentFlapWindow
-		})
+		kept := ps.switchTimes[:0]
+		for _, ts := range ps.switchTimes {
+			if at.Sub(ts) <= IncidentFlapWindow {
+				kept = append(kept, ts)
+			}
+		}
+		ps.switchTimes = kept
 		if len(ps.switchTimes) <= IncidentFlapThreshold {
 			if ev := t.observeRecovery(flapKey, "ring_path_flapping", fmt.Sprintf("path:%s:%d:recover_flap", instanceID, seq), at); ev != nil {
 				out = append(out, *ev)
@@ -2088,9 +2116,33 @@ func (t *IncidentTracker) PeerRTTHighEvidence(gen uint64) []PeerRTTHighEvidence 
 			PeerAlias:             alias,
 			Path:                  ps.rttHighPath,
 			ObservationGeneration: ps.generation,
-			BaselineRTTs:          slices.Clone(ps.rttBaseline[ps.rttHighPath]),
-			RecentMedians:         slices.Clone(ps.rttRecentMedians[ps.rttHighPath]),
-			RecentSampleCounts:    slices.Clone(ps.rttRecentCounts[ps.rttHighPath]),
+			BaselineRTTs: func() []float64 {
+				src := ps.rttBaseline[ps.rttHighPath]
+				if src == nil {
+					return nil
+				}
+				dst := make([]float64, len(src))
+				copy(dst, src)
+				return dst
+			}(),
+			RecentMedians: func() []float64 {
+				src := ps.rttRecentMedians[ps.rttHighPath]
+				if src == nil {
+					return nil
+				}
+				dst := make([]float64, len(src))
+				copy(dst, src)
+				return dst
+			}(),
+			RecentSampleCounts: func() []int {
+				src := ps.rttRecentCounts[ps.rttHighPath]
+				if src == nil {
+					return nil
+				}
+				dst := make([]int, len(src))
+				copy(dst, src)
+				return dst
+			}(),
 			ComparablePeersStable: stableComparable,
 		})
 	}
@@ -2103,7 +2155,8 @@ func (t *IncidentTracker) PeerRTTHighEvidence(gen uint64) []PeerRTTHighEvidence 
 // ============================================================================
 
 func medianFloat64(values []float64) float64 {
-	s := slices.Sorted(slices.Values(values))
+	s := append([]float64(nil), values...)
+	sort.Float64s(s)
 	return (s[(len(s)-1)/2] + s[len(s)/2]) / 2
 }
 
@@ -2145,7 +2198,7 @@ func sortedKeys[V any](m map[uint64]V) []uint64 {
 	for k := range m {
 		keys = append(keys, k)
 	}
-	slices.Sort(keys)
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
 	return keys
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"slices"
 
 	"github.com/poryatlas/hoopa/internal/meter"
 	"github.com/poryatlas/hoopa/internal/store"
@@ -86,8 +85,11 @@ func QueryHealth(ctx context.Context, paths store.Paths, db *sql.DB, live bool) 
 				h.State = "config_error"
 				break
 			}
-			if slices.ContainsFunc(cfg.Rules, func(r RuleConfig) bool { return slices.Contains(r.Channels, ch.Name) }) {
-				h.State = "ready"
+			for _, r := range cfg.Rules {
+				if containsString(r.Channels, ch.Name) {
+					h.State = "ready"
+					break
+				}
 			}
 		}
 	}

@@ -3,11 +3,10 @@ package doctor
 import (
 	"context"
 	"errors"
-	"maps"
 	"net"
 	"net/netip"
 	"net/url"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,16 +50,28 @@ func Collect(ctx context.Context, cfg store.Config, routes []route.Route, resolv
 				declarations[n] = route.Route{}
 			}
 		}
-		names = slices.Sorted(maps.Keys(declarations))
+		if len(declarations) == 0 {
+			names = nil
+		} else {
+			names = make([]string, 0, len(declarations))
+			for n := range declarations {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+		}
 	}
 	var manifest store.RuntimeSnapshot
 	var published map[string]store.SnapshotRoute
 	var record *core.CoreRuntimeState
-	needsSnapshot := slices.ContainsFunc(names, func(n string) bool {
+	needsSnapshot := false
+	for _, n := range names {
 		a, active := runtime.Routes[n]
 		d := declarations[n]
-		return active && (d.Name == "" || string(d.Type) == a.Type)
-	})
+		if active && (d.Name == "" || string(d.Type) == a.Type) {
+			needsSnapshot = true
+			break
+		}
+	}
 	if needsSnapshot && state != nil && runtime.ActiveSnapshotID != "" {
 		if err := ctx.Err(); err != nil {
 			return Inventory{}, err
@@ -98,7 +109,7 @@ func Collect(ctx context.Context, cfg store.Config, routes []route.Route, resolv
 		r := NewRoute(n, kind)
 		r.typeConflict = active && kind != a.Type
 		m, verified := published[n]
-		verified = verified && active && kind == a.Type && m.Type == a.Type && m.ListenHost == a.ListenHost && m.ListenPort == a.ListenPort && m.ProxyURL == a.ProxyURL && slices.Equal(m.NoProxy, a.NoProxy)
+		verified = verified && active && kind == a.Type && m.Type == a.Type && m.ListenHost == a.ListenHost && m.ListenPort == a.ListenPort && m.ProxyURL == a.ProxyURL && equalStrings(m.NoProxy, a.NoProxy)
 		if verified {
 			r.Port = Ptr(m.ListenPort)
 			r.Snapshot = &Snapshot{ID: runtime.ActiveSnapshotID, Generation: runtime.Generation, VerifiedAt: runtime.VerifiedAt, Membership: Result("unknown", "missing_provenance", "Review the active publication."), Subscriptions: []Subscription{}}
@@ -121,7 +132,7 @@ func Collect(ctx context.Context, cfg store.Config, routes []route.Route, resolv
 			r.Port = Ptr(uint16(port))
 			r.Availability = Result("pass", "declared", "")
 			inv.Bindings[n] = Binding{Resolved: resolved}
-		case !verified || resolved.ProxyURL != m.ProxyURL || !slices.Equal(resolved.NoProxyList, m.NoProxy):
+		case !verified || resolved.ProxyURL != m.ProxyURL || !equalStrings(resolved.NoProxyList, m.NoProxy):
 			r.Availability = unavailable("snapshot_corrupt")
 		case m.EmptyRejected:
 			r.Availability = unavailable("empty_rejected")
@@ -166,14 +177,14 @@ func pendingBinding(cfg store.Config, desired route.Route, active store.Snapshot
 	host, _ := store.ParseLoopbackAddr(desired.EffectiveListenHost(cfg))
 	bound, _ := store.ParseLoopbackAddr(active.ListenHost)
 	if host != bound || desired.ListenPort != active.ListenPort || desired.EffectiveEmptyPolicy() != active.EmptyPolicy ||
-		!slices.Equal(route.MergeNoProxy(cfg.Env.DefaultNoProxy, desired.NoProxy), active.NoProxy) {
+		!equalStrings(route.MergeNoProxy(cfg.Env.DefaultNoProxy, desired.NoProxy), active.NoProxy) {
 		return true
 	}
 	// Without reliable source lists we can still prove that an active
 	// candidate was excluded or explicitly reordered, but not a widening.
 	complete := snapshot.Membership.Status == "pass"
 	for _, member := range snapshot.Subscriptions {
-		if !slices.Contains(desired.Subscriptions, member.Name) {
+		if !containsString(desired.Subscriptions, member.Name) {
 			return true
 		}
 		if _, ok := publishedNodes[member.Name]; !ok {
@@ -192,12 +203,12 @@ func pendingBinding(cfg store.Config, desired route.Route, active store.Snapshot
 		// a difference, never membership, registration or freshness.
 		for _, node := range active.Candidates {
 			name, _, _ := strings.Cut(node, "::")
-			if route.ValidateNamespacedNode(node) == nil && !slices.Contains(desired.Subscriptions, name) {
+			if route.ValidateNamespacedNode(node) == nil && !containsString(desired.Subscriptions, name) {
 				return true
 			}
 		}
 	}
-	return !slices.Equal(desired.FilterCandidates(available), active.Candidates)
+	return !equalStrings(desired.FilterCandidates(available), active.Candidates)
 }
 
 func unavailable(reason string) Check {

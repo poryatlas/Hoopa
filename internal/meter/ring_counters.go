@@ -1,7 +1,6 @@
 package meter
 
 import (
-	"maps"
 	"sync"
 )
 
@@ -50,6 +49,13 @@ func (c *RingCounters) Observe(instance string, sequence uint64, sample map[Ring
 			}
 		}
 	}
-	c.instance, c.sequence, c.last = instance, sequence, maps.Clone(sample)
+	var cloned map[RingCounterKey]RingCounts
+	if sample != nil {
+		cloned = make(map[RingCounterKey]RingCounts, len(sample))
+		for k, v := range sample {
+			cloned[k] = v
+		}
+	}
+	c.instance, c.sequence, c.last = instance, sequence, cloned
 	return deltas
 }

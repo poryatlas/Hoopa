@@ -7,10 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"net/url"
 	"regexp"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -114,7 +113,12 @@ func renderAlertText(ev RenderEvent, fields map[string]json.RawMessage, markdown
 		check, doctor = "`"+check+"`", "`"+doctor+"`"
 	}
 	parts := make([]string, 0, len(fields))
-	for _, key := range slices.Sorted(maps.Keys(fields)) {
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
 		raw := fields[key]
 		var value string
 		var items []string
