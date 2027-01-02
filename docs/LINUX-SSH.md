@@ -34,7 +34,7 @@ hoopa deps check --offline
 | --- | --- |
 | `external` | An existing local or corporate proxy. No managed Mihomo core or daemon is needed for shell `env` injection. |
 | `managed` | Official unmodified Mihomo `v1.19.36` (`hoopa deps install mihomo`). Run `hoopa core geodata check` if your rules require GeoData. |
-| `hoopa ring` (optional private Tailnet) | Install the release-matched `hoopa-ring` companion plugin on demand via `hoopa deps install hoopa-ring` (standalone inbound Gate or Peer Relay needs no Mihomo; outbound proxy routes also need Mihomo). |
+| `hoopa ring` (optional private Tailnet) | Install the release-matched `hoopa-ring` companion plugin on demand via `hoopa deps install hoopa-ring`. Standalone inbound Gates, approved inbound services and standalone Peer Relay work without Mihomo. Outbound proxy routes also need Mihomo. |
 
 Check official Mihomo first with `hoopa deps check --scenario managed --strict`, and check `hoopa-ring` separately with `hoopa deps check hoopa-ring --strict` when using Ring. Exit `3` means a required binary failed integrity, architecture, or version inspection, or could not be verified. Only install what you need.
 
@@ -117,7 +117,7 @@ Expect the runtime to return to `28191` and the final dry-run to propose `28192`
 
 ## Connect a private Tailnet with `hoopa ring`
 
-Only proceed on an authorized Tailnet with a fresh `hoopa-ring` identity. First confirm the companion plugin is installed and verified (`hoopa deps check hoopa-ring --strict`).
+Only proceed on an authorized Tailnet. First verify the companion plugin with `hoopa deps check hoopa-ring --strict`. Use a fresh Ring identity for a new workspace. Keep an existing verified binding when adding a service. For inbound-only use, skip the outbound route setup and follow [the service and HTTPS tutorial](#approve-a-ring-service-or-preview-a-temporary-https-gate).
 
 Create a minimal `0600` `$HOOPA_HOME/config/ring.yaml` (`schema_version: v2`, defaulting to `stopped` with all three switches off; see the [full Ring v2 schema](../specs/006-hoopa-ring-cross-platform/contracts/config-schemas-v6.md#ring-yaml-v2)):
 
@@ -213,6 +213,69 @@ Exit Nodes are explicitly **not supported**; public internet egress remains on H
 hoopa ring lockdown   # immediately revokes all 3 switches, tears down flows/Gates/Relay, reaps plugin, persists lock
 hoopa ring status --json
 hoopa ring unlock     # clears lock into durable stopping protection; Ring stays stopped until explicit up
+```
+
+## Approve a Ring service or preview a temporary HTTPS Gate
+
+Use the matching [007 development build](../specs/007-ring-https-services/spec.md) of both programs. These examples use synthetic IDs. Keep an independent management session and any working application routes. Choose **one** of the following lifetimes. Both support TCP and HTTPS.
+
+**Before authorizing HTTPS**, verify the bound Ring node, its exact eligible MagicDNS name, the administrator's HTTPS setting, the actual source Peer StableID and a Tailnet grant to the chosen TCP port. Check `hoopa ring list`, `hoopa ring service list` and `hoopa ring audit` for conflicts. A port in the examples grants no access by itself. Each HTTPS listener forwards to one HTTP loopback target. **Certificate issuance permanently publishes the full hostname in certificate transparency logs.** Access remains private to the Tailnet. Decline by leaving the request unconfirmed. TCP remains the default even on 443 and can pass through an application's own TLS.
+
+### Declare and approve a long-lived service
+
+For a new inbound-only host without a schedule, use this private `config/ring.yaml` (mode `0600`). On a mixed host, merge only the service into the existing inbound block. Preserve all capability switches, schedules and source limits. Replace the example Peer ID and check the actual local application, port and environment. Every configured source layer must match.
+
+```yaml
+schema_version: v2
+mode: inbound-only
+inbound:
+  services:
+    t3:
+      protocol: https
+      port: 443
+      target: "127.0.0.1:3773"
+      allow_peers: [n-example-iphone]
+      resume: when-authorized
+```
+
+1. Inspect `hoopa ring apply --dry-run --offline` locally. Read-only previews never launch the daemon or plugin, dial the target or request certificates. Offline output cannot authorize access. Run `hoopa daemon run` if needed and leave it in the foreground on macOS.
+2. Review `hoopa ring apply --dry-run --json` online, especially the affected services and revocations. Run `hoopa ring apply` to read and commit a fresh plan. To pin a particular review, pass `--desired-digest` and `--expected-revision` from its `data.desired_digest` and `data.committed_revision`. Standalone inbound needs no Mihomo. Follow `global_apply_required` with a reviewed `hoopa apply` for changes involving the core. A configuration commit alone grants no service access.
+3. Only if unbound, follow [first-time login](../README.md#first-time-ring-login). Review `hoopa ring service plan t3 --json`. Check the source filters, target proof, identity, stop protection, authorization deadline, rotation and recovery policy. Direct login and manual grants may be time-limited. Only if you intend the configured continuous policy and understand which protections it releases, run bare `hoopa ring up` without overrides. For a scheduled policy wait for the authorized window.
+4. Read **a fresh** `hoopa ring service plan t3 --json` after any change. If `plan_digest` is absent, resolve the reported reason. Copy `data.plan_digest`, `expires_at`, `expected_auth_generation`, `expected_service_revision` (including zero) and `fqdn` from this one review into the corresponding shell variables below. Approve renewable access and hostname disclosure separately. For a TCP service use `protocol: tcp` and omit `--confirm-fqdn`.
+
+```sh
+hoopa ring service enable t3 --plan-digest "$PLAN_DIGEST" --expires-at "$EXPIRES_AT" \
+  --expected-auth-generation "$EXPECTED_AUTH_GENERATION" \
+  --expected-service-revision "$EXPECTED_SERVICE_REVISION" \
+  --confirm-long-lived --confirm-fqdn "$FQDN"
+```
+
+### Choose a temporary HTTPS Gate instead
+
+Use an authorized, free port and an already committed inbound policy. Review the first command, then copy the Gate plan's own values. Run the second command only if you consent to disclosure. Keep all Gate parameters identical. Preparation counts against the TTL, which defaults to two hours and cannot exceed twelve hours from initial opening. Zero is invalid.
+
+```sh
+hoopa ring open preview --protocol https --port 8443 --target 127.0.0.1:3000 \
+  --ttl 30m --allow-peer n-example-iphone --dry-run --json
+```
+
+```sh
+hoopa ring open preview --protocol https --port 8443 --target 127.0.0.1:3000 \
+  --ttl 30m --allow-peer n-example-iphone --plan-digest "$GATE_PLAN_DIGEST" \
+  --expires-at "$GATE_EXPIRES_AT" --expected-auth-generation "$GATE_AUTH_GENERATION" \
+  --confirm-fqdn "$GATE_FQDN"
+```
+
+### Check progress, stop and recover
+
+- `pending` or `provisioning` means the request was accepted. Check `hoopa ring operation status "$OPERATION_ID"` using `data.operation_id`. Use `hoopa ring operation cancel "$OPERATION_ID"` to cancel unfinished work. Cancellation of a pending service leaves it paused. For a completed operation check the actual result. After a lost reply inspect current status before retrying. Reuse a request ID only for identical inputs.
+- Verify `hoopa ring service status t3` or `hoopa ring list`. Check the listener and certificate separately. A valid certificate can remain usable during `renewal_degraded`. For T3, verify the original server offers a web UI and supports remote pairing. Keep existing pairings. Add a direct route only as needed, then verify the same environment ID, path, session and reconnect on each client. A working hosted page or Connect path alone cannot prove direct Ring access. Never paste a pairing secret into Ring.
+- `hoopa ring close preview` closes one temporary Gate. **`hoopa ring close --all`, `down`, disabling inbound, switching out of inbound mode and `lockdown` persistently pause services.** To stop just one service use `hoopa ring service pause t3`. To retire its approval use `hoopa ring service disable t3`. If a durable stop is unconfirmed, keep access blocked and check the state before restart.
+- The default `resume: manual` requires explicit recovery. `when-authorized` permits renewal only while the host is awake and all grants, identity, target and certificate checks hold. It cannot override a pause or an expired authorization. For a paused service with a valid approval review `hoopa ring service plan t3 --json` again and use the **new** fields below. A disabled service requires a new approval. Neither enable nor resume calls `ring up`.
+
+```sh
+hoopa ring service resume t3 --plan-digest "$NEW_PLAN_DIGEST" --expires-at "$NEW_EXPIRES_AT" \
+  --expected-auth-generation "$NEW_AUTH_GENERATION" --expected-service-revision "$NEW_SERVICE_REVISION"
 ```
 
 ## Upgrading from v0.3 (`tailscale` / `gate` retired)

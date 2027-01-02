@@ -6,6 +6,8 @@
 
 ---
 
+**007 · v1.0 入站扩展（开发中）**　默认关闭。临时 Gate 仍默认 TCP，最长 12 小时。显式登记并批准的服务使用可撤销的有限授权。两种入口均可选择单目标 HTTPS。取证须确认绑定节点的完整域名，该名称会写入公开证书透明度日志。仅限 Tailnet，保留已有配对。 [范围与验收](specs/007-ring-https-services/spec.md)
+
 ## 一、本地快速启用防呆钩子（推荐）
 
 克隆仓库后，执行一次命令即可启用仓库自带的轻量 Git 钩子：
@@ -130,7 +132,7 @@ Hoopa 涉及代理配置、订阅链接、私有 Tailnet 身份与告警通知�
   - 两个 Go 模块均固定使用 **`go 1.27.4`**。所有 Go 命令均需保持 **`GOWORK=off`**，且**严禁创建 `go.work` 或 `go.work.sum`**（`scripts/offline-gate.sh` 会直接拒绝）。
   - **根控制面模块（`github.com/poryatlas/hoopa`）**：内部领域包收敛于 `internal/`（不建顶层 `pkg/`），离线 `-mod=vendor` 构建，且在 `go.mod`、`vendor/modules.txt`、测试代码与产出二进制中必须保持**零 `tailscale.com` 与零 `plugins/hoopa-ring` 引用或替换**。
   - **可选伴生插件模块（`plugins/hoopa-ring/`，`github.com/poryatlas/hoopa/plugins/hoopa-ring`）**：使用 `GOWORK=off`、`-mod=readonly`、`go mod verify` 与独立预热缓存 `RING_GOMODCACHE` 独立构建，以裁剪发布标签（`ts_omit_*`）链接 `tailscale.com@v1.106.8`。
-  - 跨模块共享 IPC 契约与合成金标位于 `contracts/ring/v1/`，需由两个模块共同校验。
+  - 跨模块共享 IPC 契约与合成金标位于 `contracts/ring/v2/`，需由两个模块共同校验。
   - 使用 `gofmt` 保持两个模块格式统一（根模块 `gofmt -l cmd internal` 及 `plugins/hoopa-ring` 内部）。
 
 ### 四层诚实验证模型
@@ -153,7 +155,8 @@ Hoopa 涉及代理配置、订阅链接、私有 Tailnet 身份与告警通知�
 ### 双平台构建与发布校验
 
 - **四目标编译与元数据核验（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`）**：`scripts/offline-gate.sh` 使用 `CGO_ENABLED=0` 为全部四个 v1.0 目标交叉构建 `hoopa`（根模块 `-mod=vendor`，通过 `go version -m` 校验零 `tailscale.com` 元数据）与 `hoopa-ring`（插件模块 `-mod=readonly` + 发布裁剪标签，校验包含 `tailscale.com v1.106.8`）。
-- **四目标发布归档（`scripts/package-release.sh`）**：准备 Go `1.27.4`、Python 3、Git、GNU/BSD tar、gzip、coreutils/`shasum` 与 `file`，运行 `RING_GOMODCACHE="$RING_GOMODCACHE" scripts/package-release.sh dist [vX.Y.Z]` 从 `HEAD` 已提交源码打包 `linux/amd64`、`linux/arm64`、`darwin/arm64` 与 `darwin/amd64`。脚本会**先**以 14 个 `ts_omit_*` 发布裁剪标签构建并打包全部四个 `hoopa-ring` 伴生插件（排除测试辅助 `hoopa-ring-lab-control`），再通过 `-ldflags` 将已校验的归档与可执行文件 SHA-256 摘要注入主程序 `hoopa`、核验 `hoopa` 零 `tailscale.com` 依赖，并输出全部 8 个 `.tar.gz` 压缩包与 `SHA256SUMS` 至 `dist/`。[Release binaries 工作流](.github/workflows/linux-binaries.yml) 调用 `scripts/package-release.sh` 在 `main` 推送时产出预览包、在四平台原生 Runner 上完成安装冒烟校验，并在匹配的 `vX.Y.Z` 标签上生成发布草稿。
+- **四目标发布归档（`scripts/package-release.sh`）**：准备 Go `1.27.4`、Python 3、Git、GNU/BSD tar、gzip、coreutils/`shasum` 与 `file`，运行 `RING_GOMODCACHE="$RING_GOMODCACHE" scripts/package-release.sh dist [vX.Y.Z]` 从 `HEAD` 已提交源码打包 `linux/amd64`、`linux/arm64`、`darwin/arm64` 与 `darwin/amd64`。脚本会**先**以 13 个 `ts_omit_*` 发布裁剪标签构建并打包全部四个 `hoopa-ring` 伴生插件（排除测试辅助 `hoopa-ring-lab-control`），再通过 `-ldflags` 将已校验的归档与可执行文件 SHA-256 摘要注入主程序 `hoopa`、核验 `hoopa` 零 `tailscale.com` 依赖，并输出全部 8 个 `.tar.gz` 压缩包与 `SHA256SUMS` 至 `dist/`。[Release binaries 工作流](.github/workflows/linux-binaries.yml) 调用 `scripts/package-release.sh` 在 `main` 推送时产出预览包、在四平台原生 Runner 上完成安装冒烟校验，并在匹配的 `vX.Y.Z` 标签上生成发布草稿。
+  本地预览使用 `scripts/package-release.sh --working-tree dist`，不附发布标签。主程序与插件共用根据暂存构建输入计算的临时 Git 树标识，主程序归档在 `BUILD-INFO` 中记为 `source_tree`。正式构建仍使用已提交的修订。
 - **v0.3 迁移过渡包**：`scripts/package-transition.sh` 用于构建带有 `hoopa gate close --all --seal-migration` 的受控过渡版本，供 v0.3 → v1.0 迁移演练与封存使用；由于 v1.0 已移除 `internal/tailscale/` 并退役 `hoopa gate`，复现该过渡封存二进制时必须在**退役前提交**（`internal/tailscale/` 移除之前）上运行 `scripts/package-transition.sh`。
 - **诚实发布声明**：为任意 OS/架构晋级正式发布标签前，必须在该目标真机上完成 Tier 1–3 验证（未实测目标显式标注为预览/未验证），并将 Tier 4 实网结果单独报告。
 

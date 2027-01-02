@@ -1,3 +1,6 @@
+<!-- Sync impact 2.0.0 → 2.1.0. Principles I and III and the default-off security gate
+expand for finite inbound services. No sections added or removed. No placeholders.
+Review with PRD, ROADMAP, AGENTS and migration guidance for 007 before ratification. -->
 # Hoopa Constitution
 
 ## Core Principles
@@ -14,7 +17,7 @@ For optional private Tailnet connectivity, Hoopa MAY orchestrate an optional, in
 installed, release-matched companion plugin binary (`hoopa-ring`, maintained in a separate Go
 module under `plugins/hoopa-ring`) that links official, unmodified `tailscale.com/tsnet` and
 `tailscale.com/feature/relayserver`. `hoopa-ring` MUST be restricted strictly to single-identity
-Tailnet Peer TCP egress, TTL-bounded loopback TCP inbound Gates, opt-in private Peer Relay, and
+Tailnet Peer TCP egress, finite TCP or HTTPS loopback ingress, opt-in private Peer Relay, and
 diagnostic telemetry. Forking, patching, or embedding custom proxy or VPN forwarding cores, as well
 as providing default-route Exit Nodes, subnet routers, or general public internet egress via Ring,
 is strictly prohibited.
@@ -110,7 +113,7 @@ each managed variable to its exact pre-activation state — accurately distingui
 unset variables, empty-string (`""`) values, and original non-empty values.
 
 Hoopa MUST remain a general-purpose single source of truth for proxy routes, client proxy
-injection, and optional `hoopa-ring` private Tailnet Peer egress, bounded TCP Gates, and opt-in
+injection, and optional `hoopa-ring` private Tailnet Peer egress, bounded TCP or HTTPS ingress, and opt-in
 Peer Relay. Hoopa MUST NOT hardcode personal or vendor-specific tool integrations, implement AI
 provider APIs, or own third-party application runtimes, plugins, skills, or credentials. External
 launchers and environment managers integrate via generic profiles, user-configured `env.profiles`,
@@ -174,6 +177,16 @@ notifications, and emit a single recovery notification upon restoration.
   - `inbound` Gates MUST require bounded TTLs, `WhoIs`-verified source allowlists, and loopback
     target validation that strictly excludes Hoopa Control API, Mihomo proxy/controller ports, and
     plugin endpoints.
+  - Temporary Gates MUST retain their original hard lifetime (at most 12 hours). A declared
+    long-lived service MUST have separate, explicit approval. Only the daemon may roll finite
+    grants under a committed policy. Every grant MUST remain revocable, bound to the verified
+    target and identity, and limited by all enclosing deadlines. Stops, manual limits and
+    pauses MUST survive crashes. Uncertain identity, time or permission MUST block admission.
+  - HTTPS MUST terminate exclusively in the companion for one fixed HTTP loopback target.
+    Public issuance MUST require explicit confirmation of the bound node's exact eligible
+    name and a live permit. Cache recovery and renewal MUST protect key ownership. No private
+    CA, Serve, path rewriting, Funnel, plaintext fallback or application credential management
+    is allowed. Revocation MUST also close upgraded streams and pending work.
   - `relay` MUST require an explicit UDP port, 3-way revocation confirmation (zero sessions,
     `RelayServerPort == nil` preference readback, and OS-level UDP release), and proven pre-sleep
     3-way revocation prior to system suspend (otherwise refusing activation with
@@ -199,7 +212,7 @@ notifications, and emit a single recovery notification upon restoration.
   (`github.com/poryatlas/hoopa/plugins/hoopa-ring`, verified pre-warmed `GOMODCACHE` with
   `go mod verify` and `-mod=readonly`) — zero-CGO pure-Go SQLite (`modernc.org/sqlite`), official
   unmodified Mihomo external binaries, sanitized offline fixtures under `testdata/` and
-  `contracts/ring/v1/`, and optional thin API frontends under `clients/`.
+  `contracts/ring/v1/` and `contracts/ring/v2/`, and optional thin API frontends under `clients/`.
 - **Platform Scope & Contract Stability**: Linux (`amd64`, `arm64`) and macOS (`darwin/arm64`,
   `darwin/amd64`) are the target deployment platforms through `v1.0`; native platform support MUST
   NOT be claimed for any OS/architecture until verified on that platform. Native Windows support
@@ -223,7 +236,7 @@ notifications, and emit a single recovery notification upon restoration.
 - **Offline-First & Four-Tier Evidence Verification**:
   - Once Go dependencies are prepared, `gofmt`, `go vet ./...`, and `go test -race ./...` MUST
     pass completely offline and deterministically across both modules (`GOWORK=off`) using
-    sanitized fixtures under `testdata/` and `contracts/ring/v1/`.
+    sanitized fixtures under `testdata/` and `contracts/ring/v1/` and `contracts/ring/v2/`.
   - Pull requests and verification summaries MUST separate four evidence tiers: (1) offline
     unit/fixture checks, (2) isolated local Mihomo and `hoopa-ring` process integration tests,
     (3) native per-OS/arch platform verification (Linux `amd64`/`arm64`, macOS `arm64`/`amd64`),
@@ -277,4 +290,4 @@ Constitution versioning follows Semantic Versioning:
 
 For day-to-day repository and contributor operations, follow `AGENTS.md` and `CONTRIBUTING.md`.
 
-**Version**: 2.0.0 | **Ratified**: 2026-11-30 | **Last Amended**: 2026-12-31
+**Version**: 2.1.0 | **Ratified**: 2026-11-30 | **Last Amended**: 2027-01-01

@@ -6,6 +6,8 @@ English · [简体中文](ROADMAP.zh-CN.md) · [Back to README](../README.md) ·
 
 > **Roadmap Policy**: This roadmap tracks **formal product releases and future capability evolution only**. Ad-hoc exploration scripts or local verification prototypes are kept strictly as temporary scratch artifacts and are not part of product milestones, releases, or main repository history.
 
+**007 · v1.0 ingress extension (in development)** — Inbound stays off by default. Temporary Gates default to TCP and expire within 12 hours. Explicitly approved services use finite, revocable grants. Both support single-target HTTPS. Issuance requires confirmation of the bound node’s full name, which becomes public in certificate transparency logs. Access stays private to the Tailnet. Existing pairings remain intact. [Scope and acceptance](../specs/007-ring-https-services/spec.md) · [Ring services and T3 routes](RING-SERVICES.md)
+
 ## Release Overview
 
 | Version | Milestone Theme | Primary Platform Scope |
@@ -169,8 +171,11 @@ Deliver dual-platform Linux (`amd64`, `arm64`) and macOS (`arm64`, `amd64`) nati
   - Keep core `hoopa` lean with zero Tailnet dependencies (`0` `tailscale.com` packages in root closure); install release-matched `hoopa-ring` on demand via `hoopa deps install hoopa-ring` over private bidirectional-HMAC UDS IPC.
   - Unified `hoopa ring` CLI, `config/ring.yaml` v2, and authenticated loopback `/v2/ring/*` Control API supporting automatic `rule-routed` (`ring: auto` + `ring_domains`), selector-switched (`hoopa select <route> ring`), and dedicated `pinned` (`target: ring`) routes with zero Mihomo reloads on Ring toggles and strict Fail-Closed netstack-only Peer TCP dialing.
 - **Three-Switch Security Controls, Bounded Gates & Opt-In Private Peer Relay**:
-  - Independent default-off `outbound`, `inbound`, and `relay` switches with persistent `lockdown`/`unlock`, five-level lifecycle precedence, recurring timezone/DST schedule windows, idle auto-stop suppression, and dual-clock sleep/wake safety.
+  - Independent default-off `outbound`, `inbound`, and `relay` switches with persistent `lockdown`/`unlock`, five-level lifecycle precedence, recurring timezone/DST schedule windows, idle auto-stop suppression, and sleep/wake checks against wall, monotonic and suspend-aware clocks.
   - Time-bounded loopback TCP inbound Gates (`hoopa ring open|list|extend|close|audit`) with 3-layer `WhoIs` allowlists, CAS revision guards, and reserved proxy/control port exclusions, plus opt-in private Peer Relay with 3-way revocation proofs and mandatory pre-sleep barrier.
+- **007 · Native HTTPS and long-lived services**
+  - Keep schema v2 and the local `/v2/ring/*` API. Ship matched daemon and plugin builds with private IPC v2, bounded heartbeat state and explicit `bounded_heartbeat`, `https_gate` and `services` capabilities. Reject incompatible pairs before activation.
+  - Support independent inbound commits, separate approval of renewable services and public hostname disclosure, persistent stops, target revalidation, certificate recovery and revocation of live TCP, HTTP and WSS streams.
 - **Continuous Diagnostics, SQLite v1→v2 Telemetry & Safe v0.3 Migration**:
   - Six-state path classification, 15 deterministic root-cause rules, layered L0–L6 + Relay `hoopa ring doctor`, bounded multi-frame `/v2/ring/watch`, redacted alerts, and isolated `ring` / `ring_peer` telemetry with zero double-counting.
   - Mandatory legacy Serve cleanup interlock (`hoopa ring migrate --dry-run` / `--apply` with verified transition receipt and zero `--force` bypass), followed by clean retirement of legacy `hoopa tailscale` / `hoopa gate` / external `tailscaled` orchestration.
@@ -181,6 +186,7 @@ Deliver dual-platform Linux (`amd64`, `arm64`) and macOS (`arm64`, `amd64`) nati
 ### Exit Criteria
 - Offline dual-module Go `1.27.4` gate (`scripts/offline-gate.sh`), SC-001 footprint checks (`scripts/bench-footprint.sh`), isolated multi-process Tier 2 tests, and native Tier 3 verification pass across claimed Linux (`amd64`/`arm64`) and macOS (`arm64`/`amd64`) targets (unverified targets remain labeled preview/unverified).
 - Opted-in Tier 4 live Tailnet validation (including 3-node Peer Relay) is reported separately from offline/isolated tiers.
+- [007 acceptance evidence](../specs/007-ring-https-services/evidence.md) must identify simulated time, isolated processes and native runs separately. Exercise 96 hours of continuous operation with over 65,536 successful heartbeats in one process, TCP and WSS across grant boundaries, revocation within two seconds, wake checks and round-trip upgrades. Public issuance and live client trials require separate authorization.
 
 ---
 

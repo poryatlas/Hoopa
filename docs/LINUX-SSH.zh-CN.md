@@ -34,7 +34,7 @@ hoopa deps check --offline
 | --- | --- |
 | `external` | 已有本地或内网代理。仅为终端注入环境变量无需托管 Mihomo 或守护进程。 |
 | `managed` | 官方未修改 Mihomo `v1.19.36`（`hoopa deps install mihomo`）。规则依赖 GeoData 时运行 `hoopa core geodata check`。 |
-| `hoopa ring`（可选私有 Tailnet） | 通过 `hoopa deps install hoopa-ring` 按需安装同版本伴生插件（纯入站 Gate 或 Peer Relay 无需 Mihomo；需要代理出站路由时同时安装 Mihomo）。 |
+| `hoopa ring`（可选私有 Tailnet） | 通过 `hoopa deps install hoopa-ring` 按需安装同版本伴生插件。纯入站 Gate、获批的纯入站服务及独立 Peer Relay 无需 Mihomo。使用代理出站路由时还需要 Mihomo。 |
 
 先用 `hoopa deps check --scenario managed --strict` 检查官方 Mihomo；若使用 Ring，另行用 `hoopa deps check hoopa-ring --strict` 检查伴生插件。退出码 `3` 表示必需程序未通过完整性、架构或版本校验，或无法验证。按需安装即可。
 
@@ -117,7 +117,7 @@ hoopa apply --dry-run
 
 ## 使用 `hoopa ring` 接入私有 Tailnet
 
-仅在获准使用的 Tailnet 上继续，并使用干净的新 `hoopa-ring` 身份。先确认伴生插件已安装并通过校验（`hoopa deps check hoopa-ring --strict`）。
+仅在获准使用的 Tailnet 上继续。先用 `hoopa deps check hoopa-ring --strict` 验证伴生插件。新工作区请使用新的 Ring 身份。向已有工作区添加服务时保留已核实的绑定。纯入站用户可跳过出站路由设置，直接参阅[长期服务与临时 HTTPS 教程](#批准-ring-长期服务或预览临时-https-gate)。
 
 创建权限为 `0600` 的最小 `$HOOPA_HOME/config/ring.yaml`（`schema_version: v2`，默认三开关全关处于 `stopped`；完整字段见 [Ring v2 配置契约](../specs/006-hoopa-ring-cross-platform/contracts/config-schemas-v6.md#ring-yaml-v2)）：
 
@@ -213,6 +213,69 @@ Hoopa 明确**不支持 Exit Node**；公网出口由代理订阅承担。
 hoopa ring lockdown   # 立即撤回全部三项能力、断开流/Gate/Relay、回收插件并持久化锁定
 hoopa ring status --json
 hoopa ring unlock     # 解除锁定并进入持久化停机保护；Ring 保持 stopped，直到显式 up
+```
+
+## 批准 Ring 长期服务或预览临时 HTTPS Gate
+
+请配套使用同版的 [007 开发构建](../specs/007-ring-https-services/spec.md)。示例 ID 均为合成值。保留独立管理通道和现有可用的应用路由。按所需时长选择以下一种方式，两种方式均支持 TCP 和 HTTPS。
+
+**批准 HTTPS 前**，请核实已绑定的 Ring 节点、可签发的完整 MagicDNS 域名、管理员的 HTTPS 设置、实际来源 Peer StableID，以及该来源到所选 TCP 端口的 Tailnet 授权。用 `hoopa ring list`、`hoopa ring service list` 和 `hoopa ring audit` 检查冲突。示例端口不代表已有授权。每个 HTTPS 监听只转发到一个 HTTP 回环目标。**证书签发会将完整主机名永久公开在证书透明度日志中。** 访问仍限于 Tailnet。不愿公开时请勿确认。即使使用 443 端口也默认走 TCP，可透传应用自身的 TLS。
+
+### 声明和批准长期服务
+
+下例适用于无日程的纯入站新主机，请将 `config/ring.yaml` 权限设为 `0600`。混合主机只将服务合入原有的 inbound 配置块，保留能力开关、日程和来源限制。请替换示例 Peer ID，核对实际本机应用、端口和环境。各层已配置的来源条件都必须满足。
+
+```yaml
+schema_version: v2
+mode: inbound-only
+inbound:
+  services:
+    t3:
+      protocol: https
+      port: 443
+      target: "127.0.0.1:3773"
+      allow_peers: [n-example-iphone]
+      resume: when-authorized
+```
+
+1. 先用 `hoopa ring apply --dry-run --offline` 在本地检查。只读预览不会拉起守护进程或插件、拨号到目标或申请证书。离线结果不能用于批准开放。按需运行 `hoopa daemon run`，macOS 上保持前台运行。
+2. 在线审阅 `hoopa ring apply --dry-run --json`，尤其注意受影响的服务和撤销项。执行 `hoopa ring apply` 会读取最新计划并提交。若要锁定已审阅的计划，请将其中的 `data.desired_digest`、`data.committed_revision` 分别传入 `--desired-digest`、`--expected-revision`。纯入站无需 Mihomo。影响核心的变更若提示 `global_apply_required`，请审阅后执行全局 `hoopa apply`。提交声明本身不会批准开放服务。
+3. 仅在未绑定时按[首次登录](../README.zh-CN.md#ring-首次登录)操作。审阅 `hoopa ring service plan t3 --json`，检查来源、目标证明、身份、停止保护、授权截止、轮换和恢复策略。直接登录或手动授权可能有时限。只有确实需要配置中的连续策略，并已了解会解除哪些保护时，才执行不带覆盖参数的 `hoopa ring up`。定时策略应等待授权窗口。
+4. 变更后**重新**执行 `hoopa ring service plan t3 --json`。若缺少 `plan_digest`，先处理报告的原因。将同一份计划 `data` 中的 `plan_digest`、`expires_at`、`expected_auth_generation`、`expected_service_revision`（包括零值）和 `fqdn` 分别填入下列对应的 shell 变量。长期授权与域名公开需要分别同意。TCP 服务使用 `protocol: tcp`，省略 `--confirm-fqdn`。
+
+```sh
+hoopa ring service enable t3 --plan-digest "$PLAN_DIGEST" --expires-at "$EXPIRES_AT" \
+  --expected-auth-generation "$EXPECTED_AUTH_GENERATION" \
+  --expected-service-revision "$EXPECTED_SERVICE_REVISION" \
+  --confirm-long-lived --confirm-fqdn "$FQDN"
+```
+
+### 按需选择临时 HTTPS Gate
+
+请使用已获授权的空闲端口和已经提交的入站策略。先审阅第一条命令的结果，复制该临时计划自己的字段。仅在同意公开域名时执行第二条命令，保持所有 Gate 参数一致。准备时间计入 TTL，默认两小时，自首次开启起最长十二小时，零值无效。
+
+```sh
+hoopa ring open preview --protocol https --port 8443 --target 127.0.0.1:3000 \
+  --ttl 30m --allow-peer n-example-iphone --dry-run --json
+```
+
+```sh
+hoopa ring open preview --protocol https --port 8443 --target 127.0.0.1:3000 \
+  --ttl 30m --allow-peer n-example-iphone --plan-digest "$GATE_PLAN_DIGEST" \
+  --expires-at "$GATE_EXPIRES_AT" --expected-auth-generation "$GATE_AUTH_GENERATION" \
+  --confirm-fqdn "$GATE_FQDN"
+```
+
+### 查看进度、停止和恢复
+
+- `pending` 或 `provisioning` 表示请求已受理。用返回的 `data.operation_id` 执行 `hoopa ring operation status "$OPERATION_ID"`。可用 `hoopa ring operation cancel "$OPERATION_ID"` 取消未完成操作。取消准备中的长期服务后会保留暂停。已完成操作请查看实际结果。若响应丢失，先核对现状再重试。只有输入完全相同时才能复用请求 ID。
+- 用 `hoopa ring service status t3` 或 `hoopa ring list` 分别核实监听和证书。处于 `renewal_degraded` 时，有效的旧证可能仍能使用。对 T3 请确认原服务提供 Web UI 并支持远程配对。保留原配对，按需新增直连路由，再逐个客户端核对环境 ID、实际路径、会话和重连。仅托管网页或 Connect 可用无法证明流量经过 Ring。切勿把配对凭据交给 Ring。
+- `hoopa ring close preview` 只关闭一个临时 Gate。**`hoopa ring close --all`、`down`、禁用入站、切到无入站模式和 `lockdown` 都会持久暂停服务。** 单独暂停请执行 `hoopa ring service pause t3`。退役批准请执行 `hoopa ring service disable t3`。若持久停止未确认，请保持阻断并在重启前核实状态。
+- 默认的 `resume: manual` 需要手动恢复。`when-authorized` 仅在主机唤醒且授权、身份、目标和证书检查均通过时允许续期，无法越过暂停或授权截止。服务暂停且原批准仍有效时，请重新审阅 `hoopa ring service plan t3 --json`，将**新计划**字段填入下列命令。禁用后须重新批准。启用和恢复都不会调用 `ring up`。
+
+```sh
+hoopa ring service resume t3 --plan-digest "$NEW_PLAN_DIGEST" --expires-at "$NEW_EXPIRES_AT" \
+  --expected-auth-generation "$NEW_AUTH_GENERATION" --expected-service-revision "$NEW_SERVICE_REVISION"
 ```
 
 ## 从 v0.3 升级（`tailscale` / `gate` 已退役）

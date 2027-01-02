@@ -4,6 +4,8 @@
 
 ---
 
+**007 · v1.0 入站扩展（开发中）**　默认关闭。临时 Gate 仍默认 TCP，最长 12 小时。显式登记并批准的服务使用可撤销的有限授权。两种入口均可选择单目标 HTTPS。取证须确认绑定节点的完整域名，该名称会写入公开证书透明度日志。仅限 Tailnet，保留已有配对。 [范围与验收](../specs/007-ring-https-services/spec.md) · [Ring 服务与 T3 路由](RING-SERVICES.zh-CN.md)
+
 ## 一、产品定位与形态
 
 **Hoopa** 是一款干净、通用的开源**开发者多出口代理控制面**，原生覆盖 **Linux SSH 服务器（`amd64`、`arm64`）**与 **macOS 工作站（`darwin/arm64`、`darwin/amd64`）**。它以轻量 Go 可执行文件交付，全程零宿主机 TUN、零 VPN 驱动、零管理员权限要求，用来替代零散脆弱的单端口代理脚本，同时补足桌面 GUI 代理客户端（如 Clash Verge Rev）在无头 SSH 与并发多出口场景下的能力空白。
@@ -32,12 +34,12 @@
 2. **真正的多出口并发**：多个终端、脚本或编排会话可以同时走不同出口；切换节点、刷新订阅或切换 `hoopa-ring` 能力开关均不中断无关路由上正在进行的长连接。
 3. **默认 Fail-Closed 且可验证**：锁定出口与受保护 Ring 匹配在目标消失或撤权时必须明确拒绝，绝不静默回退到 `DIRECT`、宿主机 DNS 或其他地区；排障时清晰区分实证观测与未知状态。
 4. **断订不盲、全灭先知**：即使订阅链接失效导致远端用量不可见，也能通过精准的本地累计增量推算余量，并在订阅临期、更新失败或节点全灭时主动告警，同时保持 Ring 计量与代理订阅用量严格隔离。
-5. **带严格安全管控的按需私有 Tailnet（`hoopa-ring`）**：让 Linux 与 macOS 开发者以单一受管身份按需获得动态 Peer 出站（`Reach`）、限时本地回环 TCP 入站 Gate（`Expose`）以及可选私有 Peer Relay（`Relay`），具备默认全关三开关、持久化 `lockdown`、定时窗、休眠/唤醒保护与分层连通性诊断，无需宿主机 TUN/VPN、root 权限或外部 `tailscaled` 编排。
+5. **带严格安全管控的按需私有 Tailnet（`hoopa-ring`）**：让 Linux 与 macOS 开发者以单一受管身份按需获得动态 Peer 出站（`Reach`）、临时 Gate 或已批准服务提供的回环入站访问（`Expose`）以及可选私有 Peer Relay（`Relay`），具备默认全关三开关、持久化 `lockdown`、定时窗、休眠/唤醒保护与分层连通性诊断，无需宿主机 TUN/VPN、root 权限或外部 `tailscaled` 编排。
 6. **平滑共存、原生双平台对等与安全迁移**：交付 Linux（`amd64`、`arm64`）与 macOS（`arm64`、`amd64`）原生对等能力，与既有代理及系统 Tailscale 桌面端/宿主机服务和平共存，并在退役 v0.3 外部 `tailscaled` 编排时强制执行安全可逆的迁移互锁。
 
 ### 明确不做（Non-Goals）
 - **不魔改或自研转发内核，且主程序 `hoopa` 零 `tailscale.com` 依赖**：代理转发留在官方原生 Mihomo 与外部代理，可选 Tailnet 能力严格隔离于独立安装的 `hoopa-ring` 伴生插件。
-- **不提供 Tailnet Exit Node、子网路由、公网 Funnel 或 HTTP/HTTPS 路径 Serve**：Ring 既不充当也不消费 Exit Node（公网出口由 Hoopa 代理订阅负责），拒绝 `accept_routes`，绝不启用公网 Funnel，也不提供 HTTP/HTTPS 路径改写式 Serve 或自动 TLS 证书签发。
+- **不提供 Tailnet Exit Node、子网路由、公网 Funnel 或 HTTP/HTTPS 路径 Serve**：Ring 既不充当也不消费 Exit Node（公网出口由 Hoopa 代理订阅负责），拒绝 `accept_routes`，绝不启用公网 Funnel，也不提供 HTTP/HTTPS 路径改写式 Serve 或未经确认的 TLS 证书签发。
 - **不创建宿主机 TUN/VPN 网卡，也不自动编排外部系统 `tailscaled`**：Hoopa 全程运行在普通用户态、无需管理员权限，并通过强制迁移互锁退役 v0.3 的外部 `tailscaled` 与宿主机 `tailscale serve` 管理。
 - **普通代理流量绝不自动唤醒 `stopped` 状态的 Ring**：Ring 关闭或锁定时，命中受保护 Ring 规则的请求直接 Fail-Closed 拒绝，绝不静默冷启动 `hoopa-ring`。
 - **不做重型桌面 GUI**：不采用 Electron / Tauri 桌面外壳。
@@ -67,6 +69,7 @@
 - **三个独立默认关闭的能力开关**（`outbound`、`inbound`、`relay`，配合快捷模式 `stopped`、`outbound-only`、`inbound-only`、`relay-only`、`bidirectional`）。三项全关后 `hoopa-ring` 彻底退出（零进程、零内存占用、零监听端口）。
 - **`Reach`（纯 Peer TCP 出站）**：经由守护进程稳定的本地 TLS 固定桥接（`hoopa-ring-default`）走纯 netstack Peer TCP 拨号，支持 `ring: auto` + `ring_domains`、实时选择器切换（`hoopa select <route> ring`）及专属 `pinned` `target: ring` 路由；Ring 能力切换或插件重启期间**零重载、零重启 Mihomo**。
 - **`Expose`（限时本地回环 TCP Gate）**：将字面回环 TCP 目标（`127.0.0.1:<port>` / `[::1]:<port>`）限时暴露给获授权的 Tailnet Peer，强制有界 TTL（默认 `2h`、上限 `12h`）、三层 `WhoIs` 来源白名单交集（全局、预设、命令行严格求交）、修订号 CAS 保护（`--lease-id` / `--revision`）以及保留端口禁区（严禁暴露 Hoopa Control API、受管代理/控制器/DNS 及插件/Relay 端口）。
+- **`Expose`（007 扩展）**　协议与期限独立选择。TCP 透传字节。HTTPS 只为绑定节点的单一域名终止 TLS，校验 SNI 和 HTTP 主机信息，将 HTTP/1.1 及 WebSocket 升级转发到单个回环后端。生产仅接受绑定 Ring 身份的公开可信证书。须明确同意将完整域名写入公开证书透明度日志。禁止自动配置 Serve、私有根证书或 Funnel。
 - **`Relay`（可选私有 Peer Relay）**：独立于 `outbound` 与 `inbound` 的用户自建 UDP Peer Relay（`relay.enabled: true`，需显式 UDP 端口 `1024-65535` 与 `tailscale.com/cap/relay` Grant），受三证撤权与强制操作系统预睡眠阻断护栏约束（无法证明预睡眠保护时以 `relay_suspend_guard_unavailable` 拒绝启用）。
 
 ---
@@ -80,7 +83,7 @@
   2. 本地分流策略（白名单直连、拒绝规则、黑名单代理、支持保守域级 `@@` 直连例外的可选 GFWList、由控制面受控拉取清洗的内联文本/YAML 或本地固化 `.mrs` `type: file` 开源规则集、`ring: auto` 保护前缀以及有序多目标 `rules:`），跨订阅刷新持久保留并支持 `policy test` 纯离线模拟；
   3. 命名出口池（无端口叶子池与有界无环组合池）与逻辑路由定义（支持 `custom`/`hybrid`/`subscription`/`rules` 模式与可选 `ring: auto`/`ring_domains` 的规则分流端口、支持独立内联主备 `tiers:` 或专属 `target: ring` 的锁定出口 Fail-Closed listeners，以及支持手动覆盖与 `auto` 切回的路由/池级 `select`/`url-test`/`fallback` 策略）；
   4. 本机运行参数（监听地址、控制 API、DNS、支持可选定时刷新的 GeoData 路径）+ 可选校验级覆盖出口。
-- **安全发布、桥接隔离与运行态回滚**：所有配置变更先经 `mihomo -t` 及语义检查（空组/缺必需目标拦截），由守护进程独占原子发布；激活失败自动回滚到上一份运行验证通过的快照。落盘快照中的 `hoopa-ring-default` 始终保持为 `type: reject`（绝不写入桥接凭证），仅在守护进程活态发布时替换为经验证的本地 TLS 固定桥接。任何回滚或冷恢复均严禁加载旧版 v0.3 `DIRECT` 共存快照或已退役的原生 `type: tailscale` 出站，且绝不扩大 Ring 权限、复活过期 Gate 或清除持久化 `lockdown`。
+- **安全发布、桥接隔离与运行态回滚**：Mihomo 配置变更先经 `mihomo -t` 及语义检查（空组/缺必需目标拦截），由守护进程独占原子发布；激活失败自动回滚到上一份运行验证通过的快照。落盘快照中的 `hoopa-ring-default` 始终保持为 `type: reject`（绝不写入桥接凭证），仅在守护进程活态发布时替换为经验证的本地 TLS 固定桥接。任何回滚或冷恢复均严禁加载旧版 v0.3 `DIRECT` 共存快照或已退役的原生 `type: tailscale` 出站，且绝不扩大 Ring 权限、复活过期 Gate 或清除持久化 `lockdown`。
 - **内核日常管控**：官方 Mihomo 启停、重启、热重载/受控重启、日志查看、GeoData 检查与下载、节点组切换（含 `best` 最快节点一键切换、`select <route> auto` 与 `select <route> ring`）、可取消测速以及活跃连接查看与断开。
 - **节点操作的默认路由** — `nodes`、`pick`、`select`、`delay` 和 `best` 省略组名时使用 `default_route`。显式路由和出口池保留原有含义。`delay` 的单个位置参数始终表示组名，探测默认路由上的单个节点用 `--node`。默认路由不可用时绝不改选其他路由。
 - **本地配置与补全** — `config init` 创建私有默认配置，保留已有数据。`config show` 只提供脱敏的只读摘要。Bash、Zsh 和 Fish 补全可离线提示本地声明的名称，必须保护端点、凭据与环境变量值。
@@ -146,8 +149,10 @@ Hoopa 严格将**「套餐用量」「订阅更新状态」「代理节点实际
   - `outbound`、`inbound`、`relay` 均默认关闭（`stopped`、插件退出）；支持独立切换（`hoopa ring outbound|inbound|relay enable|disable`、`hoopa ring mode`、`hoopa ring up|down`）并贯彻先撤权语义（立即阻断新入站/出站并在 `<= 2s` 内关闭受影响活跃流）。
   - `outbound.allowed_peers` 严格区分三态：省略/`null`（当前可见 Peer）、显式空数组 `[]`（全拒）、非空稳定 Peer ID 列表；别名（`outbound.aliases`）绝不扩大白名单或回退宿主机 DNS。
   - `inbound` Gate 限定字面回环 TCP 目标（`127.0.0.1:<p>` / `[::1]:<p>`）、强制有界 TTL（`1m..12h`，默认 `2h`）、三层 `WhoIs` 来源白名单交集（层内 OR、层间 AND，三层全省略或任一层显式空则全拒）、修订号 CAS 校验以及保留端口禁区（排除 Hoopa/Mihomo/插件/Relay 端口）。
+  - v2 配置通过 `inbound.services` 增加具名声明。`hoopa ring apply` 按摘要与修订号提交符合条件的变更，不启动插件或授予访问。涉及受管路由的变更需整体应用。发布前统一按 Gate 策略核对当前声明、身份、来源过滤、保留端口、目标监听实例与批准记录。
+  - 长期批准只允许连续签发有限授权，每轮受 `inbound.max_ttl`、会话、时间窗及密钥有效期限制。只有连续续期才能保留连接。显式暂停须持久化。重启后，`when-authorized` 仅可在同一监听实例通过核验且批准未变时恢复。即使地址相同，更换监听实例也需重新批准。回滚不得恢复已撤销的同意。
   - `relay` 要求显式 UDP 端口（`1024-65535`）与 `tailscale.com/cap/relay` Grant，遇到磁盘残留未授权 Relay 偏好直接阻塞启动，关闭时强制三证撤权（零会话、`RelayServerPort == nil` 回读、OS UDP 端口释放），并强制要求已证实的操作系统预睡眠三证撤权（无法证实则以 `relay_suspend_guard_unavailable` 拒绝启用）。
-  - **五级生命周期优先级**：(1) 持久化 `lockdown` > (2) 手动停机 / 单能力停机掩码 / 会话到期 > (3) 当前定时窗静默自动停机抑制（`idle_timeout`）> (4) 有界临时覆盖（`--for`，受 `max_session` 约束且不改写 `ring.yaml`）> (5) 周期性 IANA 时区/夏令时定时窗（`schedule.windows`）。双时钟休眠/唤醒保护（Linux `CLOCK_BOOTTIME` / macOS `mach_continuous_time` 对照 UTC/单调钟）在跨过截止时间或时钟异常跳变时立即进入 `clock_untrusted` 拒转发状态，直至守护进程重新校验。
+  - **五级生命周期优先级**：(1) 持久化 `lockdown` > (2) 手动停机 / 单能力停机掩码 / 会话到期 > (3) 当前定时窗静默自动停机抑制（`idle_timeout`）> (4) 有界临时覆盖（`--for`，受 `max_session` 约束且不改写 `ring.yaml`）> (5) 周期性 IANA 时区/夏令时定时窗（`schedule.windows`）。休眠/唤醒保护将 UTC、单调钟与计入休眠的连续时钟（Linux `CLOCK_BOOTTIME`、macOS `CLOCK_MONOTONIC_RAW`）交叉核对。跨过截止时间或时钟异常跳变时立即进入 `clock_untrusted` 拒转发状态，直至守护进程重新校验。
 - **v0.3 安全迁移互锁与彻底退役**：
   - `hoopa ring migrate --dry-run`（只读）与离线 `hoopa ring migrate --apply` 实施强制旧版 Serve 清理互锁，**严禁 `--force` 绕过**。
   - 从 v0.3 升级时，需先在过渡版 v0.3 运行 `hoopa gate close --all --seal-migration` 封存新开 Gate、关闭 Hoopa 拥有的 Serve 映射、复核清空并生成一次性 `cleanup_receipt`，停机（`hoopa daemon stop --with-core`）后再显式携带 `--coexistence-route ROUTE=auto|off` 与 `--magic-dns-suffix` 完成离线迁移。
@@ -204,7 +209,7 @@ hoopa/
 │   ├── notify/             # 异步去重事件总线、脱敏白名单与钉钉/Webhook 通道
 │   └── platform/           # Linux（pidfd/procfs）与 macOS（libproc/kqueue/APFS）适配层
 ├── plugins/hoopa-ring/     # 独立 Go 1.27.4 模块（GOWORK=off）：按需 tsnet + Peer Relay 插件
-├── contracts/ring/v1/      # 跨模块共享 IPC 金标夹具
+├── contracts/ring/v2/      # 跨模块共享 IPC 金标夹具
 ├── clients/                # 可选薄 API 前端（如 hoopa.nvim，按需补充）
 ├── docs/                   # PRD、ROADMAP、安装迁移与故障恢复文档
 ├── testdata/               # 脱敏的确定性离线测试夹具
@@ -229,5 +234,5 @@ hoopa/
 
 ## 六、与周边工具链的职责边界
 
-- **Hoopa**：代理核心生命周期、订阅源、本地分流策略、逻辑路由表、用量计量、健康告警、按需 `hoopa-ring` 私有 Tailnet Peer 出站 / 限时 TCP Gate / 可选 Peer Relay 与通用客户端代理注入的**唯一数据源**。
+- **Hoopa**：代理核心生命周期、订阅源、本地分流策略、逻辑路由表、用量计量、健康告警、按需 `hoopa-ring` 私有 Tailnet Peer 出站 / 临时 Gate 与已批准服务 / 可选 Peer Relay 与通用客户端代理注入的**唯一数据源**。
 - **薄前端（`hoopa.nvim`、TUI、Web）与外部编排器**：负责各自界面呈现、应用运行时、插件、技能与业务凭证；通过 `hoopa env resolve`、`hoopa run <route> [--target <profile>] -- <cmd>`、用户自定义的 `env.profiles` 或带鉴权的本地 Control API（`/v1/*` 与 `/v2/ring/*`）消费 Hoopa，无需重复维护端口映射、在 UI 层复制业务逻辑或接触私有插件 Socket。

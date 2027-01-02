@@ -7,6 +7,8 @@
   English · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
+**007 · v1.0 ingress extension (in development)** — Inbound stays off by default. Temporary Gates default to TCP and expire within 12 hours. Explicitly approved services use finite, revocable grants. Both support single-target HTTPS. Issuance requires confirmation of the bound node’s full name, which becomes public in certificate transparency logs. Access stays private to the Tailnet. Existing pairings remain intact. [Scope and acceptance](specs/007-ring-https-services/spec.md) · [Ring services and T3 routes](docs/RING-SERVICES.md)
+
 ## Install a prebuilt binary
 
 Hoopa v1.0 targets **Linux (`amd64`, `arm64`)** and **macOS (`darwin/arm64`, `darwin/amd64`)** as first-class platforms with zero host TUN, VPN, or admin privilege requirements. On macOS, Hoopa runs via foreground daemon supervision (`hoopa daemon run`) with zero automatic LaunchAgent setup; on Linux, `systemd --user` integration is opt-in alongside foreground `hoopa daemon run`.
@@ -103,7 +105,7 @@ Tier 1 requires `/bin/bash` and `/bin/zsh` for native shell tests (and runs `fis
 
 | Tier | Verification scope |
 | --- | --- |
-| **Tier 1 — Offline unit, contract, golden & migration gate** | Runs completely offline across both Go `1.27.4` modules via `scripts/offline-gate.sh` (verifying zero `tailscale.com` in root, shared `contracts/ring/v1/` goldens, OS-aware `scripts/check-test-evidence.py --mode tier1 --os linux\|darwin`, plugin release-tag tests, and 4-target `CGO_ENABLED=0` builds) plus `scripts/bench-footprint.sh` for SC-001 binary/startup/RSS budgets. |
+| **Tier 1 — Offline unit, contract, golden & migration gate** | Runs completely offline across both Go `1.27.4` modules via `scripts/offline-gate.sh` (verifying zero `tailscale.com` in root, shared `contracts/ring/v2/` goldens, OS-aware `scripts/check-test-evidence.py --mode tier1 --os linux\|darwin`, plugin release-tag tests, and 4-target `CGO_ENABLED=0` builds) plus `scripts/bench-footprint.sh` for SC-001 binary/startup/RSS budgets. |
 | **Tier 2 — Isolated local multi-process integration** | Uses official unmodified Mihomo `v1.19.36`, release-tagged `hoopa-ring`, and loopback-only `plugins/hoopa-ring/cmd/hoopa-ring-lab-control` with zero public network calls. Validated via `scripts/check-test-evidence.py --mode tier2 --os linux\|darwin` and `--mode tier2-ring`. |
 | **Tier 3 — Native Linux & macOS dual-architecture host verification** | Executed natively on real hardware for each claimed target: Linux (`amd64`/`arm64`, `netns-lo-only`, `--mode tier3-linux`) and macOS (`arm64`/`amd64`, `loopback-control+socket-audit`, `--mode tier3-darwin`). Cross-builds and Rosetta never substitute for native verification; unverified targets remain labeled preview/unverified. |
 | **Tier 4 — Opt-in live external & Tailnet verification** | Explicit manual verification outside offline CI with real subscriptions, real Tailnets (including 3-node Peer Relay and real NAT/DERP behavior), live webhooks, or real AI agents. Reported separately and never claimed unless executed. |
@@ -235,9 +237,10 @@ Declarative defaults live in `config/ring.yaml` (`schema_version: v2`; all three
    - **Live selector switching**: Switch an eligible `ring: auto` route's proxy group to and from `ring` with `hoopa select <route> ring` without dropping unrelated streams.
    - **Dedicated `pinned` route (`target: ring`)**: Restricts all non-loopback traffic on that listener strictly to authorized Tailnet peers (`hoopa route add private-net --type pinned --port 28081 --target ring`).
    - Enforces a 3-state `outbound.allowed_peers` allowlist (omitted/`null` = currently visible peers, explicit `[]` = deny all, non-empty = exact stable peer IDs) and netstack-only dialing with zero fallback to host networking, host DNS, or subscription proxies.
-2. **Inbound TCP Gates (`Expose`) — Time-Bounded Loopback Exposure**:
+2. **Inbound Gates and services (`Expose`)**:
    - Temporarily expose a local loopback TCP service (`127.0.0.1:<port>` or `[::1]:<port>`) to authorized Tailnet peers via `hoopa ring open|list|extend|close|audit` (or reusable presets in `config/ring.yaml`).
-   - Enforces mandatory bounded TTLs (default `2h`, max `12h`), 3-layer `WhoIs` source allowlists (`global`, `preset`, and CLI layers combined by strict intersection — rejecting omitted-all or explicitly empty layers), CAS revision protection (`--lease-id` / `--revision`), and a prohibited-port guard that blocks exposing Hoopa's Control API, managed proxy/controller/DNS ports, or Relay/plugin ports.
+   - Temporary TCP Gates enforce bounded TTLs (default `2h`, max `12h`), 3-layer `WhoIs` source allowlists (`global`, `preset`, and CLI layers combined by strict intersection — rejecting omitted-all or explicitly empty layers), CAS revision protection (`--lease-id` / `--revision`), and a prohibited-port guard that blocks exposing Hoopa's Control API, managed proxy/controller/DNS ports, or Relay/plugin ports.
+   - Choose `--protocol https` for TLS termination at Ring and HTTP/WSS forwarding to one loopback application. A long-lived TCP or HTTPS service needs a declaration under `inbound.services` and separate approval. Source and port restrictions apply to both lifetimes.
 3. **Opt-In Private Peer Relay (`Relay`)**:
    - Explicitly opt in via `relay.enabled: true` with a dedicated UDP port (`1024-65535`) and `tailscale.com/cap/relay` Tailnet Grant (`hoopa ring relay on|off|status` or `enable|disable`), usable even in `relay-only` mode with `outbound` and `inbound` off.
    - Requires verified 3-way revocation confirmation (zero active sessions, `RelayServerPort == nil` readback, and OS-level UDP port release) and a proven OS pre-sleep barrier — refusing activation with `relay_suspend_guard_unavailable` (exit 6) on any host where pre-sleep 3-way revocation cannot be proven.
@@ -254,7 +257,7 @@ Declarative defaults live in `config/ring.yaml` (`schema_version: v2`; all three
   3. Current-window idle auto-stop suppression (`schedule.idle_timeout`, persisting across restarts within that window) >
   4. Bounded temporary override (`--for <dur>`, never rewrites `config/ring.yaml`) >
   5. Recurring IANA timezone/DST schedule windows (`schedule.windows` in `config/ring.yaml`).
-  Dual-clock sleep/wake protection immediately denies forwarding (`clock_untrusted`) if the host sleeps past a deadline/window or experiences an untrusted clock jump. Ordinary proxy traffic while `stopped` never triggers surprise auto-wake.
+  Ring checks wall time, monotonic time and elapsed time including sleep. It denies forwarding (`clock_untrusted`) if the host sleeps past a deadline/window or experiences an untrusted clock jump. Ordinary proxy traffic while `stopped` never triggers surprise auto-wake.
 
 ### First-time Ring login
 
@@ -264,7 +267,13 @@ Open the one-time URL printed by the terminal. After browser sign-in, verify the
 
 Cancellation stops local enrollment. A completed browser sign-in may appear again the next time you run `hoopa ring login`. If you chose the wrong network, run `hoopa ring logout` in a second terminal while the confirmation prompt is open, then start a new login.
 
-Without a TTY or with `--json`, login returns immediately. After browser sign-in, run `hoopa ring login` or `hoopa ring login --json` again to see the candidate, then run `hoopa ring login --confirm-tailnet <tailnet-id> --operation-id <operation-id>` with the verified StableID and the `operation_id` from that same response. Ordinary status reports the login phase and operation ID. The one-time URL and any auth key stay out of status and logs. Open inbound TCP Gates separately.
+Without a TTY or with `--json`, login returns immediately. After browser sign-in, run `hoopa ring login` or `hoopa ring login --json` again to see the candidate, then run `hoopa ring login --confirm-tailnet <tailnet-id> --operation-id <operation-id>` with the verified StableID and the `operation_id` from that same response. Ordinary status reports the login phase and operation ID. The one-time URL and any auth key stay out of status and logs. Authorize inbound access separately.
+
+### Choose an inbound lifetime
+
+For a temporary TCP Gate, keep using `hoopa ring open`. Port 443 alone never selects HTTPS. For a service, review `hoopa ring apply --dry-run --json` and commit eligible inbound changes with `hoopa ring apply`. A standalone inbound host needs no Mihomo. Review `hoopa ring service plan NAME --json` while Ring is authorized. Only approve renewable access with `--confirm-long-lived` after checking the target and sources. HTTPS also requires `--confirm-fqdn` with the exact reviewed hostname, even for a temporary Gate.
+
+Follow the [configuration and approval examples](docs/LINUX-SSH.md#approve-a-ring-service-or-preview-a-temporary-https-gate) and [check readiness, recovery and existing T3 routes](docs/RING-SERVICES.md).
 
 ### Layered diagnostics, watch & isolated telemetry
 
